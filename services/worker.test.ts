@@ -1,0 +1,795 @@
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import {
+  BRAND,
+  desiredBaselineRuleset,
+  desiredGovChecksRuleset,
+  managedFiles,
+  partialManagedFiles,
+  seedFiles,
+  sha256Hex,
+} from '../packages/core/index.ts';
+import {
+  computeAcceptanceDigest,
+  computeIssueDigest,
+  formatAutoReviewDigestMarker,
+  type CheckRunSnapshot,
+  type IssueSnapshot,
+  type PrCommentEntry,
+  type PrCommitEntry,
+  type PrFileEntry,
+} from '../packages/checks/index.ts';
+import {
+  acquireRepoLease,
+  getLatestRevocationAt,
+  isAutomationEnabled,
+  recordRevocation,
+  releaseRepoLease,
+  setAutomationControl,
+  type D1Like,
+  type D1PreparedStatementLike,
+} from './db.ts';
+import {
+  ROLE_PERMISSIONS,
+  mintRepoToken,
+  type FourAppCredentials,
+  type GitHubGateway,
+  type MilestoneSummary,
+  type OpenIssueSummary,
+  type PullRequestDetail,
+  type RepoDetails,
+} from './github-client.ts';
+import { createGovernanceWorker, type QueueMessageLike, type WorkerEnv } from './index.ts';
+import { runConsumerPatchSync, runDriftAuditCron, runEmptyRepoOnboarding, runPrSweepCron } from './orchestrator.ts';
+import {
+  SECURITY_HEADERS,
+  computeHmacSha256Hex,
+  redactLogText,
+  signQueueEnvelope,
+  validateWebhookRoute,
+  verifyQueueEnvelope,
+} from './security.ts';
+
+const SCHEMA_SQL = readFileSync(join(process.cwd(), 'services', 'schema.sql'), 'utf8');
+const ADMIN_APP_ID = 101;
+const REVIEWER_APP_ID = 102;
+const WEBHOOK_SECRET = 'whsec-test-only-value';
+const QUEUE_SECRET = 'qsec-test-only-value';
+const BASE_SHA = 'a'.repeat(40);
+const HEAD_SHA = 'b'.repeat(40);
+
+function createSqliteD1(): { db: D1Like; raw: DatabaseSync } {
+  const raw = new DatabaseSync(':memory:');
+  raw.exec(SCHEMA_SQL);
+
+  function makeStatement(sql: string, boundValues: unknown[] = []): D1PreparedStatementLike {
+    const stmt: D1PreparedStatementLike = {
+      bind: (...values: unknown[]) => makeStatement(sql, values),
+      run: async () => {
+        const res = raw.prepare(sql).run(...(boundValues as Array<string | number | null | Uint8Array>));
+        return { success: true, meta: { changes: Number(res.changes ?? 0) } };
+      },
+      first: async <T = Record<string, unknown>>() => {
+        const row = raw.prepare(sql).get(...(boundValues as Array<string | number | null | Uint8Array>));
+        return (row ?? null) as T | null;
+      },
+      all: async <T = Record<string, unknown>>() => {
+        const rows = raw.prepare(sql).all(...(boundValues as Array<string | number | null | Uint8Array>));
+        return { results: rows as T[] };
+      },
+    };
+    return stmt;
+  }
+
+  const db: D1Like = {
+    prepare: (sql) => makeStatement(sql),
+    batch: async (statements) => {
+      raw.exec('BEGIN IMMEDIATE');
+      try {
+        const results = [];
+        for (const s of statements) {
+          results.push(await s.run());
+        }
+        raw.exec('COMMIT');
+        return results;
+      } catch (error) {
+        raw.exec('ROLLBACK');
+        throw error;
+      }
+    },
+  };
+  return { db, raw };
+}
+
+async function generateEphemeralPkcs8Pem(): Promise<string> {
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify']
+  )) as CryptoKeyPair;
+  const pkcs8 = new Uint8Array((await crypto.subtle.exportKey('pkcs8', pair.privateKey)) as ArrayBuffer);
+  let binary = '';
+  for (let i = 0; i < pkcs8.length; i++) binary += String.fromCharCode(pkcs8[i]);
+  const b64 = btoa(binary).match(/.{1,64}/g)?.join('\n') ?? '';
+  return `-----BEGIN PRIVATE KEY-----\n${b64}\n-----END PRIVATE KEY-----`;
+}
+
+function makeFakeGitHub() {
+  const repos = new Map<string, RepoDetails>();
+  const emptyRepos = new Set<string>();
+  const rulesets = new Map<string, unknown[]>();
+  const milestones = new Map<string, MilestoneSummary[]>();
+  const issues = new Map<string, OpenIssueSummary[]>();
+  const issueDetails = new Map<string, IssueSnapshot>();
+  const files = new Map<string, Map<string, string>>();
+  const prs = new Map<string, PullRequestDetail[]>();
+  const prFiles = new Map<string, PrFileEntry[]>();
+  const prCommits = new Map<string, PrCommitEntry[]>();
+  const prComments = new Map<string, PrCommentEntry[]>();
+  const checkRuns = new Map<string, CheckRunSnapshot[]>();
+  const admins = new Set<string>(['janssenkm']);
+  const actions: string[] = [];
+  const mergedShas: string[] = [];
+  let nextIssueNo = 1;
+  let nextMilestoneNo = 1;
+  let nextPrNo = 1;
+
+  const ensureRepo = (name: string, overrides: Partial<RepoDetails> = {}) => {
+    const repo: RepoDetails = {
+      id: 5000 + repos.size + 1,
+      owner: BRAND.orgName,
+      name,
+      private: false,
+      fork: false,
+      archived: false,
+      defaultBranch: 'main',
+      objectFormat: 'sha256',
+      size: 0,
+      hasIssues: true,
+      ...overrides,
+    };
+    repos.set(name, repo);
+    rulesets.set(name, rulesets.get(name) ?? []);
+    milestones.set(name, milestones.get(name) ?? []);
+    issues.set(name, issues.get(name) ?? []);
+    files.set(name, files.get(name) ?? new Map());
+    prs.set(name, prs.get(name) ?? []);
+    return repo;
+  };
+
+  const gh: GitHubGateway = {
+    listOrgRepos: async () => [...repos.values()],
+    getRepo: async (name) => {
+      const r = repos.get(name);
+      if (!r) throw new Error(`missing repo ${name}`);
+      return r;
+    },
+    isEmptyRepo: async (name) => emptyRepos.has(name),
+    alignRepoSettings: async (name) => { actions.push(`align:${name}`); },
+    reconcileRepoLabels: async (name) => { actions.push(`labels:${name}`); },
+    getRulesets: async (name) => rulesets.get(name) ?? [],
+    ensureRuleset: async (name, desired) => {
+      actions.push(`ruleset:${name}:${String(desired.name)}`);
+      const arr = rulesets.get(name) ?? [];
+      const idx = arr.findIndex((r) => (r as Record<string, unknown>).name === desired.name);
+      const stored = { ...desired, source_type: 'Repository', source: `${BRAND.orgName}/${name}` };
+      if (idx >= 0) arr[idx] = stored;
+      else arr.push(stored);
+      rulesets.set(name, arr);
+    },
+    listMilestones: async (name) => milestones.get(name) ?? [],
+    createMilestone: async (name, title, description) => {
+      const m: MilestoneSummary = { number: nextMilestoneNo++, title, state: 'open', description };
+      const arr = milestones.get(name) ?? [];
+      arr.push(m);
+      milestones.set(name, arr);
+      actions.push(`milestone:create:${name}:${title}`);
+      return m;
+    },
+    closeMilestone: async (name, num) => {
+      const arr = milestones.get(name) ?? [];
+      const m = arr.find((x) => x.number === num);
+      if (m) arr[arr.indexOf(m)] = { ...m, state: 'closed' };
+      actions.push(`milestone:close:${name}#${num}`);
+    },
+    listIssues: async (name, state) =>
+      (issues.get(name) ?? []).filter((i) => state === 'all' || i.state === 'open'),
+    createIssue: async (name, input) => {
+      const item: OpenIssueSummary = {
+        number: nextIssueNo++,
+        title: input.title,
+        state: 'open',
+        milestoneNumber: input.milestoneNumber ?? null,
+        body: input.body,
+      };
+      const arr = issues.get(name) ?? [];
+      arr.push(item);
+      issues.set(name, arr);
+      issueDetails.set(`${name}#${item.number}`, {
+        repositoryId: repos.get(name)?.id ?? 0,
+        number: item.number,
+        state: 'open',
+        title: input.title,
+        body: input.body,
+        type: input.type ?? 'Task',
+        labels: input.labels ?? [],
+      });
+      actions.push(`issue:create:${name}:${input.title}`);
+      return item;
+    },
+    createInitialRootCommit: async (name, map) => {
+      emptyRepos.delete(name);
+      const bucket = files.get(name) ?? new Map();
+      for (const [p, c] of Object.entries(map)) bucket.set(p, c);
+      files.set(name, bucket);
+      actions.push(`root-commit:${name}`);
+      return BASE_SHA;
+    },
+    upsertBranchWithFiles: async (name, branch, _base, map) => {
+      const bucket = files.get(name) ?? new Map();
+      for (const [p, c] of Object.entries(map)) bucket.set(p, c);
+      files.set(name, bucket);
+      actions.push(`branch:${name}:${branch}`);
+      return HEAD_SHA;
+    },
+    listOpenPullRequests: async (name) => (prs.get(name) ?? []).filter((p) => p.state === 'open'),
+    findPullRequestByHead: async (name, head) =>
+      (prs.get(name) ?? []).find((p) => p.state === 'open' && p.headRef === head) ?? null,
+    createPullRequest: async (name, input) => {
+      const pr: PullRequestDetail = {
+        number: nextPrNo++,
+        state: 'open',
+        draft: false,
+        title: input.title,
+        body: input.body,
+        baseRef: input.base,
+        baseSha: BASE_SHA,
+        headRef: input.head,
+        headSha: HEAD_SHA,
+        authorLogin: `${BRAND.appSlugs.writer}[bot]`,
+        labels: [],
+      };
+      const arr = prs.get(name) ?? [];
+      arr.push(pr);
+      prs.set(name, arr);
+      actions.push(`pr:create:${name}#${pr.number}`);
+      return pr;
+    },
+    getPullRequest: async (name, num) => {
+      const pr = (prs.get(name) ?? []).find((p) => p.number === num);
+      if (!pr) throw new Error(`missing pr ${name}#${num}`);
+      return pr;
+    },
+    listPullFiles: async (name, num, page, perPage) =>
+      (prFiles.get(`${name}#${num}`) ?? []).slice((page - 1) * perPage, page * perPage),
+    listPullDiffFiles: async (name, num) =>
+      (prFiles.get(`${name}#${num}`) ?? []).map((f) => ({ filename: f.filename, status: f.status, patch: '+const ok = true;\n' })),
+    listPullCommits: async (name, num, page, perPage) =>
+      (prCommits.get(`${name}#${num}`) ?? []).slice((page - 1) * perPage, page * perPage),
+    getIssue: async (_owner, name, num) => issueDetails.get(`${name}#${num}`) ?? null,
+    listBlockedBy: async () => [],
+    getFileContent: async (_owner, name, path) => files.get(name)?.get(path) ?? null,
+    listCheckRuns: async (name, sha) => checkRuns.get(`${name}@${sha}`) ?? [],
+    publishCheckRun: async (role, name, input) => {
+      const key = `${name}@${input.headSha}`;
+      const arr = checkRuns.get(key) ?? [];
+      arr.push({
+        name: input.name,
+        status: input.status,
+        conclusion: input.conclusion,
+        appId: role === 'admin' ? ADMIN_APP_ID : REVIEWER_APP_ID,
+        completedAt: '2026-12-25T10:00:00Z',
+        outputSummary: input.summary,
+      });
+      checkRuns.set(key, arr);
+      actions.push(`check:${role}:${name}:${input.name}:${input.conclusion}`);
+    },
+    postPullReview: async (name, num) => { actions.push(`review:${name}#${num}`); },
+    listPullComments: async (name, num, page, perPage) =>
+      (prComments.get(`${name}#${num}`) ?? []).slice((page - 1) * perPage, page * perPage),
+    syncLabelOnPr: async (name, num, label, present) => {
+      actions.push(`label:${name}#${num}:${present ? '+' : '-'}${label}`);
+      const arr = prs.get(name) ?? [];
+      const idx = arr.findIndex((p) => p.number === num);
+      if (idx >= 0) {
+        const nextLabels = present
+          ? [...new Set([...arr[idx].labels, label])]
+          : arr[idx].labels.filter((l) => l !== label);
+        arr[idx] = { ...arr[idx], labels: nextLabels };
+      }
+    },
+    squashMergePullRequest: async (name, num, headSha) => {
+      mergedShas.push(`${name}#${num}@${headSha}`);
+      actions.push(`merge:${name}#${num}`);
+      const arr = prs.get(name) ?? [];
+      const idx = arr.findIndex((p) => p.number === num);
+      if (idx >= 0) arr[idx] = { ...arr[idx], state: 'closed' };
+      return 'f'.repeat(40);
+    },
+    deleteBranch: async (name, branch) => { actions.push(`delete-branch:${name}:${branch}`); },
+    isActiveOrgAdmin: async (login) => admins.has(login),
+  };
+
+  return {
+    gh,
+    repos,
+    emptyRepos,
+    rulesets,
+    milestones,
+    issues,
+    issueDetails,
+    files,
+    prs,
+    prFiles,
+    prCommits,
+    prComments,
+    checkRuns,
+    admins,
+    actions,
+    mergedShas,
+    ensureRepo,
+  };
+}
+
+function makeEnv(db: D1Like, queued: unknown[]): WorkerEnv {
+  return {
+    DB: db,
+    GOVERNANCE_QUEUE: {
+      send: async (msg) => { queued.push(msg); },
+    },
+    WEBHOOK_SECRET,
+    QUEUE_SECRET,
+    ADMIN_APP_ID: String(ADMIN_APP_ID),
+    ADMIN_INSTALLATION_ID: '1',
+    ADMIN_KEY: 'unused-in-mock-gw',
+    WRITER_APP_ID: '103',
+    WRITER_INSTALLATION_ID: '2',
+    WRITER_KEY: 'unused-in-mock-gw',
+    REVIEWER_APP_ID: String(REVIEWER_APP_ID),
+    REVIEWER_INSTALLATION_ID: '3',
+    REVIEWER_KEY: 'unused-in-mock-gw',
+    MERGER_APP_ID: '104',
+    MERGER_INSTALLATION_ID: '4',
+    MERGER_KEY: 'unused-in-mock-gw',
+    AI_PROVIDER: 'stepfun',
+    AI_PROTOCOL: 'openai',
+    AI_BASE_URL: 'https://ai.example/v1',
+    AI_MODEL: 'step-5',
+    AI_API_KEY: 'ai-secret-value',
+  };
+}
+
+function makeAiOkFetch(): typeof fetch {
+  return async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                verdict: 'approve',
+                summary: '代码范围最小且符合规范。',
+                findings: [],
+                missing_verifications: [],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+}
+
+test('静态约束：services 非测试源码禁止导入任何 node:* 模块', () => {
+  const dir = join(process.cwd(), 'services');
+  const files = readdirSync(dir).filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'));
+  assert.ok(files.length >= 5);
+  for (const name of files) {
+    const content = readFileSync(join(dir, name), 'utf8');
+    assert.equal(/from\s+['"]node:/.test(content), false, `${name} 不得导入 node:* 模块`);
+  }
+});
+
+test('路由白名单与 Webhook 恒定时间 HMAC-SHA256 验签（含 ping）', async () => {
+  assert.equal(validateWebhookRoute('https://cf.example/gov/governance/github'), 'webhook');
+  assert.equal(validateWebhookRoute('https://cf.example/gov/governance/health'), 'health');
+  assert.equal(validateWebhookRoute('https://cf.example/github'), 'reject');
+  assert.equal(validateWebhookRoute('https://cf.example/gov/governance/../github'), 'reject');
+  assert.equal(validateWebhookRoute('https://cf.example/gov/governance%2fgithub'), 'reject');
+  assert.equal(validateWebhookRoute('https://cf.example/gov/governance//github'), 'reject');
+
+  const { db } = createSqliteD1();
+  const queued: unknown[] = [];
+  const env = makeEnv(db, queued);
+  const worker = createGovernanceWorker();
+
+  // 裸 /github 拒绝并附带固定安全头。
+  const bareRes = await worker.fetch(new Request('https://cf.example/github', { method: 'POST' }), env);
+  assert.equal(bareRes.status, 404);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    assert.equal(bareRes.headers.get(k), v);
+  }
+
+  // ping 缺签名或错签名均必须拒绝。
+  const pingBody = JSON.stringify({ zen: 'hello' });
+  const badPing = await worker.fetch(
+    new Request('https://cf.example/gov/governance/github', {
+      method: 'POST',
+      headers: { 'x-github-event': 'ping', 'x-github-delivery': 'd-ping-1', 'x-hub-signature-256': 'sha256=' + '0'.repeat(64) },
+      body: pingBody,
+    }),
+    env
+  );
+  assert.equal(badPing.status, 401);
+
+  const validSig = 'sha256=' + (await computeHmacSha256Hex(WEBHOOK_SECRET, new TextEncoder().encode(pingBody)));
+  const okPing = await worker.fetch(
+    new Request('https://cf.example/gov/governance/github', {
+      method: 'POST',
+      headers: { 'x-github-event': 'ping', 'x-github-delivery': 'd-ping-2', 'x-hub-signature-256': validSig },
+      body: pingBody,
+    }),
+    env
+  );
+  assert.equal(okPing.status, 200);
+
+  // 重复 delivery_id 幂等去重。
+  const prPayload = JSON.stringify({
+    action: 'opened',
+    repository: { id: 5001, name: 'yantai-core' },
+    pull_request: { number: 1 },
+  });
+  const prSig = 'sha256=' + (await computeHmacSha256Hex(WEBHOOK_SECRET, new TextEncoder().encode(prPayload)));
+  const sendPr = () =>
+    worker.fetch(
+      new Request('https://cf.example/gov/governance/github', {
+        method: 'POST',
+        headers: { 'x-github-event': 'pull_request', 'x-github-delivery': 'd-dup-1', 'x-hub-signature-256': prSig },
+        body: prPayload,
+      }),
+      env
+    );
+  assert.equal((await sendPr()).status, 202);
+  assert.equal((await sendPr()).status, 202);
+  assert.equal(queued.length, 1);
+
+  // 篡改队列签名必须被丢弃。
+  const validEnv = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-q-1',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-core',
+    repositoryId: 5001,
+    prNumber: 1,
+    receivedAt: '2026-12-25T10:00:00Z',
+  });
+  assert.ok(await verifyQueueEnvelope(QUEUE_SECRET, validEnv));
+  assert.equal(
+    await verifyQueueEnvelope(QUEUE_SECRET, { ...validEnv, payload: { ...validEnv.payload, prNumber: 2 } }),
+    null
+  );
+});
+
+test('D1 租约争抢、永久撤销记录、fail-closed 熔断开关与同批事务审计回滚', async () => {
+  const { db, raw } = createSqliteD1();
+
+  // 租约互斥与过期接管。
+  assert.equal(await acquireRepoLease(db, 'yantai-core', 'holder-a', '2026-12-25T10:00:00Z', 60), true);
+  assert.equal(await acquireRepoLease(db, 'yantai-core', 'holder-b', '2026-12-25T10:00:30Z', 60), false);
+  assert.equal(await acquireRepoLease(db, 'yantai-core', 'holder-b', '2026-12-25T10:01:00Z', 60), true);
+  await releaseRepoLease(db, 'yantai-core', 'holder-b');
+
+  // 撤销时间单调向前且永久保留。
+  await recordRevocation(db, { repositoryId: 1, prNumber: 2, revokedAt: '2026-12-25T10:05:00Z', revokedBy: 'janssenkm', commentId: 11 });
+  await recordRevocation(db, { repositoryId: 1, prNumber: 2, revokedAt: '2026-12-25T10:01:00Z', revokedBy: 'janssenkm', commentId: 10 });
+  assert.equal(await getLatestRevocationAt(db, 1, 2), '2026-12-25T10:05:00Z');
+
+  // 熔断开关 fail-closed。
+  assert.equal(await isAutomationEnabled(db, 'auto_merge_enabled'), false);
+  await setAutomationControl(db, {
+    controlKey: 'auto_merge_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T10:06:00Z',
+    changedBy: 'janssenkm',
+    reason: '演练开启',
+  });
+  assert.equal(await isAutomationEnabled(db, 'auto_merge_enabled'), true);
+
+  // 模拟审计表写入失败触发整批回滚。
+  raw.exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON automation_control_audit BEGIN SELECT RAISE(ABORT, 'audit-fail'); END;`);
+  await assert.rejects(() =>
+    setAutomationControl(db, {
+      controlKey: 'auto_merge_enabled',
+      enabled: false,
+      changedAt: '2026-12-25T10:07:00Z',
+      changedBy: 'janssenkm',
+      reason: '测试回滚',
+    })
+  );
+  assert.equal(await isAutomationEnabled(db, 'auto_merge_enabled'), true);
+});
+
+test('四个 App 独立 JWT 与单仓最小权限令牌签发', async () => {
+  const pem = await generateEphemeralPkcs8Pem();
+  const creds: FourAppCredentials = {
+    admin: { appId: 101, installationId: 1, privateKeyPem: pem },
+    writer: { appId: 102, installationId: 2, privateKeyPem: pem },
+    reviewer: { appId: 103, installationId: 3, privateKeyPem: pem },
+    merger: { appId: 104, installationId: 4, privateKeyPem: pem },
+  };
+  const captured: Array<{ url: string; body: Record<string, unknown>; auth: string }> = [];
+  const fakeFetch: typeof fetch = async (url, init) => {
+    captured.push({
+      url: String(url),
+      auth: String((init?.headers as Record<string, string>)?.authorization ?? ''),
+      body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+    });
+    return new Response(JSON.stringify({ token: 'ghs_mock_token_1234567890' }), { status: 201 });
+  };
+
+  for (const role of ['admin', 'writer', 'reviewer', 'merger'] as const) {
+    const token = await mintRepoToken(role, creds, 'yantai-core', { fetchImpl: fakeFetch });
+    assert.equal(token, 'ghs_mock_token_1234567890');
+    const last = captured[captured.length - 1];
+    assert.deepEqual(last.body.repositories, ['yantai-core']);
+    assert.deepEqual(last.body.permissions, ROLE_PERMISSIONS[role]);
+    assert.ok(last.auth.startsWith('Bearer '));
+  }
+
+  // 日志脱敏校验。
+  const redacted = redactLogText(`错误：${pem} token=ghs_mock_token_1234567890 Bearer abc.def.ghi key=my-secret`, ['my-secret']);
+  assert.equal(redacted.includes('BEGIN PRIVATE KEY'), false);
+  assert.equal(redacted.includes('ghs_mock_token_1234567890'), false);
+  assert.equal(redacted.includes('my-secret'), false);
+  assert.equal(redacted.includes('abc.def.ghi'), false);
+});
+
+test('空仓 M0 全自动接入与重投幂等，同时跳过私有与非法名仓库', async () => {
+  const { db } = createSqliteD1();
+  await setAutomationControl(db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T10:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '测试开启',
+  });
+  const fake = makeFakeGitHub();
+  fake.ensureRepo('yantai-new');
+  fake.emptyRepos.add('yantai-new');
+  fake.ensureRepo('private-repo', { private: true });
+  fake.ensureRepo('Yantai-BadName');
+
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+  assert.equal((await runEmptyRepoOnboarding(ctx, 'private-repo', 'h1')).action, 'skipped');
+  assert.equal((await runEmptyRepoOnboarding(ctx, 'Yantai-BadName', 'h1')).action, 'skipped');
+
+  const first = await runEmptyRepoOnboarding(ctx, 'yantai-new', 'h1');
+  assert.equal(first.action, 'onboarded');
+  assert.equal(fake.milestones.get('yantai-new')?.[0].state, 'closed');
+  assert.ok(fake.actions.includes(`ruleset:yantai-new:${BRAND.rulesetGovChecks}`));
+
+  // 重投不会重复创建里程碑或 PR。
+  const second = await runEmptyRepoOnboarding(ctx, 'yantai-new', 'h2');
+  assert.equal(second.action, 'skipped');
+  assert.equal(fake.milestones.get('yantai-new')?.length, 1);
+});
+
+test('已有消费仓 M0.x 补丁 PR 严禁跳过人工确认自动合并，且受管冲突零写入中止', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  fake.ensureRepo('yantai-app');
+  fake.files.set('yantai-app', new Map([['PROJECT.md', '# 自定义指南\n']]));
+
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+  const res = await runConsumerPatchSync(ctx, 'yantai-app', 'h1', '更新钩子');
+  assert.equal(res.action, 'patch-pr-opened');
+  assert.equal(res.milestoneTitle, 'M0.1 更新钩子');
+  assert.equal(fake.mergedShas.length, 0);
+  // 扩展区自定义内容绝不被覆盖。
+  assert.equal(fake.files.get('yantai-app')?.get('PROJECT.md'), '# 自定义指南\n');
+
+  // 受管文件被本地篡改时，零写入中止。
+  const fakeConflict = makeFakeGitHub();
+  fakeConflict.ensureRepo('yantai-conflict');
+  const desired = managedFiles('yantai-conflict');
+  fakeConflict.files.set(
+    'yantai-conflict',
+    new Map([
+      ...Object.entries(desired),
+      ...Object.entries(partialManagedFiles()),
+      ...Object.entries(seedFiles('yantai-conflict')),
+      ['AGENTS.md', `${desired['AGENTS.md']}\n非法追加\n`],
+    ])
+  );
+  const conflictRes = await runConsumerPatchSync({ ...ctx, gh: fakeConflict.gh }, 'yantai-conflict', 'h2');
+  assert.equal(conflictRes.action, 'conflict');
+  assert.equal(fakeConflict.prs.get('yantai-conflict')?.length, 0);
+});
+
+test('PR 三阶段检查、非管理员 /yantai revoke 拦截、熔断保护与受控自动合并', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-core');
+  fake.rulesets.set('yantai-core', [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/yantai-core` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/yantai-core` },
+  ]);
+
+  const issue = await fake.gh.createIssue('yantai-core', {
+    title: '实现核心功能',
+    body: '完成最小核心实现。',
+    type: 'Feature',
+    labels: ['governance'],
+  });
+  const pr: PullRequestDetail = {
+    number: 10,
+    state: 'open',
+    draft: false,
+    title: '新增核心功能',
+    body: `说明改动。\n\nRefs #${issue.number}\n`,
+    baseRef: 'main',
+    baseSha: BASE_SHA,
+    headRef: 'feat/1-core',
+    headSha: HEAD_SHA,
+    authorLogin: 'alice',
+    labels: [],
+  };
+  fake.prs.set('yantai-core', [pr]);
+  fake.prFiles.set('yantai-core#10', [{ filename: 'src/app.ts', status: 'added' }]);
+  fake.prCommits.set('yantai-core#10', [
+    { sha: '1'.repeat(40), message: 'feat(core): 新增核心功能', verified: true, authorLogin: 'alice' },
+  ]);
+
+  const queued: unknown[] = [];
+  const env = makeEnv(db, queued);
+  const logs: string[] = [];
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeAiOkFetch(),
+    now: () => '2026-12-25T10:10:00Z',
+    logger: (_l, m) => logs.push(m),
+  });
+
+  // 1. 首次处理自动运行 AI 审查并停在待人工确认。
+  const ev1 = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-pr-1',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-core',
+    repositoryId: repo.id,
+    prNumber: 10,
+    receivedAt: '2026-12-25T10:00:00Z',
+  });
+  const acked: string[] = [];
+  const msg1: QueueMessageLike = { body: ev1, ack: () => acked.push('1'), retry: () => {} };
+  await worker.queue({ messages: [msg1] }, env);
+  assert.ok(fake.actions.includes('check:reviewer:yantai-core:yantai/auto-review:success'));
+  assert.ok(fake.actions.includes('check:admin:yantai-core:yantai/governance:action_required'));
+  assert.equal(fake.mergedShas.length, 0);
+
+  // 提取 auto-review 摘要并计算验收摘要。
+  const autoRun = (fake.checkRuns.get(`yantai-core@${HEAD_SHA}`) ?? []).find((r) => r.name === BRAND.checkAutoReview);
+  const markerMatch = autoRun?.outputSummary?.match(/sha256="([0-9a-f]{64})"/);
+  assert.ok(markerMatch);
+  const issueSnap = fake.issueDetails.get(`yantai-core#${issue.number}`)!;
+  const digest = computeAcceptanceDigest({
+    repositoryId: repo.id,
+    issueRepositoryId: issueSnap.repositoryId,
+    issueNumber: issue.number,
+    prNumber: 10,
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    issueDigest: computeIssueDigest({
+      title: issueSnap.title,
+      body: issueSnap.body,
+      state: issueSnap.state,
+      type: issueSnap.type,
+      labels: issueSnap.labels,
+    }),
+    autoReviewDigest: markerMatch[1],
+    closesIssue: false,
+  });
+
+  // 2. 非管理员评论 /yantai revoke 必须零写入、不更新 D1 撤销账本。
+  const badRevoke = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-rev-bad',
+    event: 'issue_comment',
+    action: 'created',
+    repository: 'yantai-core',
+    repositoryId: repo.id,
+    prNumber: 10,
+    commentId: 90,
+    commentBody: '/yantai revoke',
+    commentAuthor: 'outsider',
+    commentCreatedAt: '2026-12-25T10:02:00Z',
+    commentUpdatedAt: '2026-12-25T10:02:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T10:02:00Z',
+  });
+  await worker.queue({ messages: [{ body: badRevoke, ack: () => {}, retry: () => {} }] }, env);
+  assert.equal(await getLatestRevocationAt(db, repo.id, 10), null);
+
+  // 3. 管理员发表未编辑审批评论，但 auto_merge_enabled 关闭时严禁合并。
+  fake.prComments.set('yantai-core#10', [
+    {
+      id: 100,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${digest}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+  const evApprove1 = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-app-1',
+    event: 'issue_comment',
+    action: 'created',
+    repository: 'yantai-core',
+    repositoryId: repo.id,
+    prNumber: 10,
+    commentId: 100,
+    commentBody: `/yantai approve ${digest}`,
+    commentAuthor: 'janssenkm',
+    commentCreatedAt: '2026-12-25T10:05:00Z',
+    commentUpdatedAt: '2026-12-25T10:05:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T10:05:00Z',
+  });
+  await worker.queue({ messages: [{ body: evApprove1, ack: () => {}, retry: () => {} }] }, env);
+  assert.equal(fake.mergedShas.length, 0);
+
+  // 4. 开启 auto_merge_enabled 后，绑定 headSha 受控合并并删分支。
+  await setAutomationControl(db, {
+    controlKey: 'auto_merge_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T10:06:00Z',
+    changedBy: 'janssenkm',
+    reason: '放行自动合并',
+  });
+  const evApprove2 = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-app-2',
+    event: 'issue_comment',
+    action: 'created',
+    repository: 'yantai-core',
+    repositoryId: repo.id,
+    prNumber: 10,
+    commentId: 100,
+    commentBody: `/yantai approve ${digest}`,
+    commentAuthor: 'janssenkm',
+    commentCreatedAt: '2026-12-25T10:05:00Z',
+    commentUpdatedAt: '2026-12-25T10:05:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T10:06:30Z',
+  });
+  await worker.queue({ messages: [{ body: evApprove2, ack: () => {}, retry: () => {} }] }, env);
+  assert.deepEqual(fake.mergedShas, [`yantai-core#10@${HEAD_SHA}`]);
+  assert.ok(fake.actions.includes('delete-branch:yantai-core:feat/1-core'));
+  void formatAutoReviewDigestMarker;
+  void sha256Hex;
+});
+
+test('Cron 巡检与配置漂移告警 Issue 幂等创建', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  fake.ensureRepo(BRAND.govRepo);
+  fake.ensureRepo('yantai-drift');
+  fake.rulesets.set('yantai-drift', []);
+
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+  const r1 = await runDriftAuditCron(ctx);
+  const r2 = await runDriftAuditCron(ctx);
+  assert.ok(r1.some((x) => x === 'created:yantai-drift'));
+  assert.ok(r2.some((x) => x.startsWith('existing:yantai-drift#')));
+  const driftIssues = (fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === '[配置漂移] YantaiApp/yantai-drift');
+  assert.equal(driftIssues.length, 1);
+
+  const sweep = await runPrSweepCron(ctx);
+  assert.deepEqual(sweep, []);
+});

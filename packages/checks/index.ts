@@ -40,3 +40,23 @@ export {
   type PullRequestSnapshot,
   type RepoSnapshot,
 } from './governance.ts';
+export {
+  loadAiReviewConfig,
+  prepareDiffContext,
+  runAutoReview,
+  runRuleReview,
+  type AiProtocol,
+  type AiProviderConfig,
+  type AiReviewConfig,
+  type AiReviewEnv,
+  type AutoReviewOptions,
+  type AutoReviewInput,
+  type AutoReviewResult,
+  type DiffBudgetOptions,
+  type PreparedDiffContext,
+  type ReviewDiffFile,
+  type ReviewFinding,
+  type ReviewFindingSeverity,
+  type ReviewVerdict,
+  type StructuredAiReview,
+} from './auto-review.ts';

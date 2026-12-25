@@ -1,0 +1,310 @@
+// Cloudflare Worker 主入口：{ fetch, queue, scheduled }。
+// 本模块不导入任何 node:* 依赖，可在 Cloudflare Workers 原生运行。
+import { BRAND } from '../packages/core/index.ts';
+import type { AiReviewEnv } from '../packages/checks/index.ts';
+import { isAutomationEnabled, markDeliveryStatus, recordDelivery, type D1Like } from './db.ts';
+import { createGitHubGateway, type FourAppCredentials, type GitHubGateway } from './github-client.ts';
+import { handleQueueEvent, runDriftAuditCron, runPrSweepCron } from './orchestrator.ts';
+import {
+  jsonResponse,
+  redactLogText,
+  signQueueEnvelope,
+  validateWebhookRoute,
+  verifyGitHubSignature,
+  verifyQueueEnvelope,
+  type QueueEventPayload,
+  type SignedQueueEnvelope,
+} from './security.ts';
+
+export type QueueProducerLike = {
+  send: (message: SignedQueueEnvelope) => Promise<void>;
+};
+
+export type QueueMessageLike<T = unknown> = {
+  body: T;
+  ack: () => void;
+  retry: () => void;
+};
+
+export type QueueBatchLike<T = unknown> = {
+  messages: readonly QueueMessageLike<T>[];
+};
+
+export type ScheduledControllerLike = {
+  cron: string;
+  scheduledTime: number;
+};
+
+export type WorkerEnv = {
+  DB: D1Like;
+  GOVERNANCE_QUEUE: QueueProducerLike;
+  WEBHOOK_SECRET: string;
+  QUEUE_SECRET: string;
+  ADMIN_APP_ID: string;
+  ADMIN_INSTALLATION_ID: string;
+  ADMIN_KEY: string;
+  WRITER_APP_ID: string;
+  WRITER_INSTALLATION_ID: string;
+  WRITER_KEY: string;
+  REVIEWER_APP_ID: string;
+  REVIEWER_INSTALLATION_ID: string;
+  REVIEWER_KEY: string;
+  MERGER_APP_ID: string;
+  MERGER_INSTALLATION_ID: string;
+  MERGER_KEY: string;
+  AI_PROVIDER?: string;
+  AI_PROTOCOL?: string;
+  AI_BASE_URL?: string;
+  AI_MODEL?: string;
+  AI_TIMEOUT_MS?: string;
+  AI_API_KEY?: string;
+  AI_FALLBACK_PROVIDER?: string;
+  AI_FALLBACK_PROTOCOL?: string;
+  AI_FALLBACK_BASE_URL?: string;
+  AI_FALLBACK_MODEL?: string;
+  AI_FALLBACK_TIMEOUT_MS?: string;
+  AI_FALLBACK_API_KEY?: string;
+};
+
+export type WorkerDeps = Readonly<{
+  ghFactory?: (credentials: FourAppCredentials) => GitHubGateway;
+  fetchImpl?: typeof fetch;
+  hookFiles?: Readonly<Record<string, string>>;
+  now?: () => string;
+  logger?: (level: 'info' | 'error', message: string) => void;
+}>;
+
+function loadCredentials(env: WorkerEnv): FourAppCredentials {
+  return {
+    admin: {
+      appId: Number(env.ADMIN_APP_ID),
+      installationId: Number(env.ADMIN_INSTALLATION_ID),
+      privateKeyPem: env.ADMIN_KEY,
+    },
+    writer: {
+      appId: Number(env.WRITER_APP_ID),
+      installationId: Number(env.WRITER_INSTALLATION_ID),
+      privateKeyPem: env.WRITER_KEY,
+    },
+    reviewer: {
+      appId: Number(env.REVIEWER_APP_ID),
+      installationId: Number(env.REVIEWER_INSTALLATION_ID),
+      privateKeyPem: env.REVIEWER_KEY,
+    },
+    merger: {
+      appId: Number(env.MERGER_APP_ID),
+      installationId: Number(env.MERGER_INSTALLATION_ID),
+      privateKeyPem: env.MERGER_KEY,
+    },
+  };
+}
+
+function collectSecrets(env: WorkerEnv): readonly (string | undefined)[] {
+  return [
+    env.WEBHOOK_SECRET,
+    env.QUEUE_SECRET,
+    env.ADMIN_KEY,
+    env.WRITER_KEY,
+    env.REVIEWER_KEY,
+    env.MERGER_KEY,
+    env.AI_API_KEY,
+    env.AI_FALLBACK_API_KEY,
+  ];
+}
+
+function buildMinimalProjection(
+  deliveryId: string,
+  event: string,
+  raw: Record<string, unknown>,
+  receivedAt: string
+): QueueEventPayload | null {
+  const action = typeof raw.action === 'string' ? raw.action : '';
+  const repoObj = raw.repository as Record<string, unknown> | undefined;
+  const repoName = typeof repoObj?.name === 'string' ? repoObj.name : '';
+  const repoId = typeof repoObj?.id === 'number' ? repoObj.id : 0;
+  if (!repoName || repoId <= 0) return null;
+
+  const prObj = raw.pull_request as Record<string, unknown> | undefined;
+  const issueObj = raw.issue as Record<string, unknown> | undefined;
+  const commentObj = raw.comment as Record<string, unknown> | undefined;
+  const commentUser = commentObj?.user as Record<string, unknown> | undefined;
+  const isPrComment = Boolean(issueObj?.pull_request);
+
+  return {
+    deliveryId,
+    event,
+    action,
+    repository: repoName,
+    repositoryId: repoId,
+    ...(typeof prObj?.number === 'number'
+      ? { prNumber: prObj.number }
+      : isPrComment && typeof issueObj?.number === 'number'
+        ? { prNumber: issueObj.number }
+        : {}),
+    ...(!isPrComment && typeof issueObj?.number === 'number' ? { issueNumber: issueObj.number } : {}),
+    ...(typeof commentObj?.id === 'number' ? { commentId: commentObj.id } : {}),
+    ...(typeof commentObj?.body === 'string' ? { commentBody: commentObj.body } : {}),
+    ...(typeof commentUser?.login === 'string' ? { commentAuthor: commentUser.login } : {}),
+    ...(typeof commentObj?.created_at === 'string' ? { commentCreatedAt: commentObj.created_at } : {}),
+    ...(typeof commentObj?.updated_at === 'string' ? { commentUpdatedAt: commentObj.updated_at } : {}),
+    ...(isPrComment ? { isPullRequestComment: true } : {}),
+    receivedAt,
+  };
+}
+
+export function createGovernanceWorker(deps: WorkerDeps = {}) {
+  const now = deps.now ?? (() => new Date().toISOString());
+  const log = deps.logger ?? ((level, msg) => console[level](msg));
+
+  function buildOrchestratorCtx(env: WorkerEnv) {
+    const credentials = loadCredentials(env);
+    const gh = deps.ghFactory
+      ? deps.ghFactory(credentials)
+      : createGitHubGateway(credentials, { fetchImpl: deps.fetchImpl });
+    const aiEnv: AiReviewEnv = {
+      AI_PROVIDER: env.AI_PROVIDER,
+      AI_PROTOCOL: env.AI_PROTOCOL,
+      AI_BASE_URL: env.AI_BASE_URL,
+      AI_MODEL: env.AI_MODEL,
+      AI_TIMEOUT_MS: env.AI_TIMEOUT_MS,
+      AI_API_KEY: env.AI_API_KEY,
+      AI_FALLBACK_PROVIDER: env.AI_FALLBACK_PROVIDER,
+      AI_FALLBACK_PROTOCOL: env.AI_FALLBACK_PROTOCOL,
+      AI_FALLBACK_BASE_URL: env.AI_FALLBACK_BASE_URL,
+      AI_FALLBACK_MODEL: env.AI_FALLBACK_MODEL,
+      AI_FALLBACK_TIMEOUT_MS: env.AI_FALLBACK_TIMEOUT_MS,
+      AI_FALLBACK_API_KEY: env.AI_FALLBACK_API_KEY,
+    };
+    return {
+      db: env.DB,
+      gh,
+      adminAppId: credentials.admin.appId,
+      reviewerAppId: credentials.reviewer.appId,
+      aiEnv,
+      hookFiles: deps.hookFiles,
+      fetchImpl: deps.fetchImpl,
+      now,
+    };
+  }
+
+  return {
+    async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+      const route = validateWebhookRoute(request.url);
+      if (route === 'reject') {
+        return jsonResponse({ error: 'not_found' }, 404);
+      }
+      if (route === 'health') {
+        if (request.method !== 'GET') return jsonResponse({ error: 'method_not_allowed' }, 405);
+        return jsonResponse({ ok: true, org: BRAND.orgName }, 200);
+      }
+
+      if (request.method !== 'POST') {
+        return jsonResponse({ error: 'method_not_allowed' }, 405);
+      }
+
+      const bodyBuffer = await request.arrayBuffer();
+      const bodyBytes = new Uint8Array(bodyBuffer);
+
+      // 必须在处理任何事件（包括 ping）之前完成恒定时间 HMAC-SHA256 验签。
+      const sigHeader = request.headers.get('x-hub-signature-256');
+      const sigOk = await verifyGitHubSignature(env.WEBHOOK_SECRET, bodyBytes, sigHeader);
+      if (!sigOk) {
+        return jsonResponse({ error: 'invalid_signature' }, 401);
+      }
+
+      const event = request.headers.get('x-github-event') ?? '';
+      const deliveryId = request.headers.get('x-github-delivery') ?? '';
+      if (!event || !deliveryId) {
+        return jsonResponse({ error: 'missing_delivery_headers' }, 400);
+      }
+
+      if (event === 'ping') {
+        return jsonResponse({ ok: true, event: 'ping' }, 200);
+      }
+
+      let rawPayload: Record<string, unknown>;
+      try {
+        rawPayload = JSON.parse(new TextDecoder().decode(bodyBytes)) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: 'invalid_json' }, 400);
+      }
+      if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+        return jsonResponse({ error: 'invalid_payload' }, 400);
+      }
+
+      const receivedAt = now();
+      const projection = buildMinimalProjection(deliveryId, event, rawPayload, receivedAt);
+      if (!projection) {
+        return jsonResponse({ ok: true, ignored: true }, 202);
+      }
+
+      const inserted = await recordDelivery(env.DB, {
+        deliveryId,
+        event,
+        action: projection.action,
+        repository: projection.repository,
+        receivedAt,
+      });
+      if (!inserted) {
+        return jsonResponse({ ok: true, duplicate: true }, 202);
+      }
+
+      const envelope = await signQueueEnvelope(env.QUEUE_SECRET, projection);
+      await env.GOVERNANCE_QUEUE.send(envelope);
+      return jsonResponse({ ok: true, queued: true, deliveryId }, 202);
+    },
+
+    async queue(batch: QueueBatchLike, env: WorkerEnv): Promise<void> {
+      const secrets = collectSecrets(env);
+      const ctx = buildOrchestratorCtx(env);
+
+      for (const message of batch.messages) {
+        const verified = await verifyQueueEnvelope(env.QUEUE_SECRET, message.body);
+        if (!verified) {
+          // 篡改或未签名消息直接拒绝丢弃，零写入。
+          log('error', '[yantai-worker] 丢弃未通过 QUEUE_SECRET 验签的队列消息');
+          message.ack();
+          continue;
+        }
+
+        await markDeliveryStatus(env.DB, verified.deliveryId, 'processing', now(), null);
+        try {
+          const outcome = await handleQueueEvent(ctx, verified);
+          await markDeliveryStatus(env.DB, verified.deliveryId, 'done', now(), outcome);
+          message.ack();
+        } catch (error) {
+          const rawMsg = error instanceof Error ? error.message : String(error);
+          const safeMsg = redactLogText(rawMsg, secrets).slice(0, 500);
+          log('error', `[yantai-worker] 事件 ${verified.deliveryId} 处理失败：${safeMsg}`);
+          await markDeliveryStatus(env.DB, verified.deliveryId, 'failed', now(), safeMsg);
+          message.retry();
+        }
+      }
+    },
+
+    async scheduled(controller: ScheduledControllerLike, env: WorkerEnv): Promise<void> {
+      const secrets = collectSecrets(env);
+      const enabled = await isAutomationEnabled(env.DB, 'cron_enabled');
+      if (!enabled) {
+        log('info', '[yantai-worker] cron_enabled 未开启，跳过本轮定时巡检');
+        return;
+      }
+
+      const ctx = buildOrchestratorCtx(env);
+      try {
+        if (controller.cron === '0 */6 * * *') {
+          const alerts = await runDriftAuditCron(ctx);
+          log('info', `[yantai-worker] 配置漂移巡检完成：${alerts.join(', ') || '无漂移'}`);
+        } else {
+          const results = await runPrSweepCron(ctx);
+          log('info', `[yantai-worker] PR 定时巡检完成：${results.join(', ') || '无开放 PR'}`);
+        }
+      } catch (error) {
+        const rawMsg = error instanceof Error ? error.message : String(error);
+        log('error', `[yantai-worker] 定时巡检失败：${redactLogText(rawMsg, secrets)}`);
+      }
+    },
+  };
+}
+
+export default createGovernanceWorker();

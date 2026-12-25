@@ -1,0 +1,621 @@
+// 核心治理编排器：
+// A. 全新空仓 repository.created 全自动 M0 接入
+// B. 已有消费仓 M0.x 补丁同步（强制走三阶段人工确认，严禁自动合入）
+// C. PR 三阶段检查、AI 审查与受控自动 Squash 合并
+// D. 15 分钟 PR 巡检与 6 小时配置漂移巡检及幂等告警 Issue
+// 本模块不导入任何 node:* 依赖，可在 Cloudflare Workers 原生运行。
+import {
+  BRAND,
+  desiredBaselineRuleset,
+  desiredGovChecksRuleset,
+  evaluateRulesets,
+  managedFiles,
+  mergeManagedFile,
+  partialManagedFiles,
+  seedFiles,
+  validateConsumerRepoName,
+  validateRepoName,
+} from '../packages/core/index.ts';
+import {
+  evaluateGovernance,
+  parseApprovalComment,
+  runAutoReview,
+  type AiReviewEnv,
+  type GovernanceEvaluation,
+} from '../packages/checks/index.ts';
+import {
+  acquireRepoLease,
+  getLatestRevocationAt,
+  isAutomationEnabled,
+  recordRevocation,
+  releaseRepoLease,
+  type D1Like,
+} from './db.ts';
+import type { GitHubGateway, RepoDetails } from './github-client.ts';
+import type { QueueEventPayload } from './security.ts';
+
+export type OrchestratorContext = Readonly<{
+  db: D1Like;
+  gh: GitHubGateway;
+  adminAppId: number;
+  reviewerAppId: number;
+  aiEnv: AiReviewEnv;
+  hookFiles?: Readonly<Record<string, string>>;
+  fetchImpl?: typeof fetch;
+  now?: () => string;
+}>;
+
+export type OnboardingResult = Readonly<{
+  action: 'onboarded' | 'skipped' | 'lease-busy' | 'disabled';
+  reason?: string;
+  milestoneNumber?: number;
+  issueNumber?: number;
+  prNumber?: number;
+}>;
+
+export type PatchSyncResult = Readonly<{
+  action: 'patch-pr-opened' | 'up-to-date' | 'conflict' | 'skipped' | 'lease-busy';
+  milestoneTitle?: string;
+  issueNumber?: number;
+  prNumber?: number;
+  conflicts?: readonly string[];
+  reason?: string;
+}>;
+
+export type PrProcessResult = Readonly<{
+  action: 'merged' | 'awaiting-human' | 'blocked' | 'auto-review-failed' | 'merge-disabled' | 'skipped';
+  evaluation?: GovernanceEvaluation;
+  mergeSha?: string;
+  reason?: string;
+}>;
+
+const NEEDS_HUMAN_LABEL = 'needs-human-review';
+const SYNC_CMD_RE = /^\/yantai\s+sync$/;
+const M0_PATCH_RE = /^M0\.(\d+)\b/;
+
+function isCompliantPublicRepo(repo: RepoDetails, allowGovRepos = false): { ok: boolean; reason?: string } {
+  if (repo.owner.toLowerCase() !== BRAND.orgName.toLowerCase()) {
+    return { ok: false, reason: '非本组织仓库' };
+  }
+  if (repo.private) return { ok: false, reason: '跳过私有仓库' };
+  if (repo.fork) return { ok: false, reason: '跳过 fork 仓库' };
+  if (repo.archived) return { ok: false, reason: '跳过已归档仓库' };
+  if (repo.objectFormat.toLowerCase() !== 'sha256') return { ok: false, reason: '对象格式非 sha256' };
+  const check = allowGovRepos ? validateRepoName(repo.name) : validateConsumerRepoName(repo.name);
+  if (!check.ok) return { ok: false, reason: check.reason };
+  return { ok: true };
+}
+
+function buildDesiredConsumerBundle(
+  repoName: string,
+  hookFiles: Readonly<Record<string, string>>
+): Readonly<Record<string, string>> {
+  return {
+    ...managedFiles(repoName, hookFiles),
+    ...partialManagedFiles(),
+    ...seedFiles(repoName),
+  };
+}
+
+function nextPatchVersion(existingTitles: readonly string[]): string {
+  let max = 0;
+  for (const title of existingTitles) {
+    const match = M0_PATCH_RE.exec(title);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isSafeInteger(n) && n > max) max = n;
+    }
+  }
+  return `M0.${max + 1}`;
+}
+
+export async function runEmptyRepoOnboarding(
+  ctx: OrchestratorContext,
+  repoName: string,
+  holder: string
+): Promise<OnboardingResult> {
+  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
+  const repo = await ctx.gh.getRepo(repoName);
+  const check = isCompliantPublicRepo(repo, false);
+  if (!check.ok) {
+    return { action: 'skipped', reason: check.reason };
+  }
+
+  const enabled = await isAutomationEnabled(ctx.db, 'onboarding_enabled');
+  if (!enabled) {
+    return { action: 'disabled', reason: 'D1 开关 onboarding_enabled 未开启' };
+  }
+
+  const leased = await acquireRepoLease(ctx.db, repo.name, holder, nowIso);
+  if (!leased) {
+    return { action: 'lease-busy', reason: '仓库当前正由其他任务持有租约' };
+  }
+
+  try {
+    const isEmpty = await ctx.gh.isEmptyRepo(repo.name);
+    const milestones = await ctx.gh.listMilestones(repo.name);
+    let m0 = milestones.find((m) => m.title === BRAND.m0Title);
+
+    // 非空仓且没有未关闭 M0 里程碑时，不再执行空仓初始化，避免误覆盖已有消费仓。
+    if (!isEmpty && (!m0 || m0.state === 'closed')) {
+      return { action: 'skipped', reason: '仓库非空且已完成 M0 初始化，请改走 M0.x 补丁同步流程' };
+    }
+
+    await ctx.gh.alignRepoSettings(repo.name);
+    await ctx.gh.reconcileRepoLabels(repo.name);
+
+    if (isEmpty) {
+      await ctx.gh.createInitialRootCommit(repo.name, {
+        'README.md': `# ${repo.name}\n`,
+      });
+    }
+
+    await ctx.gh.ensureRuleset(repo.name, desiredBaselineRuleset());
+
+    if (!m0) {
+      m0 = await ctx.gh.createMilestone(
+        repo.name,
+        BRAND.m0Title,
+        `为 ${BRAND.orgName}/${repo.name} 完成首次全自动治理基线接入、规则集激活与受管文件初始化。`
+      );
+    }
+
+    const issues = await ctx.gh.listIssues(repo.name, 'all');
+    let m0Issue = issues.find((i) => i.milestoneNumber === m0!.number && i.title.includes('初始化治理基线'));
+    if (!m0Issue) {
+      m0Issue = await ctx.gh.createIssue(repo.name, {
+        title: `初始化治理基线（${BRAND.managedBaselineVersion}）`,
+        body: [
+          '### 交付目标',
+          '',
+          `为新消费仓 \`${BRAND.orgName}/${repo.name}\` 自动落盘受管治理文件、局部受管区块、扩展区初始占位、默认标签及基线规则集。`,
+          '',
+          '### 范围与不做项',
+          '',
+          '- 自动完成：仓库设置对齐、基线与必需检查规则集、受管区与扩展区初始模板。',
+          '- 后续人工待办（不阻塞本单关闭）：补充 `PROJECT.md` 架构说明、按需配置 `.github/gov-ext/` 与业务 CI。',
+          '',
+          '### 可验证的验收条件',
+          '',
+          '- M0 接入 PR 合并至 `main`，且 `Yantai governance required checks` 规则集已激活。',
+        ].join('\n'),
+        milestoneNumber: m0.number,
+        labels: ['governance'],
+        type: 'Task',
+      });
+    }
+
+    const bundle = buildDesiredConsumerBundle(repo.name, ctx.hookFiles ?? {});
+    const branch = 'chore/gov-sync-m0';
+    let pr = await ctx.gh.findPullRequestByHead(repo.name, branch);
+    let headSha: string;
+    if (!pr) {
+      headSha = await ctx.gh.upsertBranchWithFiles(
+        repo.name,
+        branch,
+        'main',
+        bundle,
+        `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`
+      );
+      pr = await ctx.gh.createPullRequest(repo.name, {
+        title: `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`,
+        body: `本 PR 完成新消费仓首次全自动 M0 治理基线接入。\n\nCloses #${m0Issue.number}\n`,
+        head: branch,
+        base: 'main',
+      });
+    } else {
+      headSha = pr.headSha;
+    }
+
+    // 仅在全新空仓首次 M0 接入流程内允许自动合并初始化 PR。
+    await ctx.gh.squashMergePullRequest(
+      repo.name,
+      pr.number,
+      headSha,
+      `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`
+    );
+    await ctx.gh.deleteBranch(repo.name, branch);
+
+    await ctx.gh.ensureRuleset(repo.name, desiredGovChecksRuleset(ctx.adminAppId, ctx.reviewerAppId));
+    if (m0.state !== 'closed') {
+      await ctx.gh.closeMilestone(repo.name, m0.number);
+    }
+
+    return {
+      action: 'onboarded',
+      milestoneNumber: m0.number,
+      issueNumber: m0Issue.number,
+      prNumber: pr.number,
+    };
+  } finally {
+    await releaseRepoLease(ctx.db, repo.name, holder);
+  }
+}
+
+export async function runConsumerPatchSync(
+  ctx: OrchestratorContext,
+  repoName: string,
+  holder: string,
+  summary = '同步治理基线'
+): Promise<PatchSyncResult> {
+  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
+  const repo = await ctx.gh.getRepo(repoName);
+  const check = isCompliantPublicRepo(repo, false);
+  if (!check.ok) {
+    return { action: 'skipped', reason: check.reason };
+  }
+
+  const leased = await acquireRepoLease(ctx.db, repo.name, holder, nowIso);
+  if (!leased) {
+    return { action: 'lease-busy', reason: '仓库当前正由其他任务持有租约' };
+  }
+
+  try {
+    const desired = buildDesiredConsumerBundle(repo.name, ctx.hookFiles ?? {});
+    const toWrite: Record<string, string> = {};
+    const conflicts: string[] = [];
+
+    for (const [path, desiredContent] of Object.entries(desired)) {
+      const existing = await ctx.gh.getFileContent(repo.owner, repo.name, path, 'main');
+      const merged = mergeManagedFile(path, existing, desiredContent, repo.name);
+      if (merged.action === 'conflict') {
+        conflicts.push(`${path}: ${merged.reason}`);
+      } else if (merged.action === 'create' || merged.action === 'update') {
+        toWrite[path] = merged.content;
+      }
+    }
+
+    if (conflicts.length > 0) {
+      return { action: 'conflict', conflicts };
+    }
+    if (Object.keys(toWrite).length === 0) {
+      return { action: 'up-to-date' };
+    }
+
+    const milestones = await ctx.gh.listMilestones(repo.name);
+    const openPatchMilestone = milestones.find((m) => m.state === 'open' && M0_PATCH_RE.test(m.title));
+    const version = openPatchMilestone
+      ? (M0_PATCH_RE.exec(openPatchMilestone.title)?.[0] ?? nextPatchVersion(milestones.map((m) => m.title)))
+      : nextPatchVersion(milestones.map((m) => m.title));
+    const milestoneTitle = openPatchMilestone?.title ?? `${version} ${summary}`;
+
+    const milestone =
+      openPatchMilestone ??
+      (await ctx.gh.createMilestone(
+        repo.name,
+        milestoneTitle,
+        `同步 ${BRAND.orgName}/${BRAND.govRepo} 治理基线（${BRAND.managedBaselineVersion}），须经人工确认后合入。`
+      ));
+
+    const issues = await ctx.gh.listIssues(repo.name, 'all');
+    let patchIssue = issues.find((i) => i.milestoneNumber === milestone.number);
+    if (!patchIssue) {
+      patchIssue = await ctx.gh.createIssue(repo.name, {
+        title: `${version} 同步治理基线（${BRAND.managedBaselineVersion}）`,
+        body: [
+          '### 交付目标',
+          '',
+          `将最新受管治理基线（\`${BRAND.managedBaselineVersion}\`）同步至本仓。`,
+          '',
+          '### 合并要求',
+          '',
+          '- 已有消费仓的 `M0.x` 治理补丁 PR 严禁跳过人工确认，必须完成 `yantai/governance`、`yantai/auto-review` 及管理员确认后才可自动合并。',
+          '',
+          '### 可验证的验收条件',
+          '',
+          `- 补丁 PR 涉及 ${Object.keys(toWrite).length} 个受管或局部受管文件，合并后与基线一致且不覆盖扩展区。`,
+        ].join('\n'),
+        milestoneNumber: milestone.number,
+        labels: ['governance'],
+        type: 'Task',
+      });
+    }
+
+    const slug = version.toLowerCase().replace('.', '-');
+    const branch = `chore/gov-sync-${slug}`;
+    let pr = await ctx.gh.findPullRequestByHead(repo.name, branch);
+    if (!pr) {
+      await ctx.gh.upsertBranchWithFiles(
+        repo.name,
+        branch,
+        'main',
+        toWrite,
+        `chore(gov): 同步 ${version} 治理基线`
+      );
+      pr = await ctx.gh.createPullRequest(repo.name, {
+        title: `chore(gov): 同步 ${version} 治理基线`,
+        body: `本 PR 为已有消费仓治理补丁同步，必须经过完整三阶段人工确认流程后才可合入。\n\nCloses #${patchIssue.number}\n`,
+        head: branch,
+        base: 'main',
+      });
+    }
+
+    // 安全硬约束：已有消费仓 M0.x 补丁 PR 严禁在此自动合并，一律交由流程 C 等待人工确认。
+    return {
+      action: 'patch-pr-opened',
+      milestoneTitle: milestone.title,
+      issueNumber: patchIssue.number,
+      prNumber: pr.number,
+    };
+  } finally {
+    await releaseRepoLease(ctx.db, repo.name, holder);
+  }
+}
+
+async function ensureAutoReviewCompleted(
+  ctx: OrchestratorContext,
+  repoName: string,
+  prNumber: number,
+  headSha: string
+): Promise<{ ok: boolean; error?: string }> {
+  const existingRuns = await ctx.gh.listCheckRuns(repoName, headSha);
+  const doneRun = existingRuns.find(
+    (r) => r.name === BRAND.checkAutoReview && r.appId === ctx.reviewerAppId && r.status === 'completed'
+  );
+  if (doneRun) {
+    return { ok: doneRun.conclusion === 'success' };
+  }
+
+  const pr = await ctx.gh.getPullRequest(repoName, prNumber);
+  const diffFiles = await ctx.gh.listPullDiffFiles(repoName, prNumber);
+  const reviewRes = await runAutoReview(
+    {
+      repository: `${BRAND.orgName}/${repoName}`,
+      prNumber,
+      prTitle: pr.title,
+      prBody: pr.body,
+      headSha,
+      files: diffFiles,
+    },
+    ctx.aiEnv,
+    { fetchImpl: ctx.fetchImpl }
+  );
+
+  await ctx.gh.publishCheckRun('reviewer', repoName, {
+    name: BRAND.checkAutoReview,
+    headSha,
+    status: 'completed',
+    conclusion: reviewRes.checkConclusion,
+    title: reviewRes.ok ? '自动化与 AI 审查已完成' : '自动化与 AI 审查未完成',
+    summary: reviewRes.checkSummary,
+  });
+
+  if (reviewRes.ok) {
+    await ctx.gh.postPullReview(repoName, prNumber, headSha, reviewRes.reviewBody);
+    return { ok: true };
+  }
+  return { ok: false, error: reviewRes.errorMessage };
+}
+
+export async function processPullRequest(
+  ctx: OrchestratorContext,
+  repoName: string,
+  prNumber: number
+): Promise<PrProcessResult> {
+  const repo = await ctx.gh.getRepo(repoName);
+  const check = isCompliantPublicRepo(repo, true);
+  if (!check.ok) {
+    return { action: 'skipped', reason: check.reason };
+  }
+
+  const pr = await ctx.gh.getPullRequest(repoName, prNumber);
+  if (pr.state !== 'open' || pr.draft) {
+    return { action: 'skipped', reason: `PR #${prNumber} 非开放非草稿状态` };
+  }
+
+  const reviewState = await ensureAutoReviewCompleted(ctx, repoName, prNumber, pr.headSha);
+
+  const evaluation = await evaluateGovernance(
+    {
+      repo,
+      prNumber,
+      adminAppId: ctx.adminAppId,
+      reviewerAppId: ctx.reviewerAppId,
+      enforceGovChecksRuleset: true,
+    },
+    {
+      getRulesets: (r) => ctx.gh.getRulesets(r),
+      getPullRequest: (r, n) => ctx.gh.getPullRequest(r, n),
+      listPullFiles: (r, n, p, pp) => ctx.gh.listPullFiles(r, n, p, pp),
+      listPullCommits: (r, n, p, pp) => ctx.gh.listPullCommits(r, n, p, pp),
+      getIssue: (o, r, n) => ctx.gh.getIssue(o, r, n),
+      listBlockedBy: (o, r, n, p, pp) => ctx.gh.listBlockedBy(o, r, n, p, pp),
+      getFileContent: (o, r, path, ref) => ctx.gh.getFileContent(o, r, path, ref),
+      listCheckRuns: (r, sha) => ctx.gh.listCheckRuns(r, sha),
+      listPullComments: (r, n, p, pp) => ctx.gh.listPullComments(r, n, p, pp),
+      getRevokedAt: (repoId, n) => getLatestRevocationAt(ctx.db, repoId, n),
+      isActiveOrgAdmin: (login) => ctx.gh.isActiveOrgAdmin(login),
+    }
+  );
+
+  const conclusion: 'success' | 'action_required' | 'failure' =
+    evaluation.status === 'approved'
+      ? 'success'
+      : evaluation.status === 'awaiting-human'
+        ? 'action_required'
+        : 'failure';
+
+  const summaryLines =
+    evaluation.status === 'approved'
+      ? [`全部检查与人工确认已通过（审批人：${evaluation.approverLogin ?? '未知'}）。`]
+      : evaluation.status === 'awaiting-human'
+        ? [
+            '前置自动化与 AI 审查已全部完成，请活跃组织管理员发表未编辑评论确认：',
+            `\`${evaluation.expectedCommand}\``,
+            ...evaluation.violations.map((v) => `- ${v.message}`),
+          ]
+        : [
+            `检查未通过（阶段：${evaluation.stage}）：`,
+            ...evaluation.violations.map((v) => `- [${v.code}] ${v.message}`),
+          ];
+
+  await ctx.gh.publishCheckRun('admin', repoName, {
+    name: BRAND.checkGovernance,
+    headSha: pr.headSha,
+    status: 'completed',
+    conclusion,
+    title:
+      conclusion === 'success'
+        ? '治理检查与人工确认已通过'
+        : conclusion === 'action_required'
+          ? '待人工确认'
+          : '治理检查阻断',
+    summary: summaryLines.join('\n'),
+  });
+
+  const shouldHaveLabel = evaluation.readyForHuman && !evaluation.approved;
+  const hasLabel = pr.labels.includes(NEEDS_HUMAN_LABEL);
+  if (shouldHaveLabel !== hasLabel) {
+    await ctx.gh.syncLabelOnPr(repoName, prNumber, NEEDS_HUMAN_LABEL, shouldHaveLabel);
+  }
+
+  if (!reviewState.ok && evaluation.status !== 'approved') {
+    return { action: 'auto-review-failed', evaluation, reason: reviewState.error };
+  }
+  if (evaluation.status === 'blocked') {
+    return { action: 'blocked', evaluation };
+  }
+  if (evaluation.status === 'awaiting-human') {
+    return { action: 'awaiting-human', evaluation };
+  }
+
+  // 熔断开关（fail-closed）：开关关闭或 D1 故障时严禁执行合并。
+  const mergeAllowed = await isAutomationEnabled(ctx.db, 'auto_merge_enabled');
+  if (!mergeAllowed) {
+    return { action: 'merge-disabled', evaluation, reason: 'D1 熔断开关 auto_merge_enabled 未开启' };
+  }
+
+  // 确认当前 headSha 上不存在未完成或失败的其他必需检查（跳过刚刚发布的 yantai/governance 自身）。
+  const latestRuns = await ctx.gh.listCheckRuns(repoName, pr.headSha);
+  const otherBlocking = latestRuns.some(
+    (r) =>
+      r.name !== BRAND.checkGovernance &&
+      (r.status !== 'completed' || (r.conclusion !== 'success' && r.conclusion !== 'neutral' && r.conclusion !== 'skipped'))
+  );
+  if (otherBlocking) {
+    return { action: 'blocked', evaluation, reason: '当前提交存在未完成或失败的其他检查' };
+  }
+
+  if (!evaluation.headSha) {
+    return { action: 'blocked', evaluation, reason: '缺少有效的 headSha' };
+  }
+
+  const mergeSha = await ctx.gh.squashMergePullRequest(repoName, prNumber, evaluation.headSha, pr.title);
+  await ctx.gh.deleteBranch(repoName, pr.headRef);
+  return { action: 'merged', evaluation, mergeSha };
+}
+
+export async function handleQueueEvent(
+  ctx: OrchestratorContext,
+  payload: QueueEventPayload
+): Promise<string> {
+  if (payload.event === 'repository' && payload.action === 'created') {
+    const res = await runEmptyRepoOnboarding(ctx, payload.repository, `delivery:${payload.deliveryId}`);
+    return `onboarding:${res.action}`;
+  }
+
+  if (payload.event === 'pull_request' && payload.prNumber) {
+    if (['opened', 'reopened', 'synchronize', 'ready_for_review', 'edited'].includes(payload.action)) {
+      const res = await processPullRequest(ctx, payload.repository, payload.prNumber);
+      return `pr:${res.action}`;
+    }
+    return 'pr:ignored';
+  }
+
+  if (payload.event === 'issue_comment' && payload.action === 'created' && payload.commentAuthor && payload.commentBody) {
+    const trimmed = payload.commentBody.trim();
+    const isSyncCmd = SYNC_CMD_RE.test(trimmed);
+    const parsedApproval = parseApprovalComment(trimmed);
+    if (!isSyncCmd && !parsedApproval) {
+      return 'comment:ignored';
+    }
+
+    // 所有治理指令必须先校验活跃组织管理员身份，非管理员一律零写入。
+    const isAdmin = await ctx.gh.isActiveOrgAdmin(payload.commentAuthor);
+    if (!isAdmin) {
+      return 'comment:unauthorized';
+    }
+
+    if (isSyncCmd && !payload.isPullRequestComment) {
+      const res = await runConsumerPatchSync(ctx, payload.repository, `sync:${payload.deliveryId}`);
+      return `sync:${res.action}`;
+    }
+
+    if (payload.isPullRequestComment && payload.prNumber && parsedApproval) {
+      if (parsedApproval.kind === 'revoke') {
+        await recordRevocation(ctx.db, {
+          repositoryId: payload.repositoryId,
+          prNumber: payload.prNumber,
+          revokedAt: payload.commentCreatedAt ?? payload.receivedAt,
+          revokedBy: payload.commentAuthor,
+          commentId: payload.commentId ?? null,
+        });
+      }
+      const res = await processPullRequest(ctx, payload.repository, payload.prNumber);
+      return `comment:${parsedApproval.kind}:${res.action}`;
+    }
+    return 'comment:ignored';
+  }
+
+  return 'event:ignored';
+}
+
+export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly string[]> {
+  const results: string[] = [];
+  const repos = await ctx.gh.listOrgRepos();
+  for (const repo of repos) {
+    const check = isCompliantPublicRepo(repo, true);
+    if (!check.ok) continue;
+    const prs = await ctx.gh.listOpenPullRequests(repo.name);
+    for (const pr of prs) {
+      if (pr.draft) continue;
+      const res = await processPullRequest(ctx, repo.name, pr.number);
+      results.push(`${repo.name}#${pr.number}:${res.action}`);
+    }
+  }
+  return results;
+}
+
+export async function runDriftAuditCron(ctx: OrchestratorContext): Promise<readonly string[]> {
+  const alerts: string[] = [];
+  const repos = await ctx.gh.listOrgRepos();
+  const govIssues = await ctx.gh.listIssues(BRAND.govRepo, 'open');
+
+  for (const repo of repos) {
+    const check = isCompliantPublicRepo(repo, true);
+    if (!check.ok) continue;
+    const rulesets = await ctx.gh.getRulesets(repo.name);
+    const evalResult = evaluateRulesets(rulesets, repo.name, {
+      adminAppId: ctx.adminAppId,
+      reviewerAppId: ctx.reviewerAppId,
+    });
+    if (evalResult.status === 'compliant') continue;
+
+    const title = `[配置漂移] ${BRAND.orgName}/${repo.name}`;
+    const existing = govIssues.find((i) => i.title === title);
+    if (!existing) {
+      await ctx.gh.createIssue(BRAND.govRepo, {
+        title,
+        body: [
+          '### 实际行为',
+          '',
+          `定时巡检发现仓库 \`${BRAND.orgName}/${repo.name}\` 的规则集状态为 \`${evalResult.status}\`，漂移项：\`${evalResult.drift.join(', ')}\`。`,
+          '',
+          '### 预期行为',
+          '',
+          `仓库应保持合规基线与治理规则集。`,
+          '',
+          '### 处理建议',
+          '',
+          '- 核实变更原因后，通过管理员 `/yantai sync` 或受控回退 PR 恢复配置。',
+        ].join('\n'),
+        labels: ['governance'],
+        type: 'Bug',
+      });
+      alerts.push(`created:${repo.name}`);
+    } else {
+      alerts.push(`existing:${repo.name}#${existing.number}`);
+    }
+  }
+  return alerts;
+}

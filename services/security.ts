@@ -1,0 +1,268 @@
+// Worker 安全原语：固定安全响应头、严格路由校验、恒定时间 HMAC-SHA256、
+// 队列签名信封、GitHub App RS256 JWT 签发与日志脱敏。
+// 本模块不导入任何 node:* 依赖，仅使用标准 Web Crypto API。
+import { BRAND } from '../packages/core/index.ts';
+
+export const SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  'content-type': 'application/json; charset=utf-8',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'no-referrer',
+  'cache-control': 'no-store',
+  'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
+  'strict-transport-security': 'max-age=31536000; includeSubDomains',
+});
+
+export function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...SECURITY_HEADERS },
+  });
+}
+
+export type RouteMatch = 'webhook' | 'health' | 'reject';
+
+const WEBHOOK_PATH = `${BRAND.routePrefix}/github`;
+const HEALTH_PATH = `${BRAND.routePrefix}/health`;
+
+export function validateWebhookRoute(rawUrl: string): RouteMatch {
+  // 在未执行任何 URL 解码或路径归一化之前检查原始路径，阻断编码斜杠、路径穿越与裸 /github。
+  let withoutScheme: string;
+  const schemeIdx = rawUrl.indexOf('://');
+  if (schemeIdx !== -1) {
+    const slashIdx = rawUrl.indexOf('/', schemeIdx + 3);
+    withoutScheme = slashIdx === -1 ? '/' : rawUrl.slice(slashIdx);
+  } else {
+    withoutScheme = rawUrl;
+  }
+
+  const queryIdx = withoutScheme.indexOf('?');
+  const hashIdx = withoutScheme.indexOf('#');
+  let cutIdx = withoutScheme.length;
+  if (queryIdx !== -1 && queryIdx < cutIdx) cutIdx = queryIdx;
+  if (hashIdx !== -1 && hashIdx < cutIdx) cutIdx = hashIdx;
+  const rawPath = withoutScheme.slice(0, cutIdx);
+
+  if (!rawPath.startsWith('/')) return 'reject';
+  const lower = rawPath.toLowerCase();
+  if (
+    lower.includes('%2f') ||
+    lower.includes('%5c') ||
+    lower.includes('%00') ||
+    lower.includes('%2e') ||
+    rawPath.includes('\\') ||
+    rawPath.includes('..') ||
+    rawPath.includes('//')
+  ) {
+    return 'reject';
+  }
+
+  if (rawPath === WEBHOOK_PATH) return 'webhook';
+  if (rawPath === HEALTH_PATH) return 'health';
+  return 'reject';
+}
+
+export function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> | null {
+  if (hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+async function importHmacKey(secret: string): Promise<CryptoKey> {
+  const raw = new TextEncoder().encode(secret);
+  return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+}
+
+export async function computeHmacSha256Hex(secret: string, body: Uint8Array<ArrayBuffer>): Promise<string> {
+  const key = await importHmacKey(secret);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, body));
+  return bytesToHex(sig);
+}
+
+const SIG_HEADER_RE = /^sha256=([0-9a-f]{64})$/;
+
+export async function verifyGitHubSignature(
+  secret: string,
+  bodyBytes: Uint8Array<ArrayBuffer>,
+  signatureHeader: string | null
+): Promise<boolean> {
+  if (!secret || typeof signatureHeader !== 'string') return false;
+  const match = SIG_HEADER_RE.exec(signatureHeader.trim());
+  if (!match) return false;
+  const provided = hexToBytes(match[1]);
+  if (!provided) return false;
+  const expectedHex = await computeHmacSha256Hex(secret, bodyBytes);
+  const expected = hexToBytes(expectedHex);
+  if (!expected) return false;
+  return timingSafeEqualBytes(provided, expected);
+}
+
+export type QueueEventPayload = Readonly<{
+  deliveryId: string;
+  event: string;
+  action: string;
+  repository: string;
+  repositoryId: number;
+  prNumber?: number;
+  issueNumber?: number;
+  commentId?: number;
+  commentBody?: string;
+  commentAuthor?: string;
+  commentCreatedAt?: string;
+  commentUpdatedAt?: string;
+  isPullRequestComment?: boolean;
+  receivedAt: string;
+}>;
+
+export type SignedQueueEnvelope = Readonly<{
+  payload: QueueEventPayload;
+  signature: string;
+}>;
+
+function canonicalQueueBytes(payload: QueueEventPayload): Uint8Array<ArrayBuffer> {
+  const canonical = JSON.stringify({
+    deliveryId: payload.deliveryId,
+    event: payload.event,
+    action: payload.action,
+    repository: payload.repository,
+    repositoryId: payload.repositoryId,
+    prNumber: payload.prNumber ?? null,
+    issueNumber: payload.issueNumber ?? null,
+    commentId: payload.commentId ?? null,
+    commentBody: payload.commentBody ?? null,
+    commentAuthor: payload.commentAuthor ?? null,
+    commentCreatedAt: payload.commentCreatedAt ?? null,
+    commentUpdatedAt: payload.commentUpdatedAt ?? null,
+    isPullRequestComment: payload.isPullRequestComment ?? false,
+    receivedAt: payload.receivedAt,
+  });
+  return new TextEncoder().encode(canonical);
+}
+
+export async function signQueueEnvelope(
+  secret: string,
+  payload: QueueEventPayload
+): Promise<SignedQueueEnvelope> {
+  if (!secret) throw new Error('缺少 QUEUE_SECRET');
+  const signature = await computeHmacSha256Hex(secret, canonicalQueueBytes(payload));
+  return Object.freeze({ payload: Object.freeze({ ...payload }), signature });
+}
+
+export async function verifyQueueEnvelope(
+  secret: string,
+  envelope: unknown
+): Promise<QueueEventPayload | null> {
+  if (!secret || !envelope || typeof envelope !== 'object' || Array.isArray(envelope)) return null;
+  const record = envelope as Record<string, unknown>;
+  if (typeof record.signature !== 'string' || !/^[0-9a-f]{64}$/.test(record.signature)) return null;
+  const payload = record.payload;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const p = payload as Record<string, unknown>;
+  if (
+    typeof p.deliveryId !== 'string' ||
+    typeof p.event !== 'string' ||
+    typeof p.action !== 'string' ||
+    typeof p.repository !== 'string' ||
+    typeof p.repositoryId !== 'number' ||
+    typeof p.receivedAt !== 'string'
+  ) {
+    return null;
+  }
+  const typed = p as QueueEventPayload;
+  const expectedHex = await computeHmacSha256Hex(secret, canonicalQueueBytes(typed));
+  const provided = hexToBytes(record.signature);
+  const expected = hexToBytes(expectedHex);
+  if (!provided || !expected || !timingSafeEqualBytes(provided, expected)) return null;
+  return Object.freeze({ ...typed });
+}
+
+function base64UrlEncodeBytes(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function pemToPkcs8Bytes(pkcs8Pem: string): Uint8Array<ArrayBuffer> {
+  const cleaned = pkcs8Pem
+    .replace(/-----BEGIN PRIVATE KEY-----/g, '')
+    .replace(/-----END PRIVATE KEY-----/g, '')
+    .replace(/\s+/g, '');
+  if (!cleaned) {
+    throw new Error('GitHub App 私钥格式无效，须为 PKCS#8 PEM');
+  }
+  return decodeBase64ToBytes(cleaned);
+}
+
+export async function mintAppJwt(
+  appId: number | string,
+  pkcs8Pem: string,
+  nowSec = Math.floor(Date.now() / 1000)
+): Promise<string> {
+  const header = base64UrlEncodeBytes(new TextEncoder().encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
+  const claims = base64UrlEncodeBytes(
+    new TextEncoder().encode(
+      JSON.stringify({
+        iat: nowSec - 60,
+        exp: nowSec + 540,
+        iss: String(appId),
+      })
+    )
+  );
+  const signingInput = `${header}.${claims}`;
+  const key = await crypto.subtle.importKey(
+    'pkcs8',
+    pemToPkcs8Bytes(pkcs8Pem),
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = new Uint8Array(
+    await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(signingInput))
+  );
+  return `${signingInput}.${base64UrlEncodeBytes(sig)}`;
+}
+
+export function redactLogText(text: string, secrets: readonly (string | undefined)[] = []): string {
+  let out = String(text ?? '');
+  for (const secret of secrets) {
+    if (secret && secret.length >= 4) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  out = out
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PEM]')
+    .replace(/\bgh[psour]_[A-Za-z0-9_]{16,}\b/g, '[REDACTED_GH_TOKEN]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]');
+  return out;
+}
