@@ -45,7 +45,7 @@
 
 | App 标识 | 职责范围 | 最小权限 | Webhook 订阅 |
 | --- | --- | --- | --- |
-| `Yantai Admin`（`yantai-admin`） | 对齐仓库设置与安全开关，管理 Rulesets、Issue、里程碑和标签，接收事件并产出必需检查 `yantai/governance` | 写：`administration`、`checks`、`issues`、`pull_requests`（仅标签与状态维护）；读：`contents`、`members`、`metadata` | 开启：`repository`、`pull_request`、`issues`、`issue_comment`、`issue_dependencies`（不订阅 `check_run` 与 `check_suite`） |
+| `Yantai Admin`（`yantai-admin`） | 对齐仓库设置与安全开关，管理 Rulesets、Issue、里程碑和标签，接收事件并产出必需检查 `yantai/governance` | 写：`administration`、`checks`、`issues`、`pull_requests`（仅标签与状态维护）；读：`contents`、`members`、`metadata` | 开启：`repository`、`pull_request`、`issues`、`issue_comment`、`issue_dependencies`、`check_run`（仅处理按钮 `requested_action`，其余在入口直接丢弃；不订阅 `check_suite`） |
 | `Yantai Writer`（`yantai-writer`） | 为空仓创建签名根提交，推送受管同步分支，创建或更新受管接入与补丁 PR | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
 | `Yantai Reviewer`（`yantai-reviewer`） | 执行自动化规则审核与 AI 审查，发表结构化中文 Review，产出必需检查 `yantai/auto-review` | 写：`checks`、`pull_requests`（仅评论与 Review）；读：`contents`、`issues`、`metadata` | 关闭 |
 | `Yantai Merger`（`yantai-merger`） | 仅在全部前置检查与人工确认通过且熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支 | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
@@ -89,7 +89,7 @@
 
 ### 3.4 标签与 Issue Type 派生机制
 
-- 组织默认标签剔除 GitHub 原生中无用或与原生 Type 重复的标签（`good first issue`、`help wanted`、`invalid`、`bug`、`enhancement`），保留协作标签（`documentation`、`dependencies`、`duplicate`、`wontfix`、`question`）与受管治理标签（`governance`、`needs-human-review`、`risk:low`、`risk:high`、`priority:urgent`、`priority:high`、`priority:medium`、`priority:low`）。
+- 组织默认标签剔除 GitHub 原生中无用或与原生 Type 重复的标签（`good first issue`、`help wanted`、`invalid`、`bug`、`enhancement`），保留协作标签（`documentation`、`dependencies`、`duplicate`、`wontfix`、`question`）与受管治理标签（`governance`、`awaiting-approval`、`risk:low`、`risk:high`、`priority:urgent`、`priority:high`、`priority:medium`、`priority:low`）。
 - 消费仓可在 `.github/gov-ext/labels.json` 中按受控命名空间（如 `area:*`、`module:*`）派生自定义标签，禁止与原生 Type、Planning Status 或治理保留前缀冲突，由云端自动同步到仓库 Labels。
 - 组织原生启用五类 Issue Type（`Task`、`Bug`、`Feature`、`Design`、`Spike`）。消费仓可在 `.github/gov-ext/issue-types.json` 中定义派生子类型（同步为 `subtype:<名称>` 标签），每项必须声明 `extends` 指向上述五类之一；`yantai/governance` 核验主 Issue 时，若存在 `subtype:*` 标签，必须确认其已登记且当前 Issue 原生 Type 与 `extends` 目标一致，否则阻断放行。
 
@@ -116,12 +116,12 @@
    - 仓库自有产品 CI 必需检查（若已配置）。
    - `yantai/auto-review`（由 `yantai-reviewer` 产出，默认 `step-5`）：严格依据 Diff、Issue、治理规则和证据诚实度生成结构化中文 JSON 报告并发表 PR Review。**采用策略 B**：只要审查运行完成并成功输出合法结构化中文报告即判通过并推给人工裁决；仅在未完成、超时或输出无法解析时阻断进入阶段二。
 2. **阶段二：推送人工确认**
-   - 自动打标 `needs-human-review`，汇总自动化规则检查与 AI 审查报告。
-   - 计算 SHA-256 绑定摘要（绑定仓库 ID、Issue、PR、Base/Head SHA、协议版本、Issue 摘要、自动审核报告摘要和 `Refs`/`Closes` 模式），并在检查摘要中打印精确命令：中间 PR 使用 `/yantai approve <摘要>`，最终交付 PR 使用 `/yantai approve-close <摘要>`，撤销使用 `/yantai revoke`。
+   - 自动打标 `awaiting-approval`，汇总自动化规则检查与 AI 审查报告。
+   - 计算 SHA-256 绑定摘要（绑定仓库 ID、Issue、PR、Base/Head SHA、协议版本、Issue 摘要、自动审核报告摘要和 `Refs`/`Closes` 模式），在 `yantai/governance` 检查页提供原生操作按钮（`批准并合并` / `批准暂不关单`），并附带 12 位短摘要备用命令（兼容完整 64 位与上方中文备注）：中间 PR 使用 `/yantai approve <12位短摘要>`，最终交付 PR 使用 `/yantai approve-close <12位短摘要>`，撤销使用 `/yantai revoke`。
 3. **阶段三：人工确认后受控自动 Squash 合并**
-   - 活跃组织管理员发表未编辑的确认评论，且评论时间严格晚于 D1 `revocations` 中记录的最大撤销时间。
-   - `yantai/governance` 执行 TOCTOU 二次全量回读校验（PR、Issue、评论、Ruleset 和撤销账本均未发生变化）后变为通过状态。
-   - `yantai-merger` 确认全部必需检查通过且 D1 熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支。
+   - 活跃组织管理员可通过以下任一方式完成确认：点击 `yantai/governance` 检查页原生操作按钮（其所属 Check Run 的 `completed_at` 须严格晚于 D1 `revocations` 中记录的最大撤销时间，杜绝撤销前点击延迟到达绕过），或发表未编辑的确认评论（评论创建时间须严格晚于最大撤销时间）。
+   - `yantai/governance` 针对两种审批路径均执行 TOCTOU 二次全量回读校验（PR、Issue、Ruleset、撤销账本、评论原文及审批人活跃管理员身份均未发生变化）后变为通过状态。
+   - `yantai-merger` 确认全部必需检查通过且 D1 熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支；随后由已有 `issues: write` 权限的 `yantai-admin` 显式关闭本仓 `Closes #N` 关联单与开放的 `M0.x` 补丁里程碑。
 
 ### 5.3 新仓全自动 M0 接入与消费仓 `M0.x` 补丁同步
 

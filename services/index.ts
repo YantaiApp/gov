@@ -129,6 +129,14 @@ function buildMinimalProjection(
   const issueObj = raw.issue as Record<string, unknown> | undefined;
   const commentObj = raw.comment as Record<string, unknown> | undefined;
   const commentUser = commentObj?.user as Record<string, unknown> | undefined;
+  const checkRunObj = raw.check_run as Record<string, unknown> | undefined;
+  const checkRunAppObj = checkRunObj?.app as Record<string, unknown> | undefined;
+  const checkRunPrs = Array.isArray(checkRunObj?.pull_requests)
+    ? (checkRunObj.pull_requests as Array<Record<string, unknown>>)
+    : [];
+  const checkRunPrNo = typeof checkRunPrs[0]?.number === 'number' ? checkRunPrs[0].number : undefined;
+  const requestedAction = raw.requested_action as Record<string, unknown> | undefined;
+  const senderObj = raw.sender as Record<string, unknown> | undefined;
   const isPrComment = Boolean(issueObj?.pull_request);
 
   return {
@@ -141,7 +149,9 @@ function buildMinimalProjection(
       ? { prNumber: prObj.number }
       : isPrComment && typeof issueObj?.number === 'number'
         ? { prNumber: issueObj.number }
-        : {}),
+        : checkRunPrNo !== undefined
+          ? { prNumber: checkRunPrNo }
+          : {}),
     ...(!isPrComment && typeof issueObj?.number === 'number' ? { issueNumber: issueObj.number } : {}),
     ...(typeof commentObj?.id === 'number' ? { commentId: commentObj.id } : {}),
     ...(typeof commentObj?.body === 'string' ? { commentBody: commentObj.body } : {}),
@@ -149,6 +159,12 @@ function buildMinimalProjection(
     ...(typeof commentObj?.created_at === 'string' ? { commentCreatedAt: commentObj.created_at } : {}),
     ...(typeof commentObj?.updated_at === 'string' ? { commentUpdatedAt: commentObj.updated_at } : {}),
     ...(isPrComment ? { isPullRequestComment: true } : {}),
+    ...(typeof requestedAction?.identifier === 'string' ? { actionIdentifier: requestedAction.identifier } : {}),
+    ...(event === 'check_run' && typeof senderObj?.login === 'string' ? { actionActor: senderObj.login } : {}),
+    ...(typeof checkRunObj?.head_sha === 'string' ? { checkRunHeadSha: checkRunObj.head_sha } : {}),
+    ...(typeof checkRunObj?.completed_at === 'string' ? { checkRunCompletedAt: checkRunObj.completed_at } : {}),
+    ...(typeof checkRunObj?.name === 'string' ? { checkRunName: checkRunObj.name } : {}),
+    ...(typeof checkRunAppObj?.id === 'number' ? { checkRunAppId: checkRunAppObj.id } : {}),
     receivedAt,
   };
 }
@@ -231,6 +247,11 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
       }
       if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
         return jsonResponse({ error: 'invalid_payload' }, 400);
+      }
+
+      // 边缘硬过滤：仅放行 Check Run 原生操作按钮点击事件（requested_action），其余 check_run 事件零入队、零 D1 写入。
+      if (event === 'check_run' && rawPayload.action !== 'requested_action') {
+        return jsonResponse({ ok: true, ignored: true }, 200);
       }
 
       const receivedAt = now();

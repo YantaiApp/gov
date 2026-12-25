@@ -21,9 +21,11 @@ import {
 } from '../packages/core/index.ts';
 import {
   evaluateGovernance,
+  formatCheckRunActionId,
   parseApprovalComment,
   runAutoReview,
   type AiReviewEnv,
+  type ButtonApprovalInput,
   type GovernanceEvaluation,
 } from '../packages/checks/index.ts';
 import {
@@ -72,7 +74,7 @@ export type PrProcessResult = Readonly<{
   reason?: string;
 }>;
 
-const NEEDS_HUMAN_LABEL = 'needs-human-review';
+const AWAITING_APPROVAL_LABEL = BRAND.labelAwaitingApproval;
 const SYNC_CMD_RE = /^\/yantai\s+sync$/;
 const M0_PATCH_RE = /^M0\.(\d+)\b/;
 
@@ -343,11 +345,15 @@ async function ensureAutoReviewCompleted(
   headSha: string
 ): Promise<{ ok: boolean; error?: string }> {
   const existingRuns = await ctx.gh.listCheckRuns(repoName, headSha);
-  const doneRun = existingRuns.find(
-    (r) => r.name === BRAND.checkAutoReview && r.appId === ctx.reviewerAppId && r.status === 'completed'
+  const succeededRun = existingRuns.find(
+    (r) =>
+      r.name === BRAND.checkAutoReview &&
+      r.appId === ctx.reviewerAppId &&
+      r.status === 'completed' &&
+      r.conclusion === 'success'
   );
-  if (doneRun) {
-    return { ok: doneRun.conclusion === 'success' };
+  if (succeededRun) {
+    return { ok: true };
   }
 
   const pr = await ctx.gh.getPullRequest(repoName, prNumber);
@@ -381,10 +387,17 @@ async function ensureAutoReviewCompleted(
   return { ok: false, error: reviewRes.errorMessage };
 }
 
+export type ProcessPullRequestOptions = Readonly<{
+  leaseHolder?: string;
+  retryOnLeaseBusy?: boolean;
+}>;
+
 export async function processPullRequest(
   ctx: OrchestratorContext,
   repoName: string,
-  prNumber: number
+  prNumber: number,
+  buttonApproval?: ButtonApprovalInput,
+  options?: ProcessPullRequestOptions
 ): Promise<PrProcessResult> {
   const repo = await ctx.gh.getRepo(repoName);
   const check = isCompliantPublicRepo(repo, true);
@@ -392,6 +405,30 @@ export async function processPullRequest(
     return { action: 'skipped', reason: check.reason };
   }
 
+  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
+  const leaseHolder = options?.leaseHolder ?? `pr:${repo.name}#${prNumber}:${nowIso}`;
+  const leased = await acquireRepoLease(ctx.db, repo.name, leaseHolder, nowIso);
+  if (!leased) {
+    if (options?.retryOnLeaseBusy) {
+      throw new Error(`仓库 ${repo.name} 正由其他任务持有租约，等待队列重试`);
+    }
+    return { action: 'skipped', reason: '仓库当前正由其他任务持有租约' };
+  }
+
+  try {
+    return await processPullRequestLocked(ctx, repo, repoName, prNumber, buttonApproval);
+  } finally {
+    await releaseRepoLease(ctx.db, repo.name, leaseHolder);
+  }
+}
+
+async function processPullRequestLocked(
+  ctx: OrchestratorContext,
+  repo: RepoDetails,
+  repoName: string,
+  prNumber: number,
+  buttonApproval?: ButtonApprovalInput
+): Promise<PrProcessResult> {
   const pr = await ctx.gh.getPullRequest(repoName, prNumber);
   if (pr.state !== 'open' || pr.draft) {
     return { action: 'skipped', reason: `PR #${prNumber} 非开放非草稿状态` };
@@ -406,6 +443,7 @@ export async function processPullRequest(
       adminAppId: ctx.adminAppId,
       reviewerAppId: ctx.reviewerAppId,
       enforceGovChecksRuleset: !isGovernanceSpecialRepo(repo.name),
+      buttonApproval,
     },
     {
       getRulesets: (r) => ctx.gh.getRulesets(r),
@@ -434,7 +472,7 @@ export async function processPullRequest(
       ? [`全部检查与人工确认已通过（审批人：${evaluation.approverLogin ?? '未知'}）。`]
       : evaluation.status === 'awaiting-human'
         ? [
-            '前置自动化与 AI 审查已全部完成，请活跃组织管理员发表未编辑评论确认：',
+            '前置自动化与 AI 审查已全部完成。请点击本页上方操作按钮直接放行，或在 PR 评论末行附带备用指令（可在上方填写中文备注）：',
             `\`${evaluation.expectedCommand}\``,
             ...evaluation.violations.map((v) => `- ${v.message}`),
           ]
@@ -442,6 +480,19 @@ export async function processPullRequest(
             `检查未通过（阶段：${evaluation.stage}）：`,
             ...evaluation.violations.map((v) => `- [${v.code}] ${v.message}`),
           ];
+
+  const checkActions =
+    conclusion === 'action_required' && evaluation.issueRef && evaluation.acceptanceDigest
+      ? [
+          {
+            label: evaluation.issueRef.closesIssue ? '批准并合并' : '批准暂不关单',
+            description: evaluation.issueRef.closesIssue
+              ? '确认审查结果并受控合并且关闭关联单'
+              : '确认审查结果并受控合并（暂不关单）',
+            identifier: formatCheckRunActionId(evaluation.issueRef.closesIssue, evaluation.acceptanceDigest),
+          },
+        ]
+      : undefined;
 
   await ctx.gh.publishCheckRun('admin', repoName, {
     name: BRAND.checkGovernance,
@@ -452,15 +503,16 @@ export async function processPullRequest(
       conclusion === 'success'
         ? '治理检查与人工确认已通过'
         : conclusion === 'action_required'
-          ? '待人工确认'
+          ? '待管理员批准合并'
           : '治理检查阻断',
     summary: summaryLines.join('\n'),
+    actions: checkActions,
   });
 
   const shouldHaveLabel = evaluation.readyForHuman && !evaluation.approved;
-  const hasLabel = pr.labels.includes(NEEDS_HUMAN_LABEL);
+  const hasLabel = pr.labels.includes(AWAITING_APPROVAL_LABEL);
   if (shouldHaveLabel !== hasLabel) {
-    await ctx.gh.syncLabelOnPr(repoName, prNumber, NEEDS_HUMAN_LABEL, shouldHaveLabel);
+    await ctx.gh.syncLabelOnPr(repoName, prNumber, AWAITING_APPROVAL_LABEL, shouldHaveLabel);
   }
 
   if (!reviewState.ok && evaluation.status !== 'approved') {
@@ -479,12 +531,27 @@ export async function processPullRequest(
     return { action: 'merge-disabled', evaluation, reason: 'D1 熔断开关 auto_merge_enabled 未开启' };
   }
 
-  // 确认当前 headSha 上不存在未完成或失败的其他必需检查（跳过刚刚发布的 yantai/governance 自身）。
+  // 确认当前 headSha 上各检查的最新一条均已完成且通过（跳过 yantai/governance 自身，避免旧的失败重跑记录误阻塞合并）。
   const latestRuns = await ctx.gh.listCheckRuns(repoName, pr.headSha);
-  const otherBlocking = latestRuns.some(
+  const latestByName = new Map<string, (typeof latestRuns)[number]>();
+  for (const run of latestRuns) {
+    if (run.name === BRAND.checkGovernance) continue;
+    const prev = latestByName.get(run.name);
+    if (!prev) {
+      latestByName.set(run.name, run);
+      continue;
+    }
+    const prevMs = prev.completedAt ? Date.parse(prev.completedAt) : Number.NaN;
+    const curMs = run.completedAt ? Date.parse(run.completedAt) : Number.NaN;
+    if (Number.isFinite(curMs) && Number.isFinite(prevMs)) {
+      if (curMs >= prevMs) latestByName.set(run.name, run);
+    } else {
+      latestByName.set(run.name, run);
+    }
+  }
+  const otherBlocking = [...latestByName.values()].some(
     (r) =>
-      r.name !== BRAND.checkGovernance &&
-      (r.status !== 'completed' || (r.conclusion !== 'success' && r.conclusion !== 'neutral' && r.conclusion !== 'skipped'))
+      r.status !== 'completed' || (r.conclusion !== 'success' && r.conclusion !== 'neutral' && r.conclusion !== 'skipped')
   );
   if (otherBlocking) {
     return { action: 'blocked', evaluation, reason: '当前提交存在未完成或失败的其他检查' };
@@ -530,7 +597,10 @@ export async function handleQueueEvent(
 
   if (payload.event === 'pull_request' && payload.prNumber) {
     if (['opened', 'reopened', 'synchronize', 'ready_for_review', 'edited'].includes(payload.action)) {
-      const res = await processPullRequest(ctx, payload.repository, payload.prNumber);
+      const res = await processPullRequest(ctx, payload.repository, payload.prNumber, undefined, {
+        leaseHolder: `delivery:${payload.deliveryId}`,
+        retryOnLeaseBusy: true,
+      });
       return `pr:${res.action}`;
     }
     return 'pr:ignored';
@@ -565,10 +635,55 @@ export async function handleQueueEvent(
           commentId: payload.commentId ?? null,
         });
       }
-      const res = await processPullRequest(ctx, payload.repository, payload.prNumber);
+      const res = await processPullRequest(ctx, payload.repository, payload.prNumber, undefined, {
+        leaseHolder: `delivery:${payload.deliveryId}`,
+        retryOnLeaseBusy: true,
+      });
       return `comment:${parsedApproval.kind}:${res.action}`;
     }
     return 'comment:ignored';
+  }
+
+  if (
+    payload.event === 'check_run' &&
+    payload.action === 'requested_action' &&
+    payload.actionActor &&
+    payload.actionIdentifier &&
+    payload.checkRunHeadSha &&
+    payload.checkRunCompletedAt
+  ) {
+    // 严格绑定按钮来源必须为 Yantai Admin 发布的 yantai/governance 检查。
+    if (payload.checkRunName !== BRAND.checkGovernance || payload.checkRunAppId !== ctx.adminAppId) {
+      return 'check-run:ignored';
+    }
+    const isAdmin = await ctx.gh.isActiveOrgAdmin(payload.actionActor);
+    if (!isAdmin) {
+      return 'check-run:unauthorized';
+    }
+    let prNumber = payload.prNumber;
+    if (!prNumber) {
+      const openPrs = await ctx.gh.listOpenPullRequests(payload.repository);
+      const matched = openPrs.find((p) => !p.draft && p.headSha === payload.checkRunHeadSha);
+      prNumber = matched?.number;
+    }
+    if (!prNumber) {
+      return 'check-run:no-pr';
+    }
+    // 数学不变式：check_run.completed_at <= 实际点击时间 <= webhook 接收时间。
+    // 以 completed_at 对齐撤销账本，杜绝“先点击、后撤销、webhook 延迟到达”绕过撤销门禁。
+    const res = await processPullRequest(
+      ctx,
+      payload.repository,
+      prNumber,
+      {
+        actorLogin: payload.actionActor,
+        actionIdentifier: payload.actionIdentifier,
+        headSha: payload.checkRunHeadSha,
+        timestamp: payload.checkRunCompletedAt,
+      },
+      { leaseHolder: `delivery:${payload.deliveryId}`, retryOnLeaseBusy: true }
+    );
+    return `check-run:${res.action}`;
   }
 
   return 'event:ignored';
@@ -576,6 +691,7 @@ export async function handleQueueEvent(
 
 export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly string[]> {
   const results: string[] = [];
+  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
   const repos = await ctx.gh.listOrgRepos();
   for (const listed of repos) {
     if (
@@ -593,7 +709,10 @@ export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly
     const prs = await ctx.gh.listOpenPullRequests(repo.name);
     for (const pr of prs) {
       if (pr.draft) continue;
-      const res = await processPullRequest(ctx, repo.name, pr.number);
+      const res = await processPullRequest(ctx, repo.name, pr.number, undefined, {
+        leaseHolder: `cron:pr-sweep:${nowIso}`,
+        retryOnLeaseBusy: false,
+      });
       results.push(`${repo.name}#${pr.number}:${res.action}`);
     }
   }

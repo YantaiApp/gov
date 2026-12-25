@@ -117,6 +117,7 @@ export type GitHubGateway = Readonly<{
       conclusion: 'success' | 'failure' | 'action_required';
       title: string;
       summary: string;
+      actions?: readonly Readonly<{ label: string; description: string; identifier: string }>[];
     }
   ) => Promise<void>;
   postPullReview: (repo: string, prNumber: number, commitId: string, body: string) => Promise<void>;
@@ -759,6 +760,7 @@ export function createGitHubGateway(
           status: input.status,
           conclusion: input.conclusion,
           output: { title: input.title, summary: input.summary },
+          ...(input.actions && input.actions.length > 0 ? { actions: input.actions } : {}),
         },
       });
     },

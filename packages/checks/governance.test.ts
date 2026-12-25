@@ -22,8 +22,12 @@ import {
   extractAutoReviewDigest,
   formatApprovalCommand,
   formatAutoReviewDigestMarker,
+  formatCheckRunActionId,
+  matchesAcceptanceDigest,
   parseApprovalComment,
+  parseCheckRunActionId,
   parsePrIssueReferences,
+  shortAcceptanceDigest,
   validateCommitMessage,
   type CheckRunSnapshot,
   type GovernanceContext,
@@ -283,8 +287,120 @@ test('证据摘要标记与审批指令解析', () => {
     closesIssue: true,
     digest: AUTO_DIGEST,
   });
+  const short = shortAcceptanceDigest(AUTO_DIGEST);
+  assert.equal(short.length, 12);
+  assert.equal(matchesAcceptanceDigest(short, AUTO_DIGEST), true);
+  assert.equal(matchesAcceptanceDigest(AUTO_DIGEST, AUTO_DIGEST), true);
+  assert.equal(matchesAcceptanceDigest('000000000000', AUTO_DIGEST), false);
+  assert.deepEqual(
+    parseApprovalComment(`已核对改动与测试，同意合并。\n\n/yantai approve-close ${short}  \t\n`),
+    { kind: 'approve-close', closesIssue: true, digest: short }
+  );
   assert.deepEqual(parseApprovalComment('/yantai revoke'), { kind: 'revoke' });
   assert.equal(parseApprovalComment(`/yantai approve ${AUTO_DIGEST}\n多余文字`), null);
+  assert.equal(parseApprovalComment(`\`\`\`\n/yantai approve ${short}\n\`\`\``), null);
+  assert.equal(parseApprovalComment(`~~~\n/yantai approve ${short}\n~~~`), null);
+  assert.equal(parseApprovalComment(`说明文字\n\n    /yantai approve ${short}`), null);
+  assert.equal(parseApprovalComment(`说明文字\n\n\t/yantai approve ${short}`), null);
+  assert.equal(parseApprovalComment(` /yantai approve ${short}`), null);
+  assert.equal(parseApprovalComment(`<!-- /yantai approve ${short} -->`), null);
+  assert.equal(parseApprovalComment(`<!-- 备注 -->\n/yantai approve ${short}`), null);
+  assert.equal(parseApprovalComment(`/yantai approve ${short}\n/yantai revoke`), null);
+
+  const actionId = formatCheckRunActionId(true, AUTO_DIGEST);
+  assert.ok(actionId.length <= 20);
+  assert.deepEqual(parseCheckRunActionId(actionId), {
+    closesIssue: true,
+    digestPrefix: AUTO_DIGEST.slice(0, 16),
+  });
+  assert.equal(parseCheckRunActionId('bad-id'), null);
+});
+
+test('Check Run 原生按钮审批校验：管理员通过、非管理员/过期 SHA/模式错配/撤销拦截', async () => {
+  const f = makeFixture();
+  const digest = f.expectedDigest(false);
+  const okId = formatCheckRunActionId(false, digest);
+
+  const ok = await evaluateGovernance(
+    {
+      ...f.ctx,
+      buttonApproval: {
+        actorLogin: 'janssenkm',
+        actionIdentifier: okId,
+        headSha: HEAD_SHA,
+        timestamp: '2026-12-25T10:10:00Z',
+      },
+    },
+    f.io
+  );
+  assert.equal(ok.status, 'approved');
+  assert.equal(ok.approved, true);
+  assert.equal(ok.approverLogin, 'janssenkm');
+  assert.equal(ok.approvalCommentId, null);
+
+  // 非管理员点击拦截。
+  const nonAdmin = await evaluateGovernance(
+    {
+      ...f.ctx,
+      buttonApproval: {
+        actorLogin: 'outsider',
+        actionIdentifier: okId,
+        headSha: HEAD_SHA,
+        timestamp: '2026-12-25T10:10:00Z',
+      },
+    },
+    f.io
+  );
+  assert.equal(nonAdmin.status, 'awaiting-human');
+  assert.equal(nonAdmin.violations.some((v) => v.code === 'button-not-admin'), true);
+
+  // 过期 headSha 与模式错配拦截。
+  const stale = await evaluateGovernance(
+    {
+      ...f.ctx,
+      buttonApproval: {
+        actorLogin: 'janssenkm',
+        actionIdentifier: okId,
+        headSha: 'f'.repeat(40),
+        timestamp: '2026-12-25T10:10:00Z',
+      },
+    },
+    f.io
+  );
+  assert.equal(stale.status, 'awaiting-human');
+  assert.equal(stale.violations.some((v) => v.code === 'button-head-mismatch'), true);
+
+  const wrongMode = await evaluateGovernance(
+    {
+      ...f.ctx,
+      buttonApproval: {
+        actorLogin: 'janssenkm',
+        actionIdentifier: formatCheckRunActionId(true, digest),
+        headSha: HEAD_SHA,
+        timestamp: '2026-12-25T10:10:00Z',
+      },
+    },
+    f.io
+  );
+  assert.equal(wrongMode.status, 'awaiting-human');
+  assert.equal(wrongMode.violations.some((v) => v.code === 'button-mode-mismatch'), true);
+
+  // 撤销时间晚于或等于点击时间时拦截。
+  f.setRevokedAt('2026-12-25T10:10:00Z');
+  const revoked = await evaluateGovernance(
+    {
+      ...f.ctx,
+      buttonApproval: {
+        actorLogin: 'janssenkm',
+        actionIdentifier: okId,
+        headSha: HEAD_SHA,
+        timestamp: '2026-12-25T10:10:00Z',
+      },
+    },
+    f.io
+  );
+  assert.equal(revoked.status, 'awaiting-human');
+  assert.equal(revoked.violations.some((v) => v.code === 'button-revoked'), true);
 });
 
 test('有界分页精确验证 300/301、100/101 与 200/201 边界', async () => {

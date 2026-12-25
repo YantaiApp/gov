@@ -11,6 +11,7 @@ export const BRAND = Object.freeze({
   commandPrefix: '/yantai',
   checkGovernance: 'yantai/governance',
   checkAutoReview: 'yantai/auto-review',
+  labelAwaitingApproval: 'awaiting-approval',
   rulesetBaseline: 'Yantai main baseline',
   rulesetGovChecks: 'Yantai governance required checks',
   rulesetRepoChecks: 'Yantai repository required checks',

@@ -31,7 +31,7 @@
 - 治理仓 `YantaiApp/gov` 可自由规划多个里程碑。
 - 每个消费仓仅有**一个**治理主里程碑 `M0 Yantai治理能力建设`，随首次自动接入完成后关闭且永不重开；后续治理能力同步使用点分补丁里程碑 `M0.1`、`M0.2`……（例如 `M0.1 治理能力同步：<摘要>`）并同步创建消费仓补丁 Issue，补丁 PR 合并核验通过后自动关闭。
 - 消费仓业务里程碑命名为 `M<正整数> <简洁中文交付目标>`，调整目标时原地修改名称和描述，保留 GitHub 编号。
-- 组织默认标签排除 `good first issue`、`help wanted`、`invalid`、`bug` 与 `enhancement`，保留 `documentation`、`dependencies`、`duplicate`、`wontfix`、`question` 以及受管标签 `governance`、`needs-human-review`、`risk:low`、`risk:high`、`priority:urgent`、`priority:high`、`priority:medium`、`priority:low`。消费仓在 `.github/gov-ext/labels.json` 中按约定命名空间（如 `area:*`、`module:*`）派生自定义标签，禁止与原生类型、状态或治理保留前缀冲突。
+- 组织默认标签排除 `good first issue`、`help wanted`、`invalid`、`bug` 与 `enhancement`，保留 `documentation`、`dependencies`、`duplicate`、`wontfix`、`question` 以及受管标签 `governance`、`awaiting-approval`、`risk:low`、`risk:high`、`priority:urgent`、`priority:high`、`priority:medium`、`priority:low`。消费仓在 `.github/gov-ext/labels.json` 中按约定命名空间（如 `area:*`、`module:*`）派生自定义标签，禁止与原生类型、状态或治理保留前缀冲突。
 
 ## 提交、审核与合并
 
@@ -41,8 +41,8 @@
 - `main` 分支禁止强推和删除，强制线性历史、解决全部审核讨论、仅允许 Squash 合并且无常规绕过。
 - **PR 三阶段硬门禁**：
   1. 前置自动化审核必须全部完成：确定性检查 `yantai/governance` 对客观规则硬阻断；仓库自有 CI 必需检查（若已配置）必须通过；自动化与 AI 审查 `yantai/auto-review`（默认 `step-5`）完成并输出合法结构化中文报告即推进（策略 B），仅在未完成、超时或解析失败时阻断。
-  2. 前置审核完成后打标 `needs-human-review` 并输出精确确认命令；活跃组织管理员发表未编辑评论 `/yantai approve <摘要>`（`Refs`）或 `/yantai approve-close <摘要>`（`Closes`），撤销使用 `/yantai revoke`（写入永久账本，删除评论无法恢复旧授权）。
-  3. 二次回读（TOCTOU）校验通过且 D1 熔断开关允许后，由 `yantai-merger` 执行绑定 head SHA 的自动 Squash 合并并删除源分支。
+  2. 前置审核完成后打标 `awaiting-approval`，并在 `yantai/governance` 检查页提供原生操作按钮（`批准并合并` 或 `批准暂不关单`）；命令行或手机端备用时支持在 PR 评论上方填写自然中文备注、末行附带 12 位短摘要指令 `/yantai approve <12位短摘要>`（`Refs`）或 `/yantai approve-close <12位短摘要>`（`Closes`，兼容完整 64 位），撤销使用 `/yantai revoke`（写入永久账本，删除评论无法恢复旧授权）。
+  3. 二次回读（TOCTOU）校验通过且 D1 熔断开关允许后，由 `yantai-merger` 执行绑定 head SHA 的自动 Squash 合并并删除源分支，再由 `yantai-admin` 显式关闭本仓 `Closes #N` 关联单与开放的 `M0.x` 补丁里程碑。
 - 未经所有者在当前对话中针对具体仓库和 PR 编号给出一次性明确授权，严禁 AI 代理代发审批评论或执行合并；严禁使用 `--admin`、`--auto` 以及任何常驻或间接授权。
 
 ## 新仓接入、补丁同步与例外

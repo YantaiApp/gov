@@ -25,7 +25,9 @@ import {
   computeIssueDigest,
   extractAutoReviewDigest,
   formatApprovalCommand,
+  matchesAcceptanceDigest,
   parseApprovalComment,
+  parseCheckRunActionId,
 } from './acceptance.ts';
 import {
   detectAiAttribution,
@@ -164,12 +166,20 @@ export type PrCommentEntry = Readonly<{
   updatedAt: string;
 }>;
 
+export type ButtonApprovalInput = Readonly<{
+  actorLogin: string;
+  actionIdentifier: string;
+  headSha: string;
+  timestamp: string;
+}>;
+
 export type GovernanceContext = Readonly<{
   repo: RepoSnapshot;
   prNumber: number;
   adminAppId?: number;
   reviewerAppId?: number;
   enforceGovChecksRuleset?: boolean;
+  buttonApproval?: ButtonApprovalInput;
 }>;
 
 export type GovernanceIO = Readonly<{
@@ -817,11 +827,12 @@ export async function evaluateGovernance(
 
   const approvalNotes: GovernanceViolation[] = [];
   let matchedComment: PrCommentEntry | null = null;
+  let matchedButton: ButtonApprovalInput | null = null;
 
   for (const comment of comments1) {
     const parsed = parseApprovalComment(comment.body);
     if (!parsed || parsed.kind === 'revoke') continue;
-    if (parsed.digest !== acceptanceDigest) continue;
+    if (!matchesAcceptanceDigest(parsed.digest, acceptanceDigest)) continue;
     if (parsed.closesIssue !== issueRef.closesIssue) {
       approvalNotes.push({
         code: 'approval-mode-mismatch',
@@ -857,7 +868,35 @@ export async function evaluateGovernance(
     break;
   }
 
-  if (!matchedComment) {
+  if (!matchedComment && ctx.buttonApproval) {
+    const btn = ctx.buttonApproval;
+    const parsedBtn = parseCheckRunActionId(btn.actionIdentifier);
+    if (!parsedBtn) {
+      approvalNotes.push({ code: 'button-action-invalid', message: 'Check Run 按钮标识格式无效' });
+    } else if (btn.headSha !== pr1.headSha) {
+      approvalNotes.push({ code: 'button-head-mismatch', message: 'Check Run 按钮绑定的提交已过期，请刷新后重试' });
+    } else if (parsedBtn.closesIssue !== issueRef.closesIssue) {
+      approvalNotes.push({
+        code: 'button-mode-mismatch',
+        message: `Check Run 按钮模式与 PR 主引用（${issueRef.closesIssue ? 'Closes' : 'Refs'}）不一致`,
+      });
+    } else if (!acceptanceDigest.startsWith(parsedBtn.digestPrefix)) {
+      approvalNotes.push({ code: 'button-digest-mismatch', message: 'Check Run 按钮绑定的审查快照已变化，请重新确认' });
+    } else {
+      const btnMs = parseTimestampMs(btn.timestamp);
+      if (btnMs === null) {
+        approvalNotes.push({ code: 'button-timestamp-invalid', message: 'Check Run 按钮审批时间戳无效' });
+      } else if (revokedMs1 !== null && btnMs <= revokedMs1) {
+        approvalNotes.push({ code: 'button-revoked', message: 'Check Run 按钮审批未严格晚于撤销时间，请重新确认' });
+      } else if (!(await io.isActiveOrgAdmin(btn.actorLogin))) {
+        approvalNotes.push({ code: 'button-not-admin', message: `点击者 ${btn.actorLogin} 不是活跃组织管理员` });
+      } else {
+        matchedButton = btn;
+      }
+    }
+  }
+
+  if (!matchedComment && !matchedButton) {
     return buildResult({
       status: 'awaiting-human',
       stage: 'awaiting-human',
@@ -873,6 +912,9 @@ export async function evaluateGovernance(
       baseSha: pr1.baseSha,
     });
   }
+
+  const approvalTimestamp = matchedComment ? matchedComment.createdAt : matchedButton!.timestamp;
+  const approverLogin = matchedComment ? matchedComment.authorLogin : matchedButton!.actorLogin;
 
   // 9. TOCTOU 二次回读：确认审批通过瞬间 PR、主 Issue、Rulesets、评论及撤销账本均未发生漂移。
   const [pr2, issue2, rulesets2, comments2, revokedAt2] = await Promise.all([
@@ -925,7 +967,7 @@ export async function evaluateGovernance(
   if (revokedAt2 !== null && revokedMs2 === null) {
     driftViolations.push({ code: 'toctou-revocation-invalid', message: 'TOCTOU 回读发现撤销账本时间格式异常' });
   } else if (revokedMs2 !== null) {
-    const createdMs = parseTimestampMs(matchedComment.createdAt);
+    const createdMs = parseTimestampMs(approvalTimestamp);
     if (createdMs === null || createdMs <= revokedMs2) {
       driftViolations.push({ code: 'toctou-revoked', message: 'TOCTOU 回读发现审批已被撤销（同秒无效）' });
     }
@@ -933,7 +975,7 @@ export async function evaluateGovernance(
 
   if (comments2 instanceof BoundedPaginationError) {
     driftViolations.push({ code: 'toctou-pagination-exceeded', message: comments2.message });
-  } else {
+  } else if (matchedComment) {
     const rereadComment = comments2.find((c) => c.id === matchedComment!.id);
     if (
       !rereadComment ||
@@ -945,6 +987,8 @@ export async function evaluateGovernance(
     } else if (!(await io.isActiveOrgAdmin(rereadComment.authorLogin))) {
       driftViolations.push({ code: 'toctou-admin-drift', message: 'TOCTOU 回读发现审批人已不再是活跃组织管理员' });
     }
+  } else if (!(await io.isActiveOrgAdmin(approverLogin))) {
+    driftViolations.push({ code: 'toctou-admin-drift', message: 'TOCTOU 回读发现审批人已不再是活跃组织管理员' });
   }
 
   if (driftViolations.length > 0) {
@@ -975,8 +1019,8 @@ export async function evaluateGovernance(
     autoReviewDigest,
     acceptanceDigest,
     expectedCommand,
-    approvalCommentId: matchedComment.id,
-    approverLogin: matchedComment.authorLogin,
+    approvalCommentId: matchedComment ? matchedComment.id : null,
+    approverLogin,
     headSha: pr1.headSha,
     baseSha: pr1.baseSha,
   });

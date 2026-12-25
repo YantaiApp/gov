@@ -228,11 +228,11 @@ function governanceGuideMarkdown(repo: string): string {
 ## PR 三阶段硬门禁
 
 1. 前置自动化审核必须全部完成：\`${BRAND.checkGovernance}\` 对客观规则硬阻断；仓库自有 CI（若有）须通过；\`${BRAND.checkAutoReview}\`（默认模型 \`${BRAND.defaultAiModel}\`）完成并发布合法结构化中文报告即推进（策略 B），仅在未完成、超时或解析失败时阻断。
-2. 前置审核完成后自动打标 \`needs-human-review\`，检查摘要会打印绑定当前提交与审查报告摘要的精确确认命令：
-   - 中间 PR（\`Refs #N\`）：\`${BRAND.commandPrefix} approve <摘要>\`
-   - 最终交付 PR（\`Closes #N\`）：\`${BRAND.commandPrefix} approve-close <摘要>\`
+2. 前置审核完成后自动打标 \`${BRAND.labelAwaitingApproval}\`，\`${BRAND.checkGovernance}\` 检查页会提供原生操作按钮（\`批准并合并\` 或 \`批准暂不关单\`），网页端直接点击即可；命令行或手机端也支持在 PR 评论中填写中文审批意见并在末行附带 12 位短摘要备用指令（兼容完整 64 位）：
+   - 中间 PR（\`Refs #N\`）：\`${BRAND.commandPrefix} approve <12位短摘要>\`
+   - 最终交付 PR（\`Closes #N\`）：\`${BRAND.commandPrefix} approve-close <12位短摘要>\`
    - 撤销授权：\`${BRAND.commandPrefix} revoke\`（写入永久账本，删除评论无法恢复旧授权）
-3. 活跃组织管理员发表未编辑确认评论且通过二次回读校验后，由 \`${BRAND.appSlugs.merger}\` 受控自动执行 Squash 合并并删除源分支。
+3. 活跃组织管理员确认且通过二次回读校验后，由 \`${BRAND.appSlugs.merger}\` 受控自动执行 Squash 合并并删除源分支，再由 \`${BRAND.appSlugs.admin}\` 显式关闭本仓 \`Closes #N\` 关联单与开放的 \`M0.x\` 补丁里程碑。
 `;
   return wrapManagedMarkdown('gov-guide', `本文件由 ${BRAND.orgName}/${BRAND.govRepo} 自动同步覆盖，禁止直接修改。`, body);
 }

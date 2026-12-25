@@ -40,7 +40,7 @@ export const COLLAB_DEFAULT_LABELS: readonly LabelDef[] = Object.freeze(
 export const MANAGED_GOV_LABELS: readonly LabelDef[] = Object.freeze(
   [
     { name: 'governance', color: '0052cc', description: `${MANAGED_LABEL_PREFIX}组织治理规范、配置与自动化变更` },
-    { name: 'needs-human-review', color: '5319e7', description: `${MANAGED_LABEL_PREFIX}前置自动化与 AI 审查已完成，待人工确认` },
+    { name: BRAND.labelAwaitingApproval, color: '5319e7', description: `${MANAGED_LABEL_PREFIX}前置自动化与 AI 审查已完成，待管理员批准合并` },
     { name: 'risk:low', color: '0e8a16', description: `${MANAGED_LABEL_PREFIX}低风险提示，风险以可信检查为准` },
     { name: 'risk:high', color: 'b60205', description: `${MANAGED_LABEL_PREFIX}高风险提示，风险以可信检查为准` },
     { name: 'priority:urgent', color: 'b60205', description: `${MANAGED_LABEL_PREFIX}紧急，仅在 Priority 字段不可用时使用` },

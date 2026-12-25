@@ -131,6 +131,12 @@ export type QueueEventPayload = Readonly<{
   commentCreatedAt?: string;
   commentUpdatedAt?: string;
   isPullRequestComment?: boolean;
+  actionIdentifier?: string;
+  actionActor?: string;
+  checkRunHeadSha?: string;
+  checkRunCompletedAt?: string;
+  checkRunName?: string;
+  checkRunAppId?: number;
   receivedAt: string;
 }>;
 
@@ -139,7 +145,16 @@ export type SignedQueueEnvelope = Readonly<{
   signature: string;
 }>;
 
-function canonicalQueueBytes(payload: QueueEventPayload): Uint8Array<ArrayBuffer> {
+const V2_ONLY_QUEUE_FIELDS = [
+  'actionIdentifier',
+  'actionActor',
+  'checkRunHeadSha',
+  'checkRunCompletedAt',
+  'checkRunName',
+  'checkRunAppId',
+] as const;
+
+function canonicalQueueBytesV1(payload: QueueEventPayload): Uint8Array<ArrayBuffer> {
   const canonical = JSON.stringify({
     deliveryId: payload.deliveryId,
     event: payload.event,
@@ -159,12 +174,38 @@ function canonicalQueueBytes(payload: QueueEventPayload): Uint8Array<ArrayBuffer
   return new TextEncoder().encode(canonical);
 }
 
+function canonicalQueueBytesV2(payload: QueueEventPayload): Uint8Array<ArrayBuffer> {
+  const canonical = JSON.stringify({
+    deliveryId: payload.deliveryId,
+    event: payload.event,
+    action: payload.action,
+    repository: payload.repository,
+    repositoryId: payload.repositoryId,
+    prNumber: payload.prNumber ?? null,
+    issueNumber: payload.issueNumber ?? null,
+    commentId: payload.commentId ?? null,
+    commentBody: payload.commentBody ?? null,
+    commentAuthor: payload.commentAuthor ?? null,
+    commentCreatedAt: payload.commentCreatedAt ?? null,
+    commentUpdatedAt: payload.commentUpdatedAt ?? null,
+    isPullRequestComment: payload.isPullRequestComment ?? false,
+    actionIdentifier: payload.actionIdentifier ?? null,
+    actionActor: payload.actionActor ?? null,
+    checkRunHeadSha: payload.checkRunHeadSha ?? null,
+    checkRunCompletedAt: payload.checkRunCompletedAt ?? null,
+    checkRunName: payload.checkRunName ?? null,
+    checkRunAppId: payload.checkRunAppId ?? null,
+    receivedAt: payload.receivedAt,
+  });
+  return new TextEncoder().encode(canonical);
+}
+
 export async function signQueueEnvelope(
   secret: string,
   payload: QueueEventPayload
 ): Promise<SignedQueueEnvelope> {
   if (!secret) throw new Error('缺少 QUEUE_SECRET');
-  const signature = await computeHmacSha256Hex(secret, canonicalQueueBytes(payload));
+  const signature = await computeHmacSha256Hex(secret, canonicalQueueBytesV2(payload));
   return Object.freeze({ payload: Object.freeze({ ...payload }), signature });
 }
 
@@ -188,11 +229,23 @@ export async function verifyQueueEnvelope(
   ) {
     return null;
   }
-  const typed = p as QueueEventPayload;
-  const expectedHex = await computeHmacSha256Hex(secret, canonicalQueueBytes(typed));
   const provided = hexToBytes(record.signature);
-  const expected = hexToBytes(expectedHex);
-  if (!provided || !expected || !timingSafeEqualBytes(provided, expected)) return null;
+  if (!provided) return null;
+  const typed = p as QueueEventPayload;
+
+  const expectedV2Hex = await computeHmacSha256Hex(secret, canonicalQueueBytesV2(typed));
+  const expectedV2 = hexToBytes(expectedV2Hex);
+  if (expectedV2 && timingSafeEqualBytes(provided, expectedV2)) {
+    return Object.freeze({ ...typed });
+  }
+
+  // 升级兼容：仅在不含任何新增按钮审批字段时回退校验旧版 v1 规范签名，防止夹带未签名审批字段。
+  if (V2_ONLY_QUEUE_FIELDS.some((field) => Object.hasOwn(p, field))) {
+    return null;
+  }
+  const expectedV1Hex = await computeHmacSha256Hex(secret, canonicalQueueBytesV1(typed));
+  const expectedV1 = hexToBytes(expectedV1Hex);
+  if (!expectedV1 || !timingSafeEqualBytes(provided, expectedV1)) return null;
   return Object.freeze({ ...typed });
 }
 
