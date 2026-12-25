@@ -130,6 +130,7 @@ function buildMinimalProjection(
   const commentObj = raw.comment as Record<string, unknown> | undefined;
   const commentUser = commentObj?.user as Record<string, unknown> | undefined;
   const checkRunObj = raw.check_run as Record<string, unknown> | undefined;
+  const checkRunAppObj = checkRunObj?.app as Record<string, unknown> | undefined;
   const checkRunPrs = Array.isArray(checkRunObj?.pull_requests)
     ? (checkRunObj.pull_requests as Array<Record<string, unknown>>)
     : [];
@@ -162,6 +163,8 @@ function buildMinimalProjection(
     ...(event === 'check_run' && typeof senderObj?.login === 'string' ? { actionActor: senderObj.login } : {}),
     ...(typeof checkRunObj?.head_sha === 'string' ? { checkRunHeadSha: checkRunObj.head_sha } : {}),
     ...(typeof checkRunObj?.completed_at === 'string' ? { checkRunCompletedAt: checkRunObj.completed_at } : {}),
+    ...(typeof checkRunObj?.name === 'string' ? { checkRunName: checkRunObj.name } : {}),
+    ...(typeof checkRunAppObj?.id === 'number' ? { checkRunAppId: checkRunAppObj.id } : {}),
     receivedAt,
   };
 }

@@ -345,11 +345,15 @@ async function ensureAutoReviewCompleted(
   headSha: string
 ): Promise<{ ok: boolean; error?: string }> {
   const existingRuns = await ctx.gh.listCheckRuns(repoName, headSha);
-  const doneRun = existingRuns.find(
-    (r) => r.name === BRAND.checkAutoReview && r.appId === ctx.reviewerAppId && r.status === 'completed'
+  const succeededRun = existingRuns.find(
+    (r) =>
+      r.name === BRAND.checkAutoReview &&
+      r.appId === ctx.reviewerAppId &&
+      r.status === 'completed' &&
+      r.conclusion === 'success'
   );
-  if (doneRun) {
-    return { ok: doneRun.conclusion === 'success' };
+  if (succeededRun) {
+    return { ok: true };
   }
 
   const pr = await ctx.gh.getPullRequest(repoName, prNumber);
@@ -497,12 +501,27 @@ export async function processPullRequest(
     return { action: 'merge-disabled', evaluation, reason: 'D1 熔断开关 auto_merge_enabled 未开启' };
   }
 
-  // 确认当前 headSha 上不存在未完成或失败的其他必需检查（跳过刚刚发布的 yantai/governance 自身）。
+  // 确认当前 headSha 上各检查的最新一条均已完成且通过（跳过 yantai/governance 自身，避免旧的失败重跑记录误阻塞合并）。
   const latestRuns = await ctx.gh.listCheckRuns(repoName, pr.headSha);
-  const otherBlocking = latestRuns.some(
+  const latestByName = new Map<string, (typeof latestRuns)[number]>();
+  for (const run of latestRuns) {
+    if (run.name === BRAND.checkGovernance) continue;
+    const prev = latestByName.get(run.name);
+    if (!prev) {
+      latestByName.set(run.name, run);
+      continue;
+    }
+    const prevMs = prev.completedAt ? Date.parse(prev.completedAt) : Number.NaN;
+    const curMs = run.completedAt ? Date.parse(run.completedAt) : Number.NaN;
+    if (Number.isFinite(curMs) && Number.isFinite(prevMs)) {
+      if (curMs >= prevMs) latestByName.set(run.name, run);
+    } else {
+      latestByName.set(run.name, run);
+    }
+  }
+  const otherBlocking = [...latestByName.values()].some(
     (r) =>
-      r.name !== BRAND.checkGovernance &&
-      (r.status !== 'completed' || (r.conclusion !== 'success' && r.conclusion !== 'neutral' && r.conclusion !== 'skipped'))
+      r.status !== 'completed' || (r.conclusion !== 'success' && r.conclusion !== 'neutral' && r.conclusion !== 'skipped')
   );
   if (otherBlocking) {
     return { action: 'blocked', evaluation, reason: '当前提交存在未完成或失败的其他检查' };
@@ -597,6 +616,10 @@ export async function handleQueueEvent(
     payload.checkRunHeadSha &&
     payload.checkRunCompletedAt
   ) {
+    // 严格绑定按钮来源必须为 Yantai Admin 发布的 yantai/governance 检查。
+    if (payload.checkRunName !== BRAND.checkGovernance || payload.checkRunAppId !== ctx.adminAppId) {
+      return 'check-run:ignored';
+    }
     const isAdmin = await ctx.gh.isActiveOrgAdmin(payload.actionActor);
     if (!isAdmin) {
       return 'check-run:unauthorized';

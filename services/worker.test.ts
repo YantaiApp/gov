@@ -1497,9 +1497,35 @@ test('check_run 边缘过滤零写入与原生按钮端到端审批合并关单'
     actionIdentifier: actionId,
     checkRunHeadSha: btnHead,
     checkRunCompletedAt: '2026-12-25T10:07:00Z',
+    checkRunName: BRAND.checkGovernance,
+    checkRunAppId: ADMIN_APP_ID,
     receivedAt: '2026-12-25T10:08:00Z',
   });
   await worker.queue({ messages: [{ body: evBadBtn, ack: () => {}, retry: () => {} }] }, env);
+  assert.equal(fake.mergedShas.length, 0);
+
+  // 3a. 伪造来源（非 Yantai Admin 或非 yantai/governance 检查名）：零合并、零关单。
+  for (const spoof of [
+    { checkRunName: 'other/check', checkRunAppId: ADMIN_APP_ID, id: 'd-btn-spoof-name' },
+    { checkRunName: BRAND.checkGovernance, checkRunAppId: 999999, id: 'd-btn-spoof-app' },
+  ]) {
+    const evSpoof = await signQueueEnvelope(QUEUE_SECRET, {
+      deliveryId: spoof.id,
+      event: 'check_run',
+      action: 'requested_action',
+      repository: 'yantai-btn',
+      repositoryId: repo.id,
+      prNumber: 30,
+      actionActor: 'janssenkm',
+      actionIdentifier: actionId,
+      checkRunHeadSha: btnHead,
+      checkRunCompletedAt: '2026-12-25T10:08:00Z',
+      checkRunName: spoof.checkRunName,
+      checkRunAppId: spoof.checkRunAppId,
+      receivedAt: '2026-12-25T10:09:00Z',
+    });
+    await worker.queue({ messages: [{ body: evSpoof, ack: () => {}, retry: () => {} }] }, env);
+  }
   assert.equal(fake.mergedShas.length, 0);
 
   // 3b. 延迟到达漏洞拦截：check_run.completed_at 早于撤销时间（即使 receivedAt 晚于撤销时间）必须零合并。
@@ -1521,6 +1547,8 @@ test('check_run 边缘过滤零写入与原生按钮端到端审批合并关单'
     actionIdentifier: actionId,
     checkRunHeadSha: btnHead,
     checkRunCompletedAt: '2026-12-25T10:07:00Z',
+    checkRunName: BRAND.checkGovernance,
+    checkRunAppId: ADMIN_APP_ID,
     receivedAt: '2026-12-25T10:09:00Z',
   });
   await worker.queue({ messages: [{ body: evDelayedBtn, ack: () => {}, retry: () => {} }] }, env);
@@ -1530,7 +1558,13 @@ test('check_run 边缘过滤零写入与原生按钮端到端审批合并关单'
   const btnPayload = JSON.stringify({
     action: 'requested_action',
     repository: { id: repo.id, name: 'yantai-btn' },
-    check_run: { head_sha: btnHead, completed_at: '2026-12-25T10:08:00Z', pull_requests: [{ number: 30 }] },
+    check_run: {
+      name: BRAND.checkGovernance,
+      app: { id: ADMIN_APP_ID },
+      head_sha: btnHead,
+      completed_at: '2026-12-25T10:08:00Z',
+      pull_requests: [{ number: 30 }],
+    },
     requested_action: { identifier: actionId },
     sender: { login: 'janssenkm' },
   });
@@ -1556,4 +1590,123 @@ test('check_run 边缘过滤零写入与原生按钮端到端审批合并关单'
   assert.ok(fake.actions.includes(`label:yantai-btn#30:-${BRAND.labelAwaitingApproval}`));
   assert.ok(fake.actions.includes('delete-branch:yantai-btn:feat/30-btn'));
   assert.ok(fake.actions.includes(`issue:close:yantai-btn#${issue.number}`));
+});
+
+test('yantai/auto-review 瞬时失败后允许重试且合并前按检查名取最新记录', async () => {
+  const { db } = createSqliteD1();
+  await setAutomationControl(db, {
+    controlKey: 'auto_merge_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T10:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '测试审查重试',
+  });
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-retry');
+  fake.rulesets.set('yantai-retry', [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/yantai-retry` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/yantai-retry` },
+  ]);
+  const issue = await fake.gh.createIssue('yantai-retry', {
+    title: '审查重试测试',
+    body: '验证失败后自动重试。',
+    type: 'Task',
+    labels: ['governance'],
+  });
+  const retryHead = '9'.repeat(64);
+  // 预设一条旧的 yantai/auto-review 失败记录。
+  fake.checkRuns.set(`yantai-retry@${retryHead}`, [
+    {
+      name: BRAND.checkAutoReview,
+      status: 'completed',
+      conclusion: 'failure',
+      appId: REVIEWER_APP_ID,
+      completedAt: '2026-12-25T10:00:00Z',
+      outputSummary: '临时超时',
+      outputText: null,
+    },
+  ]);
+  fake.prs.set('yantai-retry', [
+    {
+      number: 40,
+      state: 'open',
+      draft: false,
+      title: 'fix(core): 重试测试',
+      body: `说明。\n\nRefs #${issue.number}\n`,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'fix/40-retry',
+      headSha: retryHead,
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+  fake.prFiles.set('yantai-retry#40', [{ filename: 'src/retry.ts', status: 'modified' }]);
+  fake.prCommits.set('yantai-retry#40', [
+    { sha: '8'.repeat(40), message: 'fix(core): 重试测试', verified: true, authorLogin: 'alice' },
+  ]);
+
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeAiOkFetch(),
+    now: () => '2026-12-25T10:10:00Z',
+  });
+  const env = makeEnv(db, []);
+
+  // 重新触发 PR 处理时必须重跑 yantai/auto-review 并推进到 awaiting-human。
+  const evRetry = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-retry-1',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: 'yantai-retry',
+    repositoryId: repo.id,
+    prNumber: 40,
+    receivedAt: '2026-12-25T10:05:00Z',
+  });
+  await worker.queue({ messages: [{ body: evRetry, ack: () => {}, retry: () => {} }] }, env);
+  assert.ok(fake.actions.includes('check:reviewer:yantai-retry:yantai/auto-review:success'));
+  assert.ok(fake.actions.includes('check:admin:yantai-retry:yantai/governance:action_required'));
+
+  // 后续审批合并时不得被那条 10:00:00Z 的旧 failure 记录阻塞。
+  const runs = fake.checkRuns.get(`yantai-retry@${retryHead}`) ?? [];
+  const latestAuto = [...runs].reverse().find((r) => r.name === BRAND.checkAutoReview && r.conclusion === 'success');
+  const markerMatch = latestAuto?.outputSummary?.match(/sha256="([0-9a-f]{64})"/);
+  assert.ok(markerMatch);
+  // 模拟最新成功记录的 completedAt 严格晚于旧失败记录。
+  runs[runs.indexOf(latestAuto!)] = { ...latestAuto!, completedAt: '2026-12-25T10:06:00Z' };
+  const issueSnap = fake.issueDetails.get(`yantai-retry#${issue.number}`)!;
+  const digest = computeAcceptanceDigest({
+    repositoryId: repo.id,
+    issueRepositoryId: issueSnap.repositoryId,
+    issueNumber: issue.number,
+    prNumber: 40,
+    baseSha: BASE_SHA,
+    headSha: retryHead,
+    issueDigest: computeIssueDigest({
+      title: issueSnap.title,
+      body: issueSnap.body,
+      state: 'open',
+      type: issueSnap.type,
+      labels: issueSnap.labels,
+    }),
+    autoReviewDigest: markerMatch[1],
+    closesIssue: false,
+  });
+  const evApprove = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-retry-approve',
+    event: 'check_run',
+    action: 'requested_action',
+    repository: 'yantai-retry',
+    repositoryId: repo.id,
+    prNumber: 40,
+    actionActor: 'janssenkm',
+    actionIdentifier: formatCheckRunActionId(false, digest),
+    checkRunHeadSha: retryHead,
+    checkRunCompletedAt: '2026-12-25T10:07:00Z',
+    checkRunName: BRAND.checkGovernance,
+    checkRunAppId: ADMIN_APP_ID,
+    receivedAt: '2026-12-25T10:08:00Z',
+  });
+  await worker.queue({ messages: [{ body: evApprove, ack: () => {}, retry: () => {} }] }, env);
+  assert.deepEqual(fake.mergedShas, [`yantai-retry#40@${retryHead}`]);
 });
