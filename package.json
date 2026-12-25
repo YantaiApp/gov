@@ -20,6 +20,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node run-tests.mjs",
-    "test:coverage": "node run-tests.mjs --experimental-test-coverage"
+    "test:coverage": "node run-tests.mjs --experimental-test-coverage",
+    "review:submit": "node scripts/submit-review.ts"
   }
 }

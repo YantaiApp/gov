@@ -144,7 +144,7 @@ function agentsMarkdown(repo: string): string {
 
 无论使用 Codex、Claude Code、Gemini CLI 还是 Antigravity，只要进入 ${full} 即自动遵循以下理念并执行启动自检，无需用户每次重复提醒：
 
-- **开发理念**：全流程由 Issue 驱动，推进前先规划里程碑并完成独立复核；主会话仅负责调度与汇报，实质性工作派发 Sub-Agent 隔离执行与审核；全程以事实为依据、使用自然简明的中文，遵循 Andrej Karpathy 五条工程原则；正式合并须先通过远端前置自动化与 AI 审查，再经人工确认后受控自动 Squash 合并。
+- **开发理念**：全流程由 Issue 驱动，推进前先规划里程碑并完成独立复核；主会话仅负责调度与汇报，实质性工作派发 Sub-Agent 隔离执行与审核；全程以事实为依据、使用自然简明的中文，遵循 Andrej Karpathy 五条工程原则；正式合并须先通过远端前置自动化与本地独立审查，再经人工确认后受控自动 Squash 合并。
 - **启动自检**：先读取本文件、[PROJECT.md](PROJECT.md)、[.github/gov/GOVERNANCE.md](.github/gov/GOVERNANCE.md)、[.github/gov/AGENTS-POLICY.md](.github/gov/AGENTS-POLICY.md) 与 [${EXT_AGENTS_PATH}](${EXT_AGENTS_PATH})，并执行 \`git fetch --prune origin\` 检查分支与工作区状态；自动只读检测本机环境（Git 版本不低于 2.40 且仓库为 SHA-256、Git 身份与 SSH 提交签名、Node.js 不低于 24.0.0、\`core.hooksPath\` 是否指向 \`${BRAND.hooksPath}\`、\`gh\` 登录状态；若存在 \`.github/gov/hooks/doctor.ts\` 则直接运行），发现缺项时先列出建议步骤，**经用户明确确认后再代为配置**（严禁读取或输出任何私钥内容）。
 
 > **文件权限边界**
@@ -227,7 +227,7 @@ function governanceGuideMarkdown(repo: string): string {
 
 ## PR 三阶段硬门禁
 
-1. 前置自动化审核必须全部完成：\`${BRAND.checkGovernance}\` 对客观规则硬阻断；仓库自有 CI（若有）须通过；\`${BRAND.checkAutoReview}\`（默认模型 \`${BRAND.defaultAiModel}\`）完成并发布合法结构化中文报告即推进（策略 B），仅在未完成、超时或解析失败时阻断。
+1. 前置审核必须全部完成：\`${BRAND.checkGovernance}\` 对客观规则硬阻断；仓库自有 CI（若有）须通过；\`${BRAND.checkAutoReview}\` 由本地独立只读审查通过 Ed25519 签名提交明确二值结论（\`通过\` / \`不通过\`），仅通过放行至人工确认，不通过硬阻断（ChatGPT Bot 仅作非阻塞辅助参考）。
 2. 前置审核完成后自动打标 \`${BRAND.labelAwaitingApproval}\`，\`${BRAND.checkGovernance}\` 检查页会提供原生操作按钮（\`批准并合并\` 或 \`批准暂不关单\`），网页端直接点击即可；命令行或手机端也支持在 PR 评论中填写中文审批意见并在末行附带 12 位短摘要备用指令（兼容完整 64 位）：
    - 中间 PR（\`Refs #N\`）：\`${BRAND.commandPrefix} approve <12位短摘要>\`
    - 最终交付 PR（\`Closes #N\`）：\`${BRAND.commandPrefix} approve-close <12位短摘要>\`

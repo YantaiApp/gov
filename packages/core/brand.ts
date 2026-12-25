@@ -25,7 +25,6 @@ export const BRAND = Object.freeze({
   extDir: '.github/gov-ext',
   hooksPath: '.github/gov/hooks',
   defaultSubAgent: 'general-purpose',
-  defaultAiModel: 'step-5',
   defaultLocale: 'zh-CN',
   reservedDocLocales: Object.freeze(['en'] as const),
   englishCommitExemptBots: Object.freeze(['dependabot[bot]'] as const),

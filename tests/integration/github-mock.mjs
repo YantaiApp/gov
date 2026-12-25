@@ -1,4 +1,4 @@
-// 有状态内存 GitHub REST + 模拟 AI HTTP 路由器，供离线端到端集成测试注入 fetchImpl 使用。
+// 有状态内存 GitHub REST 路由器，供离线端到端集成测试注入 fetchImpl 使用。
 import { BRAND } from '../../packages/core/index.ts';
 
 export async function generateEphemeralPkcs8Pem() {
@@ -70,8 +70,6 @@ export function createStatefulGitHubMock() {
   const writeRequests = [];
   const hooks = {
     onBeforeReread: null,
-    aiHandler: null,
-    aiFallbackHandler: null,
   };
 
   let nextRepoId = 6001;
@@ -181,41 +179,6 @@ export function createStatefulGitHubMock() {
     const url = new URL(String(rawUrl));
     const method = String(init.method ?? 'GET').toUpperCase();
     const bodyObj = typeof init.body === 'string' && init.body.length > 0 ? JSON.parse(init.body) : null;
-
-    // 模拟 AI 端点。
-    if (url.hostname === 'mock-ai.invalid' && url.pathname === '/v1/chat/completions') {
-      if (hooks.aiHandler) return hooks.aiHandler(url, init, bodyObj);
-      return jsonResp({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                verdict: 'approve',
-                summary: '改动最小且符合治理规范。',
-                findings: [],
-                missing_verifications: [],
-              }),
-            },
-          },
-        ],
-      });
-    }
-    if (url.hostname === 'mock-ai-fallback.invalid' && url.pathname === '/anthropic/messages') {
-      if (hooks.aiFallbackHandler) return hooks.aiFallbackHandler(url, init, bodyObj);
-      return jsonResp({
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              verdict: 'approve',
-              summary: '备用模型审查完成。',
-              findings: [],
-              missing_verifications: [],
-            }),
-          },
-        ],
-      });
-    }
 
     // 令牌签发。
     const tokenMatch = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(url.pathname);

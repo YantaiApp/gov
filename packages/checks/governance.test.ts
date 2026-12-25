@@ -421,7 +421,7 @@ test('有界分页精确验证 300/301、100/101 与 200/201 边界', async () =
   await assert.rejects(() => collectBoundedPages(makeFetcher(201), 200, '评论'), BoundedPaginationError);
 });
 
-test('全链路正例：Refs 与 Closes 均通过前置检查、策略 B 门禁、人工审批与 TOCTOU', async () => {
+test('全链路正例：Refs 与 Closes 均通过前置检查、本地审查门禁、人工审批与 TOCTOU', async () => {
   const f = makeFixture();
   const digest = f.expectedDigest(false);
 
@@ -595,7 +595,7 @@ test('受管文件保护与局部受管区块校验', async () => {
   assert.equal((await evaluateGovernance(badExt.ctx, badExt.io)).violations[0].code, 'invalid-ext-schema');
 });
 
-test('策略 B 自动审查门禁：未完成、失败或缺摘要时严禁推进至人工确认', async () => {
+test('本地审查门禁：未提交、不通过或缺摘要时严禁推进至人工确认', async () => {
   const pending = makeFixture({
     checkRuns: [{ name: BRAND.checkAutoReview, status: 'in_progress', conclusion: null, appId: REVIEWER_APP_ID }],
   });

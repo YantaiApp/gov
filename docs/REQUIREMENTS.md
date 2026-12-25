@@ -58,8 +58,8 @@
 - **D1 数据库核心表**：包含 `deliveries`（投递 ID 去重与运行锁，15 分钟过期、30 天清理）、`repository_leases`（按稳定 `repository_id` 串行协调的租约，10 分钟过期）、`revocations`（按 `(repository_id, pr)` 永久记录最大撤销 Unix 秒）、`automation_controls` 与 `automation_control_audit`（受控自动合并熔断开关与同批事务审计记录）。
 - **Queues 队列**：主队列（批大小 1、并发 1、最多重试 5 次）配合死信队列；队列消息使用独立 `QUEUE_SECRET` 签名，且仅存最小公开路由投影，不将评论正文或凭据写入队列。
 - **Cron 定时巡检**：每 15 分钟分页补扫全组织公开仓的开放 PR；每 6 小时核对全组织公开仓配置，发现非受管漂移时幂等维护漂移告警 Issue。
-- **AI 审核模型热切换**：Worker 内置统一适配层，兼容 OpenAI 与 Anthropic 两种接口协议，通过 Cloudflare 环境变量（`AI_PROVIDER`、`AI_PROTOCOL`、`AI_BASE_URL`、`AI_MODEL`、`AI_TIMEOUT_MS` 及同结构备用变量 `AI_FALLBACK_*`）和 Secret（`AI_API_KEY`、`AI_FALLBACK_API_KEY`）热切换 StepPlan、MiniMax TokenPlan、火山方舟 Coding Plan 或其他标准 API；主力模型默认定为 `step-5`，强制开启结构化 JSON 输出模式并配一次格式修复重试。
-- **Secrets 管理**：四个 App 的 PKCS#8 私钥、`WEBHOOK_SECRET`、`QUEUE_SECRET`、`AI_API_KEY` 与备用密钥仅存于 Cloudflare Workers Secrets，严禁进入任何 Git 仓库。
+- **本地独立审查与 Ed25519 验签端点**：Worker 已彻底移除远程 LLM API 调用与相关密钥，仅配置 `REVIEW_VERIFIER_PUBLIC_KEY`（Ed25519 SPKI 公钥）。本地独立只读审查完成（可参考 `chatgpt-codex-connector` 的非阻塞评论）后，通过 `scripts/submit-review.ts` 使用本机 `0600` 私钥签发明确二值结论（`approve` 且零 `blocker` 为通过，`request_changes` 为不通过）并 POST 至 `/gov/governance/review-submit`；Worker 完成流式体积校验、验签、短 TTL 与 nonce 防重放、最新 `headSha` 与撤销时序校验后，由服务端重算摘要并发布 `yantai/auto-review`（`success` 或 `failure`）与中文 PR Review。
+- **Secrets 管理**：四个 App 的 PKCS#8 私钥、`WEBHOOK_SECRET`、`QUEUE_SECRET` 仅存于 Cloudflare Workers Secrets，本地审查签名私钥仅存于开发机 `~/.config/yantai-gov/keys/review-verifier.pkcs8.pem`（`0600`），严禁进入任何 Git 仓库或上传云端。
 
 ### 2.4 私有仓库与多设备密钥边界
 
@@ -114,9 +114,9 @@
 1. **阶段一：前置自动化审核（缺一不可）**
    - `yantai/governance`（由 `yantai-admin` 产出，对客观规则执行**硬阻断**）：校验公开 SHA-256 仓库、开放非草稿 PR、目标 `main`、全部提交有效签名、Conventional Commits 英文类型加中文摘要（白名单合法 GitHub App 豁免英文提交）、禁止所有 AI 工具署名（放行合法 GitHub App `[bot]`）、正文恰好一条独立主引用（其他位置与提交说明禁止关闭指令）、主 Issue 开放非空且属于五类原生类型、派生 `subtype:*` 与 `extends` 一致、原生 `blocked_by` 全部关闭、受管只读文件仅允许 `yantai-writer[bot]` 修改、扩展区 JSON 符合 Schema，并执行有界分页（变更文件上限 300、提交上限 100、阻塞依赖上限 100、PR 评论上限 200，超限直接阻断）。
    - 仓库自有产品 CI 必需检查（若已配置）。
-   - `yantai/auto-review`（由 `yantai-reviewer` 产出，默认 `step-5`）：严格依据 Diff、Issue、治理规则和证据诚实度生成结构化中文 JSON 报告并发表 PR Review。**采用策略 B**：只要审查运行完成并成功输出合法结构化中文报告即判通过并推给人工裁决；仅在未完成、超时或输出无法解析时阻断进入阶段二。
+   - `yantai/auto-review`（由 `yantai-reviewer` 在验证 Ed25519 签名提交后产出）：采用**明确二值结论**——仅当本地独立只读审查明确判定 `approve`（通过）且零 `blocker` 时发布 `success`（标题“本地审查结论：通过”）并推进至阶段二；判定 `request_changes`（不通过）时发布 `failure`（标题“本地审查结论：不通过”）并硬阻断；未提交、`approve` 夹带 `blocker`、签名无效、过期或 `headSha` 不匹配时一律拒收或阻断。
 2. **阶段二：推送人工确认**
-   - 自动打标 `awaiting-approval`，汇总自动化规则检查与 AI 审查报告。
+   - 自动打标 `awaiting-approval`，汇总自动化规则检查与本地独立审查报告。
    - 计算 SHA-256 绑定摘要（绑定仓库 ID、Issue、PR、Base/Head SHA、协议版本、Issue 摘要、自动审核报告摘要和 `Refs`/`Closes` 模式），在 `yantai/governance` 检查页提供原生操作按钮（`批准并合并` / `批准暂不关单`），并附带 12 位短摘要备用命令（兼容完整 64 位与上方中文备注）：中间 PR 使用 `/yantai approve <12位短摘要>`，最终交付 PR 使用 `/yantai approve-close <12位短摘要>`，撤销使用 `/yantai revoke`。
 3. **阶段三：人工确认后受控自动 Squash 合并**
    - 活跃组织管理员可通过以下任一方式完成确认：点击 `yantai/governance` 检查页原生操作按钮（其所属 Check Run 的 `completed_at` 须严格晚于 D1 `revocations` 中记录的最大撤销时间，杜绝撤销前点击延迟到达绕过），或发表未编辑的确认评论（评论创建时间须严格晚于最大撤销时间）。
@@ -144,7 +144,7 @@
 | 阶段 | 目标与主要交付物 | 验收标准 |
 | --- | --- | --- |
 | **M0 · 底座与规范** | 完成工作区规整、两个 SHA-256 仓库初始化、组织默认仓全套社区文件与六份无编号 YAML 表单，以及治理仓全套 `docs/`、根配置、`brand.ts` 与扩展区示例。 | 文档口径一致、命名集中定义、无电报体与自造词、无 CRLF、全部语法与内部链接校验通过。 |
-| **M1 · 核心代码与离线闭环** | 实现 `packages/core`、`packages/checks`、`packages/hooks`、`services/`（含 `step-5` 热切换适配层）与反向测试矩阵；**在测试收口前完成消费仓 `M0` 里程碑、接入 Issue 与 `M0.x` 补丁 Issue 蓝图规划并固化测试**。 | `npm run typecheck` 与 `npm test` 全部通过，反向矩阵与蓝图校验全覆盖。 |
-| **M2 · 云端部署与新仓实测** | 创建 GitHub 组织与四个私有 App，部署 Cloudflare Worker、D1、Queues 与 `step-5` 配置，使用隔离临时公开 SHA-256 空仓 `YantaiApp/yantai-test`（本地 `yantai-test.git`，零例外遵守消费仓命名规则）实测全自动 M0 接入与三阶段 PR 流程。 | 新仓 `repository.created` 全自动完成 M0 并关闭；真实业务 PR 跑通前置审查 → 人工确认 → 自动 Squash 合并；验收后删除 `yantai-test` 并核验 API 返回 `404`。 |
+| **M1 · 核心代码与离线闭环** | 实现 `packages/core`、`packages/checks`、`packages/hooks`、`services/`（早期规划含远端模型适配层，M2 已按架构调整移除）与反向测试矩阵；**在测试收口前完成消费仓 `M0` 里程碑、接入 Issue 与 `M0.x` 补丁 Issue 蓝图规划并固化测试**。 | `npm run typecheck` 与 `npm test` 全部通过，反向矩阵与蓝图校验全覆盖。 |
+| **M2 · 云端部署与新仓实测** | 创建 GitHub 组织与四个私有 App，部署 Cloudflare Worker、D1、Queues 与 `REVIEW_VERIFIER_PUBLIC_KEY`（Ed25519 本地独立审查验签公钥），使用隔离临时公开 SHA-256 空仓 `YantaiApp/yantai-test`（本地 `yantai-test.git`，零例外遵守消费仓命名规则）实测全自动 M0 接入与三阶段 PR 流程。 | 新仓 `repository.created` 全自动完成 M0 并关闭；真实业务 PR 跑通前置审查 → 人工确认 → 自动 Squash 合并；验收后删除 `yantai-test` 并核验 API 返回 `404`。 |
 | **M3 · 消费仓接入与补丁演练** | 先在临时演练仓 `YantaiApp/yantai-test` 验证 `M0.1` 补丁同步与漂移巡检告警修复（测完即删并核验 `404`），再接入正式消费仓并固化运维实测快照。 | 多设备克隆启用钩子正常，`M0.1` 经人工确认后自动合并并闭环。 |
 | **二期（预留）** | 按需引入离线发布契约校验（JCS、`manifest`、`lock`、`release-record` 签名验证等）。 | 不阻塞一期上线。 |

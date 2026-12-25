@@ -711,7 +711,7 @@ export async function evaluateGovernance(
     });
   }
 
-  // 7. 前置自动化与 AI 审查门禁（策略 B）：未完成、失败或缺少合法报告摘要时严禁推进至人工确认。
+  // 7. 本地独立审查门禁：未提交、结论为不通过或缺少合法报告摘要时严禁推进至人工确认。
   const checkRuns = await io.listCheckRuns(repo.name, pr1.headSha);
   const autoReviewRun = pickLatestAutoReviewRun(checkRuns, ctx.reviewerAppId);
   if (!autoReviewRun || autoReviewRun.status !== 'completed') {
@@ -720,7 +720,12 @@ export async function evaluateGovernance(
       stage: 'awaiting-auto-review',
       readyForHuman: false,
       approved: false,
-      violations: [{ code: 'auto-review-incomplete', message: `前置审查 ${BRAND.checkAutoReview} 尚未完成，禁止推进至人工确认` }],
+      violations: [
+        {
+          code: 'auto-review-incomplete',
+          message: `等待本地独立审查 ${BRAND.checkAutoReview} 通过 Ed25519 签名提交明确结论，当前禁止推进至人工确认`,
+        },
+      ],
       issueRef,
       issueDigest: issueDigest1,
       headSha: pr1.headSha,
@@ -736,7 +741,7 @@ export async function evaluateGovernance(
       violations: [
         {
           code: 'auto-review-failed',
-          message: `前置审查 ${BRAND.checkAutoReview} 结论为 ${autoReviewRun.conclusion ?? 'none'}，禁止推进至人工确认`,
+          message: `本地独立审查 ${BRAND.checkAutoReview} 结论为不通过（${autoReviewRun.conclusion ?? 'none'}），须修复并重新审查通过后才可推进至人工确认`,
         },
       ],
       issueRef,
