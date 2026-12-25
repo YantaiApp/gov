@@ -1,0 +1,648 @@
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  BRAND,
+  MANAGED_GITATTRIBUTES_BLOCK,
+  MANAGED_GITIGNORE_BLOCK,
+  MANAGED_SETTINGS_PATH,
+  MANIFEST_PATH,
+  desiredBaselineRuleset,
+  desiredGovChecksRuleset,
+  sha256Hex,
+} from '../core/index.ts';
+import {
+  BoundedPaginationError,
+  collectBoundedPages,
+  computeAcceptanceDigest,
+  computeIssueDigest,
+  detectAiAttribution,
+  evaluateGovernance,
+  extractAutoReviewDigest,
+  formatApprovalCommand,
+  formatAutoReviewDigestMarker,
+  parseApprovalComment,
+  parsePrIssueReferences,
+  validateCommitMessage,
+  type CheckRunSnapshot,
+  type GovernanceContext,
+  type GovernanceIO,
+  type IssueSnapshot,
+  type PrCommentEntry,
+  type PrCommitEntry,
+  type PrFileEntry,
+  type PullRequestSnapshot,
+  type RepoSnapshot,
+} from './index.ts';
+
+const ADMIN_APP_ID = 101;
+const REVIEWER_APP_ID = 102;
+const BASE_SHA = 'a'.repeat(40);
+const HEAD_SHA = 'b'.repeat(40);
+const AUTO_DIGEST = sha256Hex('auto-review-report-v1');
+
+function compliantRulesets(repoName: string, includeGovChecks = true): unknown[] {
+  const baseline = {
+    ...desiredBaselineRuleset(),
+    source_type: 'Repository',
+    source: `${BRAND.orgName}/${repoName}`,
+  };
+  if (!includeGovChecks) return [baseline];
+  const gov = {
+    ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID),
+    source_type: 'Repository',
+    source: `${BRAND.orgName}/${repoName}`,
+  };
+  return [baseline, gov];
+}
+
+function makeFixture(overrides?: {
+  repo?: Partial<RepoSnapshot>;
+  pr?: Partial<PullRequestSnapshot>;
+  files?: PrFileEntry[];
+  commits?: PrCommitEntry[];
+  issue?: Partial<IssueSnapshot> | null;
+  blockers?: Array<{ number?: number; state?: string | null; inaccessible?: boolean }>;
+  fileContents?: Record<string, string | null>;
+  checkRuns?: CheckRunSnapshot[];
+  comments?: PrCommentEntry[];
+  revokedAt?: string | null;
+  admins?: string[];
+  rulesets?: unknown[];
+  enforceGovChecksRuleset?: boolean;
+}) {
+  const repo: RepoSnapshot = {
+    id: 5001,
+    owner: BRAND.orgName,
+    name: 'yantai-core',
+    private: false,
+    fork: false,
+    archived: false,
+    defaultBranch: 'main',
+    objectFormat: 'sha256',
+    ...overrides?.repo,
+  };
+  const pr: PullRequestSnapshot = {
+    number: 12,
+    state: 'open',
+    draft: false,
+    title: '新增核心模块',
+    body: '本 PR 完成核心模块校验逻辑。\n\nRefs #7\n',
+    baseRef: 'main',
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    authorLogin: 'alice',
+    ...overrides?.pr,
+  };
+  const defaultIssue: IssueSnapshot = {
+    repositoryId: 5001,
+    number: 7,
+    state: 'open',
+    title: '实现核心模块',
+    body: '实现并验证核心模块输入边界。',
+    type: 'Feature',
+    labels: ['governance'],
+  };
+  const issue = overrides && 'issue' in overrides ? (overrides.issue === null ? null : { ...defaultIssue, ...overrides.issue }) : defaultIssue;
+  const files: PrFileEntry[] = overrides?.files ?? [{ filename: 'src/index.ts', status: 'modified' }];
+  const commits: PrCommitEntry[] = overrides?.commits ?? [
+    {
+      sha: '1'.repeat(40),
+      message: 'feat(core): 新增核心模块校验逻辑',
+      verified: true,
+      authorName: 'Alice',
+      authorEmail: 'alice@example.com',
+      authorLogin: 'alice',
+      committerName: 'Alice',
+      committerEmail: 'alice@example.com',
+      committerLogin: 'alice',
+    },
+  ];
+  const blockers = overrides?.blockers ?? [{ number: 3, state: 'closed' }];
+  const checkRuns: CheckRunSnapshot[] = overrides?.checkRuns ?? [
+    {
+      name: BRAND.checkAutoReview,
+      status: 'completed',
+      conclusion: 'success',
+      appId: REVIEWER_APP_ID,
+      completedAt: '2026-12-25T10:00:00Z',
+      outputSummary: `自动化审查已完成。\n${formatAutoReviewDigestMarker(AUTO_DIGEST)}`,
+    },
+  ];
+  const admins = new Set(overrides?.admins ?? ['janssenkm']);
+  const fileContents = overrides?.fileContents ?? {};
+  const rulesets = overrides?.rulesets ?? compliantRulesets(repo.name);
+  let comments = overrides?.comments ?? [];
+  let revokedAt = overrides?.revokedAt ?? null;
+  let currentPr = pr;
+  let currentIssue = issue;
+  let currentRulesets = rulesets;
+
+  const pageSlice = <T,>(arr: readonly T[], page: number, perPage: number) =>
+    arr.slice((page - 1) * perPage, page * perPage);
+
+  const io: GovernanceIO = {
+    getRulesets: async () => currentRulesets,
+    getPullRequest: async () => currentPr,
+    listPullFiles: async (_r, _n, page, perPage) => pageSlice(files, page, perPage),
+    listPullCommits: async (_r, _n, page, perPage) => pageSlice(commits, page, perPage),
+    getIssue: async () => currentIssue,
+    listBlockedBy: async (_o, _r, _n, page, perPage) => pageSlice(blockers, page, perPage),
+    getFileContent: async (_o, _r, path) => (Object.hasOwn(fileContents, path) ? fileContents[path] : null),
+    listCheckRuns: async () => checkRuns,
+    listPullComments: async (_r, _n, page, perPage) => pageSlice(comments, page, perPage),
+    getRevokedAt: async () => revokedAt,
+    isActiveOrgAdmin: async (login) => admins.has(login),
+  };
+
+  const ctx: GovernanceContext = {
+    repo,
+    prNumber: pr.number,
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+    enforceGovChecksRuleset: overrides?.enforceGovChecksRuleset ?? true,
+  };
+
+  return {
+    ctx,
+    io,
+    repo,
+    pr,
+    issue,
+    setPr: (next: PullRequestSnapshot) => { currentPr = next; },
+    setIssue: (next: IssueSnapshot | null) => { currentIssue = next; },
+    setRulesets: (next: unknown[]) => { currentRulesets = next; },
+    setComments: (next: PrCommentEntry[]) => { comments = next; },
+    setRevokedAt: (next: string | null) => { revokedAt = next; },
+    setAdmins: (next: string[]) => {
+      admins.clear();
+      for (const a of next) admins.add(a);
+    },
+    expectedDigest(closesIssue = false, overrideIssueRepoId?: number) {
+      assert.ok(issue);
+      const issueDigest = computeIssueDigest({
+        title: issue.title,
+        body: issue.body,
+        state: issue.state,
+        type: issue.type,
+        labels: issue.labels,
+      });
+      return computeAcceptanceDigest({
+        repositoryId: repo.id,
+        issueRepositoryId: overrideIssueRepoId ?? issue.repositoryId,
+        issueNumber: issue.number,
+        prNumber: pr.number,
+        baseSha: pr.baseSha,
+        headSha: pr.headSha,
+        issueDigest,
+        autoReviewDigest: AUTO_DIGEST,
+        closesIssue,
+      });
+    },
+  };
+}
+
+test('静态约束：packages/checks 非测试源码禁止导入任何 node:* 模块', () => {
+  const dir = join(process.cwd(), 'packages', 'checks');
+  const files = readdirSync(dir).filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'));
+  assert.ok(files.length >= 4);
+  for (const name of files) {
+    const content = readFileSync(join(dir, name), 'utf8');
+    assert.equal(/from\s+['"]node:/.test(content), false, `${name} 不得导入 node:* 模块`);
+  }
+});
+
+test('AI 署名检测拦截变形绕过并放行合法 GitHub App 机器人', () => {
+  assert.equal(detectAiAttribution({ text: 'Co-authored-by: Claude <noreply@anthropic.com>' }).length > 0, true);
+  assert.equal(detectAiAttribution({ text: 'Co-authored-by: С\u200blаudе <a@b.com>' }).length > 0, true);
+  assert.equal(detectAiAttribution({ text: 'Generated with G\u200bemini' }).length > 0, true);
+  assert.equal(detectAiAttribution({ authorLogin: 'claude[bot]' }).length > 0, true);
+  assert.equal(detectAiAttribution({ authorLogin: 'copilot-swe-agent[bot]' }).length > 0, true);
+  assert.equal(
+    detectAiAttribution({
+      authorName: 'dependabot[bot]',
+      authorEmail: '49699333+dependabot[bot]@users.noreply.github.com',
+      authorLogin: 'dependabot[bot]',
+      text: 'chore(deps-dev): bump typescript from 5.9.3 to 7.1.2',
+    }).length,
+    0
+  );
+  assert.equal(
+    detectAiAttribution({
+      authorName: 'yantai-gov-writer[bot]',
+      authorEmail: '12345+yantai-gov-writer[bot]@users.noreply.github.com',
+      authorLogin: 'yantai-gov-writer[bot]',
+      text: 'chore(gov): 同步受管治理基线',
+    }).length,
+    0
+  );
+});
+
+test('提交信息校验支持 dependabot[bot] 英文豁免并拦截普通英文提交与关闭指令', () => {
+  assert.equal(validateCommitMessage('feat(checks): 实现检查引擎').ok, true);
+  assert.equal(validateCommitMessage('feat(checks): add check engine').ok, false);
+  assert.equal(
+    validateCommitMessage('chore(deps-dev): bump typescript from 5.9.3 to 7.1.2', 'dependabot[bot]').ok,
+    true
+  );
+  assert.equal(validateCommitMessage('fix(core): 修复缺陷 Closes #5').ok, false);
+  assert.equal(validateCommitMessage('fix(core): 修复缺陷\n\nFixes YantaiApp/gov#5').ok, false);
+});
+
+test('PR 主引用解析校验唯一性、跨仓与关闭指令防泄漏', () => {
+  const ok = parsePrIssueReferences('新增功能', '说明。\n\n```md\nCloses #99\n```\n\nRefs #7\n', BRAND.orgName, 'yantai-core');
+  assert.equal(ok.ok, true);
+  assert.equal(ok.primary?.mode, 'Refs');
+  assert.equal(ok.primary?.number, 7);
+
+  const cross = parsePrIssueReferences('同步', 'Refs YantaiApp/gov#12', BRAND.orgName, 'yantai-core');
+  assert.equal(cross.ok, true);
+  assert.equal(cross.primary?.repo, 'gov');
+
+  assert.equal(parsePrIssueReferences('修复', '无引用', BRAND.orgName, 'yantai-core').ok, false);
+  assert.equal(parsePrIssueReferences('修复', 'Refs #1\nRefs #2', BRAND.orgName, 'yantai-core').ok, false);
+  assert.equal(parsePrIssueReferences('修复 Closes #7', 'Refs #7', BRAND.orgName, 'yantai-core').ok, false);
+  assert.equal(parsePrIssueReferences('修复', '补充说明 Fixes #8\n\nRefs #7', BRAND.orgName, 'yantai-core').ok, false);
+  assert.equal(parsePrIssueReferences('跨组织', 'Refs OtherOrg/repo#1', BRAND.orgName, 'yantai-core').ok, false);
+});
+
+test('证据摘要标记与审批指令解析', () => {
+  const marker = formatAutoReviewDigestMarker(AUTO_DIGEST);
+  assert.equal(extractAutoReviewDigest(`正文\n${marker}`), AUTO_DIGEST);
+  assert.equal(extractAutoReviewDigest(`${marker}\n${formatAutoReviewDigestMarker(sha256Hex('other'))}`), null);
+  assert.equal(extractAutoReviewDigest('无标记'), null);
+
+  assert.deepEqual(parseApprovalComment(`/yantai approve ${AUTO_DIGEST}`), {
+    kind: 'approve',
+    closesIssue: false,
+    digest: AUTO_DIGEST,
+  });
+  assert.deepEqual(parseApprovalComment(`/yantai approve-close ${AUTO_DIGEST}`), {
+    kind: 'approve-close',
+    closesIssue: true,
+    digest: AUTO_DIGEST,
+  });
+  assert.deepEqual(parseApprovalComment('/yantai revoke'), { kind: 'revoke' });
+  assert.equal(parseApprovalComment(`/yantai approve ${AUTO_DIGEST}\n多余文字`), null);
+});
+
+test('有界分页精确验证 300/301、100/101 与 200/201 边界', async () => {
+  const makeFetcher = (total: number) => async (page: number, perPage: number) => {
+    const start = (page - 1) * perPage;
+    if (start >= total) return [];
+    const end = Math.min(start + perPage, total);
+    return Array.from({ length: end - start }, (_, idx) => start + idx);
+  };
+
+  assert.equal((await collectBoundedPages(makeFetcher(300), 300, '文件')).length, 300);
+  await assert.rejects(() => collectBoundedPages(makeFetcher(301), 300, '文件'), BoundedPaginationError);
+
+  assert.equal((await collectBoundedPages(makeFetcher(100), 100, '提交')).length, 100);
+  await assert.rejects(() => collectBoundedPages(makeFetcher(101), 100, '提交'), BoundedPaginationError);
+
+  assert.equal((await collectBoundedPages(makeFetcher(200), 200, '评论')).length, 200);
+  await assert.rejects(() => collectBoundedPages(makeFetcher(201), 200, '评论'), BoundedPaginationError);
+});
+
+test('全链路正例：Refs 与 Closes 均通过前置检查、策略 B 门禁、人工审批与 TOCTOU', async () => {
+  const f = makeFixture();
+  const digest = f.expectedDigest(false);
+
+  // 未审批时应处于 awaiting-human 并产出精确命令。
+  const waiting = await evaluateGovernance(f.ctx, f.io);
+  assert.equal(waiting.status, 'awaiting-human');
+  assert.equal(waiting.readyForHuman, true);
+  assert.equal(waiting.approved, false);
+  assert.equal(waiting.expectedCommand, formatApprovalCommand(false, digest));
+
+  // 管理员发表未编辑审批评论后应通过。
+  f.setComments([
+    {
+      id: 1,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${digest}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+  const approved = await evaluateGovernance(f.ctx, f.io);
+  assert.equal(approved.status, 'approved');
+  assert.equal(approved.approved, true);
+  assert.equal(approved.approverLogin, 'janssenkm');
+
+  // Closes 模式与跨仓引用同样支持。
+  const fClose = makeFixture({
+    pr: { body: '完成跨仓收口。\n\nCloses YantaiApp/gov#7\n' },
+    issue: { repositoryId: 9001 },
+  });
+  const closeDigest = fClose.expectedDigest(true, 9001);
+  fClose.setComments([
+    {
+      id: 2,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve-close ${closeDigest}`,
+      createdAt: '2026-12-25T10:10:00Z',
+      updatedAt: '2026-12-25T10:10:00Z',
+    },
+  ]);
+  const closedOk = await evaluateGovernance(fClose.ctx, fClose.io);
+  assert.equal(closedOk.status, 'approved');
+  assert.equal(closedOk.issueRef?.closesIssue, true);
+});
+
+test('仓库前提、PR 状态与未签名提交阻断', async () => {
+  const priv = makeFixture({ repo: { private: true } });
+  assert.equal((await evaluateGovernance(priv.ctx, priv.io)).violations[0].code, 'private-repo');
+
+  const sha1 = makeFixture({ repo: { objectFormat: 'sha1' } });
+  assert.equal((await evaluateGovernance(sha1.ctx, sha1.io)).violations[0].code, 'invalid-object-format');
+
+  const draft = makeFixture({ pr: { draft: true } });
+  assert.equal((await evaluateGovernance(draft.ctx, draft.io)).violations[0].code, 'pr-draft');
+
+  const unsigned = makeFixture({
+    commits: [
+      {
+        sha: '2'.repeat(40),
+        message: 'feat(core): 新增逻辑',
+        verified: false,
+        authorLogin: 'alice',
+      },
+    ],
+  });
+  const res = await evaluateGovernance(unsigned.ctx, unsigned.io);
+  assert.equal(res.status, 'blocked');
+  assert.equal(res.violations.some((v) => v.code === 'unsigned-commit'), true);
+});
+
+test('主 Issue 类型、subtype 派生一致性与阻塞依赖拦截', async () => {
+  const closedIssue = makeFixture({ issue: { state: 'closed' } });
+  assert.equal((await evaluateGovernance(closedIssue.ctx, closedIssue.io)).violations[0].code, 'issue-closed');
+
+  const noType = makeFixture({ issue: { type: null } });
+  assert.equal((await evaluateGovernance(noType.ctx, noType.io)).violations[0].code, 'issue-invalid-type');
+
+  const mismatchSubtype = makeFixture({
+    issue: { type: 'Task', labels: ['subtype:security-fix'] },
+    fileContents: {
+      '.github/gov-ext/issue-types.json': JSON.stringify({
+        subtypes: [{ name: 'security-fix', extends: 'Bug', description: '安全缺陷修复' }],
+      }),
+    },
+  });
+  const mmRes = await evaluateGovernance(mismatchSubtype.ctx, mismatchSubtype.io);
+  assert.equal(mmRes.violations.some((v) => v.code === 'subtype-type-mismatch'), true);
+
+  const okSubtype = makeFixture({
+    issue: { type: 'Bug', labels: ['subtype:security-fix'] },
+    fileContents: {
+      '.github/gov-ext/issue-types.json': JSON.stringify({
+        subtypes: [{ name: 'security-fix', extends: 'Bug', description: '安全缺陷修复' }],
+      }),
+    },
+  });
+  assert.equal((await evaluateGovernance(okSubtype.ctx, okSubtype.io)).status, 'awaiting-human');
+
+  const openBlocker = makeFixture({ blockers: [{ number: 2, state: 'open' }] });
+  assert.equal((await evaluateGovernance(openBlocker.ctx, openBlocker.io)).violations[0].code, 'open-blocker');
+
+  const hiddenBlocker = makeFixture({ blockers: [{ inaccessible: true }] });
+  assert.equal((await evaluateGovernance(hiddenBlocker.ctx, hiddenBlocker.io)).violations[0].code, 'inaccessible-blocker');
+});
+
+test('受管文件保护与局部受管区块校验', async () => {
+  const unauth = makeFixture({ files: [{ filename: 'AGENTS.md', status: 'modified' }] });
+  const unauthRes = await evaluateGovernance(unauth.ctx, unauth.io);
+  assert.equal(unauthRes.violations.some((v) => v.code === 'managed-file-unauthorized'), true);
+
+  const writerOk = makeFixture({
+    pr: { authorLogin: `${BRAND.appSlugs.writer}[bot]` },
+    files: [
+      { filename: 'AGENTS.md', status: 'modified' },
+      { filename: MANIFEST_PATH, status: 'modified' },
+    ],
+    fileContents: {
+      [MANIFEST_PATH]: JSON.stringify({
+        version: BRAND.managedBaselineVersion,
+        repository: `${BRAND.orgName}/yantai-core`,
+        files: {},
+      }),
+    },
+  });
+  assert.equal((await evaluateGovernance(writerOk.ctx, writerOk.io)).status, 'awaiting-human');
+
+  const gitignoreOutside = makeFixture({
+    files: [{ filename: '.gitignore', status: 'modified' }],
+    fileContents: {
+      '.gitignore': `dist/\n${MANAGED_GITIGNORE_BLOCK}\nnode_modules/\n`,
+    },
+  });
+  assert.equal((await evaluateGovernance(gitignoreOutside.ctx, gitignoreOutside.io)).status, 'awaiting-human');
+
+  const gitignoreTampered = makeFixture({
+    files: [{ filename: '.gitignore', status: 'modified' }],
+    fileContents: {
+      '.gitignore': `${BRAND.managedBlockStart}\n/other/\n${BRAND.managedBlockEnd}\n`,
+    },
+  });
+  assert.equal(
+    (await evaluateGovernance(gitignoreTampered.ctx, gitignoreTampered.io)).violations[0].code,
+    'partial-managed-tampered'
+  );
+
+  const settingsBad = makeFixture({
+    files: [{ filename: MANAGED_SETTINGS_PATH, status: 'modified' }],
+    fileContents: {
+      [MANAGED_SETTINGS_PATH]: JSON.stringify({ attribution: { commit: 'AI', pr: '', sessionUrl: false } }),
+    },
+  });
+  assert.equal(
+    (await evaluateGovernance(settingsBad.ctx, settingsBad.io)).violations[0].code,
+    'partial-managed-tampered'
+  );
+
+  const gitattrOk = makeFixture({
+    files: [{ filename: '.gitattributes', status: 'modified' }],
+    fileContents: {
+      '.gitattributes': `${MANAGED_GITATTRIBUTES_BLOCK}\n*.png binary\n`,
+    },
+  });
+  assert.equal((await evaluateGovernance(gitattrOk.ctx, gitattrOk.io)).status, 'awaiting-human');
+
+  const badExt = makeFixture({
+    files: [{ filename: '.github/gov-ext/labels.json', status: 'modified' }],
+    fileContents: {
+      '.github/gov-ext/labels.json': '{"labels":[{"name":"bad-prefix","description":"非法标签"}]}',
+    },
+  });
+  assert.equal((await evaluateGovernance(badExt.ctx, badExt.io)).violations[0].code, 'invalid-ext-schema');
+});
+
+test('策略 B 自动审查门禁：未完成、失败或缺摘要时严禁推进至人工确认', async () => {
+  const pending = makeFixture({
+    checkRuns: [{ name: BRAND.checkAutoReview, status: 'in_progress', conclusion: null, appId: REVIEWER_APP_ID }],
+  });
+  const pendingRes = await evaluateGovernance(pending.ctx, pending.io);
+  assert.equal(pendingRes.status, 'blocked');
+  assert.equal(pendingRes.stage, 'awaiting-auto-review');
+  assert.equal(pendingRes.readyForHuman, false);
+  assert.equal(pendingRes.expectedCommand, null);
+
+  const failed = makeFixture({
+    checkRuns: [
+      {
+        name: BRAND.checkAutoReview,
+        status: 'completed',
+        conclusion: 'failure',
+        appId: REVIEWER_APP_ID,
+        completedAt: '2026-12-25T10:00:00Z',
+        outputSummary: formatAutoReviewDigestMarker(AUTO_DIGEST),
+      },
+    ],
+  });
+  assert.equal((await evaluateGovernance(failed.ctx, failed.io)).stage, 'awaiting-auto-review');
+
+  const noDigest = makeFixture({
+    checkRuns: [
+      {
+        name: BRAND.checkAutoReview,
+        status: 'completed',
+        conclusion: 'success',
+        appId: REVIEWER_APP_ID,
+        completedAt: '2026-12-25T10:00:00Z',
+        outputSummary: '审查完成但缺少摘要标记',
+      },
+    ],
+  });
+  assert.equal((await evaluateGovernance(noDigest.ctx, noDigest.io)).violations[0].code, 'auto-review-digest-missing');
+});
+
+test('审批评论编辑、非管理员、同秒撤销与模式错配拦截', async () => {
+  const f = makeFixture();
+  const digest = f.expectedDigest(false);
+
+  // 被编辑的评论无效。
+  f.setComments([
+    {
+      id: 1,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${digest}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:01Z',
+    },
+  ]);
+  let res = await evaluateGovernance(f.ctx, f.io);
+  assert.equal(res.status, 'awaiting-human');
+  assert.equal(res.violations[0].code, 'approval-comment-edited');
+
+  // 非管理员评论无效。
+  f.setComments([
+    {
+      id: 2,
+      authorLogin: 'external-user',
+      body: `/yantai approve ${digest}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+  res = await evaluateGovernance(f.ctx, f.io);
+  assert.equal(res.status, 'awaiting-human');
+  assert.equal(res.violations[0].code, 'approval-not-admin');
+
+  // 同秒撤销无效（approvedAt === revokedAt）。
+  f.setRevokedAt('2026-12-25T10:05:00Z');
+  f.setComments([
+    {
+      id: 3,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${digest}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+  res = await evaluateGovernance(f.ctx, f.io);
+  assert.equal(res.status, 'awaiting-human');
+  assert.equal(res.violations[0].code, 'approval-revoked');
+
+  // 严格晚于撤销时间才放行。
+  f.setComments([
+    {
+      id: 4,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${digest}`,
+      createdAt: '2026-12-25T10:05:01Z',
+      updatedAt: '2026-12-25T10:05:01Z',
+    },
+  ]);
+  res = await evaluateGovernance(f.ctx, f.io);
+  assert.equal(res.status, 'approved');
+
+  // approve-close 不能用于 Refs 模式。
+  f.setComments([
+    {
+      id: 5,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve-close ${digest}`,
+      createdAt: '2026-12-25T10:06:00Z',
+      updatedAt: '2026-12-25T10:06:00Z',
+    },
+  ]);
+  res = await evaluateGovernance(f.ctx, f.io);
+  assert.equal(res.status, 'awaiting-human');
+  assert.equal(res.violations[0].code, 'approval-mode-mismatch');
+});
+
+test('TOCTOU 二次回读拦截并发变更', async () => {
+  const f = makeFixture();
+  const digest = f.expectedDigest(false);
+  f.setComments([
+    {
+      id: 1,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${digest}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+
+  let prReads = 0;
+  const driftIo: GovernanceIO = {
+    ...f.io,
+    getPullRequest: async (repo, num) => {
+      prReads++;
+      const current = await f.io.getPullRequest(repo, num);
+      return prReads === 2 ? { ...current, headSha: 'c'.repeat(40) } : current;
+    },
+  };
+  const driftRes = await evaluateGovernance(f.ctx, driftIo);
+  assert.equal(driftRes.status, 'blocked');
+  assert.equal(driftRes.stage, 'toctou-drift');
+  assert.equal(driftRes.violations.some((v) => v.code === 'toctou-pr-drift'), true);
+
+  let revReads = 0;
+  const revokeDriftIo: GovernanceIO = {
+    ...f.io,
+    getRevokedAt: async () => {
+      revReads++;
+      return revReads === 2 ? '2026-12-25T10:05:00Z' : null;
+    },
+  };
+  const revRes = await evaluateGovernance(f.ctx, revokeDriftIo);
+  assert.equal(revRes.status, 'blocked');
+  assert.equal(revRes.stage, 'toctou-drift');
+  assert.equal(revRes.violations.some((v) => v.code === 'toctou-revoked'), true);
+
+  let rulesetReads = 0;
+  const rulesetDriftIo: GovernanceIO = {
+    ...f.io,
+    getRulesets: async (repo) => {
+      rulesetReads++;
+      return rulesetReads === 2 ? [] : f.io.getRulesets(repo);
+    },
+  };
+  const rsRes = await evaluateGovernance(f.ctx, rulesetDriftIo);
+  assert.equal(rsRes.status, 'blocked');
+  assert.equal(rsRes.stage, 'toctou-drift');
+  assert.equal(rsRes.violations.some((v) => v.code === 'toctou-ruleset-drift'), true);
+});
