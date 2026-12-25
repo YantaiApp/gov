@@ -591,7 +591,7 @@ test('已有消费仓 M0.x 补丁 PR 严禁跳过人工确认自动合并，且�
   const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
   const res = await runConsumerPatchSync(ctx, 'yantai-app', 'h1', '更新钩子');
   assert.equal(res.action, 'patch-pr-opened');
-  assert.equal(res.milestoneTitle, 'M0.1 更新钩子');
+  assert.equal(res.milestoneTitle, 'M0.1 治理能力同步：更新钩子');
   assert.equal(fake.mergedShas.length, 0);
   // 扩展区自定义内容绝不被覆盖。
   assert.equal(fake.files.get('yantai-app')?.get('PROJECT.md'), '# 自定义指南\n');

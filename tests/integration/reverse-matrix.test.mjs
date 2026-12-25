@@ -13,6 +13,8 @@ import {
   BRAND,
   MANAGED_GITIGNORE_BLOCK,
   MANIFEST_PATH,
+  buildM0OnboardingBlueprint,
+  buildM0PatchBlueprint,
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
   managedFiles,
@@ -806,19 +808,49 @@ test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且�
   const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
   const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
 
+  const expectedM0 = buildM0OnboardingBlueprint('yantai-blueprint');
   const res = await runEmptyRepoOnboarding(ctx, 'yantai-blueprint', 'r13');
   assert.equal(res.action, 'onboarded');
   const ms = mock.milestones.get('yantai-blueprint') ?? [];
   assert.equal(ms.length, 1);
-  assert.equal(ms[0].title, BRAND.m0Title);
+  assert.equal(ms[0].title, expectedM0.milestone.title);
+  assert.equal(ms[0].description, expectedM0.milestone.description);
   assert.equal(ms[0].state, 'closed');
 
   const m0Issue = (mock.issues.get('yantai-blueprint') ?? []).find((i) => i.milestone?.number === ms[0].number);
   assert.ok(m0Issue);
-  assert.equal(m0Issue.type?.name, 'Task');
-  assert.ok(m0Issue.body.includes('### 交付目标'));
-  assert.ok(m0Issue.body.includes('### 范围与不做项'));
-  assert.ok(m0Issue.body.includes('### 可验证的验收条件'));
+  assert.equal(m0Issue.title, expectedM0.issue.title);
+  assert.equal(m0Issue.type?.name, expectedM0.issue.type);
+  assert.deepEqual(m0Issue.labels.map((l) => l.name), expectedM0.issue.labels);
+  assert.equal(m0Issue.body, expectedM0.issue.body);
   assert.equal(m0Issue.body.includes('BEGIN PRIVATE KEY'), false);
   assert.equal(m0Issue.body.includes('mock-ai-key'), false);
+
+  // 验证已有消费仓 M0.1 补丁同步蓝图逐字一致且不含敏感数据。
+  mock.addRepo('yantai-patch-bp');
+  mock.setBranchSha('yantai-patch-bp', 'main', BASE_SHA);
+  mock.setFile('yantai-patch-bp', 'PROJECT.md', '# 项目说明\n', 'main');
+  const patchRes = await runConsumerPatchSync(ctx, 'yantai-patch-bp', 'r13-patch', '更新基线');
+  assert.equal(patchRes.action, 'patch-pr-opened');
+
+  const desiredCount = Object.keys({
+    ...managedFiles('yantai-patch-bp'),
+    ...partialManagedFiles(),
+    ...seedFiles('yantai-patch-bp'),
+  }).length - 1; // PROJECT.md 已存在不覆盖。
+  const expectedPatch = buildM0PatchBlueprint('yantai-patch-bp', 1, '更新基线', desiredCount);
+  const patchMs = (mock.milestones.get('yantai-patch-bp') ?? [])[0];
+  assert.ok(patchMs);
+  assert.equal(patchMs.title, expectedPatch.milestone.title);
+  assert.equal(patchMs.description, expectedPatch.milestone.description);
+  assert.equal(patchMs.state, 'open');
+
+  const patchIssue = (mock.issues.get('yantai-patch-bp') ?? []).find((i) => i.milestone?.number === patchMs.number);
+  assert.ok(patchIssue);
+  assert.equal(patchIssue.title, expectedPatch.issue.title);
+  assert.equal(patchIssue.type?.name, expectedPatch.issue.type);
+  assert.deepEqual(patchIssue.labels.map((l) => l.name), expectedPatch.issue.labels);
+  assert.equal(patchIssue.body, expectedPatch.issue.body);
+  assert.equal(patchIssue.body.includes('BEGIN PRIVATE KEY'), false);
+  assert.equal(patchIssue.body.includes('mock-ai-key'), false);
 });

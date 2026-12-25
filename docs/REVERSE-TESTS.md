@@ -1,6 +1,6 @@
 # 强制反向测试矩阵
 
-本文列出治理体系必须长期覆盖的反向场景。当前 **M1 离线全链路集成与反向测试矩阵已落地**（`npm test` 自动串联单元测试与断网守卫集成测试）；其中 `R-13` 将在 Issue #9 冻结消费仓最终蓝图模板后收紧逐项比对。新增或修改任何强制规则时，必须在同一 PR 中补充对应的正反向测试并更新本文。
+本文列出治理体系必须长期覆盖的反向场景。当前 **M1 离线全链路集成与反向测试矩阵（含 `R-13` 定稿蓝图逐字核验）已全部冻结并实测通过**，`npm test` 自动串联单元测试与断网守卫集成测试。新增或修改任何强制规则时，必须在同一 PR 中补充对应的正反向测试并更新本文。
 
 | 编号 | 分组 | 必须拦截或验证的反向场景 | 预期结果 | M1 测试文件与用例名 |
 | --- | --- | --- | --- | --- |
@@ -16,4 +16,4 @@
 | R-10 | AI 审核门禁 | `yantai/auto-review` 未完成、超时或返回非法 JSON；对比策略 B 下审查完成且结构化报告含 `blocker` 项 | 未完成/超时/解析失败禁止推送人工确认；完成且报告合法时推给人工裁决 | `tests/integration/reverse-matrix.test.mjs`：`R-10 AI 审核门禁：超时与非法 JSON 阻断推进，策略 B 含 blocker 合法中文报告推进人工确认`（配套：`packages/checks/auto-review.test.ts`） |
 | R-11 | 自动合并与 `M0.x` | D1 熔断开关关闭或库异常；已有消费仓 `M0.x` 治理补丁 PR 企图跳过人工确认自动合并；崩溃后重复投递 Webhook | 零合并、不重复建单/建 PR，保护规则完整保留 | `tests/integration/reverse-matrix.test.mjs`：`R-11 自动合并与 M0.x：熔断关闭或库异常零合并、M0.x 拒免人工合并、重投幂等与开启后受控合并`（配套：`services/worker.test.ts`） |
 | R-12 | 本地跨平台钩子 | `main` 直提、改受管文件/受管区块（对比改区块外不误报）、提交 `staging/` 或私钥文件、无中文摘要、AI 署名、提交写 `Closes #N`、强推 `main` 或分支落后远端 | 对应本地钩子正确拦截，Windows/macOS/Linux 路径与 LF 语义一致 | `tests/integration/reverse-matrix.test.mjs`：`R-12 本地跨平台钩子：全量拦截规则、局部受管块外放行与 LF 语义一致`（配套：`packages/hooks/hooks.test.ts`） |
-| R-13 | 消费仓蓝图 | 全新空仓 M0 初始化产出的里程碑、接入主单与 `M0.x` 补丁单正文结构（待 Issue #9 冻结最终蓝图后收紧断言） | 与定稿蓝图逐项一致且不含敏感数据 | `tests/integration/reverse-matrix.test.mjs`：`R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且不含敏感数据` |
+| R-13 | 消费仓蓝图 | 全新空仓 M0 初始化产出的里程碑、接入主单与 `M0.x` 补丁单正文结构（已按 `task.yml` 定稿冻结） | 与定稿蓝图逐项一致且不含敏感数据 | `tests/integration/reverse-matrix.test.mjs`：`R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且不含敏感数据`（配套：`packages/core/blueprints.test.ts`） |
