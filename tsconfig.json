@@ -14,6 +14,6 @@
     "verbatimModuleSyntax": true,
     "skipLibCheck": true
   },
-  "include": ["packages/**/*.ts", "services/**/*.ts"],
+  "include": ["packages/**/*.ts", "services/**/*.ts", "scripts/**/*.ts"],
   "exclude": ["**/node_modules"]
 }

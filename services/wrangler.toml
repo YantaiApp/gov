@@ -36,13 +36,9 @@ REVIEWER_APP_ID = "6390669"
 REVIEWER_INSTALLATION_ID = "197309869"
 MERGER_APP_ID = "6390679"
 MERGER_INSTALLATION_ID = "197310196"
-AI_PROVIDER = "stepplan"
-AI_PROTOCOL = "openai"
-AI_BASE_URL = "https://api.stepfun.com/step_plan/v1"
-AI_MODEL = "step-5"
-AI_TIMEOUT_MS = "120000"
-AI_FALLBACK_PROVIDER = "stepplan"
-AI_FALLBACK_PROTOCOL = "openai"
-AI_FALLBACK_BASE_URL = "https://api.stepfun.com/step_plan/v1"
-AI_FALLBACK_MODEL = "deepseek-v4.1-flash"
-AI_FALLBACK_TIMEOUT_MS = "90000"
+# 仅保存本地独立审查签发器的 Ed25519 SPKI 公钥；私钥仅存本机 ~/.config/yantai-gov/keys/（0600），永不上传云端。
+REVIEW_VERIFIER_PUBLIC_KEY = '''
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEA7QOoHgfeLutZ3esFrcRm967N2Jj6WptMnDUHqZriJg4=
+-----END PUBLIC KEY-----
+'''

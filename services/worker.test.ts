@@ -28,6 +28,8 @@ import {
   acquireRepoLease,
   getLatestRevocationAt,
   isAutomationEnabled,
+  pruneExpiredDeliveries,
+  recordDelivery,
   recordRevocation,
   releaseRepoLease,
   setAutomationControl,
@@ -50,10 +52,13 @@ import { DEFAULT_HOOK_FILES } from './hook-bundle.ts';
 import { createGovernanceWorker, type QueueMessageLike, type WorkerEnv } from './index.ts';
 import { runConsumerPatchSync, runDriftAuditCron, runEmptyRepoOnboarding, runPrSweepCron } from './orchestrator.ts';
 import {
+  MAX_REVIEW_BODY_BYTES,
+  MAX_WEBHOOK_BODY_BYTES,
   SECURITY_HEADERS,
   computeHmacSha256Hex,
   redactLogText,
   signQueueEnvelope,
+  signReviewSubmission,
   validateWebhookRoute,
   verifyQueueEnvelope,
 } from './security.ts';
@@ -361,6 +366,21 @@ function makeFakeGitHub() {
   };
 }
 
+async function generateEd25519PemPair() {
+  const pair = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair;
+  const pkcs8 = new Uint8Array((await crypto.subtle.exportKey('pkcs8', pair.privateKey)) as ArrayBuffer);
+  const spki = new Uint8Array((await crypto.subtle.exportKey('spki', pair.publicKey)) as ArrayBuffer);
+  const wrap = (label: string, bytes: Uint8Array) => {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const b64 = btoa(bin).match(/.{1,64}/g)?.join('\n') ?? '';
+    return `-----BEGIN ${label}-----\n${b64}\n-----END ${label}-----\n`;
+  };
+  return { privPem: wrap('PRIVATE KEY', pkcs8), pubPem: wrap('PUBLIC KEY', spki) };
+}
+
+const REVIEW_KEYPAIR = await generateEd25519PemPair();
+
 function makeEnv(db: D1Like, queued: unknown[]): WorkerEnv {
   return {
     DB: db,
@@ -381,33 +401,14 @@ function makeEnv(db: D1Like, queued: unknown[]): WorkerEnv {
     MERGER_APP_ID: '104',
     MERGER_INSTALLATION_ID: '4',
     MERGER_KEY: 'unused-in-mock-gw',
-    AI_PROVIDER: 'stepfun',
-    AI_PROTOCOL: 'openai',
-    AI_BASE_URL: 'https://ai.example/v1',
-    AI_MODEL: 'step-5',
-    AI_API_KEY: 'ai-secret-value',
+    REVIEW_VERIFIER_PUBLIC_KEY: REVIEW_KEYPAIR.pubPem,
   };
 }
 
-function makeAiOkFetch(): typeof fetch {
-  return async () =>
-    new Response(
-      JSON.stringify({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                verdict: 'approve',
-                summary: '代码范围最小且符合规范。',
-                findings: [],
-                missing_verifications: [],
-              }),
-            },
-          },
-        ],
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } }
-    );
+function makeNoopFetch(): typeof fetch {
+  return async () => {
+    throw new Error('unexpected outbound fetch');
+  };
 }
 
 test('静态约束：services 非测试源码禁止导入任何 node:* 模块', () => {
@@ -590,7 +591,7 @@ test('空仓 M0 全自动接入与重投幂等，同时跳过私有与非法名�
   fake.ensureRepo('private-repo', { private: true });
   fake.ensureRepo('Yantai-BadName');
 
-  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
   assert.equal((await runEmptyRepoOnboarding(ctx, 'private-repo', 'h1')).action, 'skipped');
   assert.equal((await runEmptyRepoOnboarding(ctx, 'Yantai-BadName', 'h1')).action, 'skipped');
 
@@ -616,7 +617,7 @@ test('已有消费仓 M0.x 补丁 PR 严禁跳过人工确认自动合并，且�
   fake.ensureRepo('yantai-app');
   fake.files.set('yantai-app', new Map([['PROJECT.md', '# 自定义指南\n']]));
 
-  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
   const res = await runConsumerPatchSync(ctx, 'yantai-app', 'h1', '更新钩子');
   assert.equal(res.action, 'patch-pr-opened');
   assert.equal(res.milestoneTitle, 'M0.1 治理能力同步：更新钩子');
@@ -681,12 +682,12 @@ test('PR 三阶段检查、非管理员 /yantai revoke 拦截、熔断保护与�
   const logs: string[] = [];
   const worker = createGovernanceWorker({
     ghFactory: () => fake.gh,
-    fetchImpl: makeAiOkFetch(),
+    fetchImpl: makeNoopFetch(),
     now: () => '2026-12-25T10:10:00Z',
     logger: (_l, m) => logs.push(m),
   });
 
-  // 1. 首次处理自动运行 AI 审查并停在待人工确认。
+  // 1. 首次处理时未收到本地 Ed25519 审查，阻断在 awaiting-auto-review。
   const ev1 = await signQueueEnvelope(QUEUE_SECRET, {
     deliveryId: 'd-pr-1',
     event: 'pull_request',
@@ -699,6 +700,30 @@ test('PR 三阶段检查、非管理员 /yantai revoke 拦截、熔断保护与�
   const acked: string[] = [];
   const msg1: QueueMessageLike = { body: ev1, ack: () => acked.push('1'), retry: () => {} };
   await worker.queue({ messages: [msg1] }, env);
+  assert.ok(fake.actions.includes('check:admin:yantai-core:yantai/governance:failure'));
+  assert.equal(fake.mergedShas.length, 0);
+
+  // 通过 POST /gov/governance/review-submit 提交合法 Ed25519 approve 审查，自动推进至 awaiting-human。
+  const nowSec = Math.floor(Date.parse('2026-12-25T10:10:00Z') / 1000);
+  const reviewEnv = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: 'yantai-core',
+    prNumber: 10,
+    headSha: HEAD_SHA,
+    reviewer: 'subagent/review',
+    nonce: 'aaaa0000bbbb1111',
+    issuedAt: nowSec,
+    expiresAt: nowSec + 600,
+    review: { verdict: 'approve', summary: '代码范围最小且符合规范。', findings: [], missing_verifications: [] },
+  });
+  const reviewResp = await worker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(reviewEnv),
+    }),
+    env
+  );
+  assert.equal(reviewResp.status, 200);
   assert.ok(fake.actions.includes('check:reviewer:yantai-core:yantai/auto-review:success'));
   assert.ok(fake.actions.includes('check:admin:yantai-core:yantai/governance:action_required'));
   assert.equal(fake.mergedShas.length, 0);
@@ -813,7 +838,7 @@ test('Cron 巡检与配置漂移告警 Issue 幂等创建', async () => {
   fake.ensureRepo('yantai-drift');
   fake.rulesets.set('yantai-drift', []);
 
-  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
   const r1 = await runDriftAuditCron(ctx);
   const r2 = await runDriftAuditCron(ctx);
   assert.ok(r1.some((x) => x === 'created:yantai-drift'));
@@ -933,7 +958,7 @@ test('生产部署就绪：内置钩子包与源码逐字节一致、Shell 权�
     createInitialRootCommit: async () => '9'.repeat(40),
   };
   const aborted = await runEmptyRepoOnboarding(
-    { db, gh: sha1Gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} },
+    { db, gh: sha1Gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
     'yantai-sha1-empty',
     'h1'
   );
@@ -1078,7 +1103,7 @@ test('受控合并后 Closes 显式关单且仅关闭 M0.x 补丁里程碑，不
   ]);
   const worker = createGovernanceWorker({
     ghFactory: () => fake.gh,
-    fetchImpl: makeAiOkFetch(),
+    fetchImpl: makeNoopFetch(),
     now: () => '2026-12-25T10:10:00Z',
   });
   const env = makeEnv(db, []);
@@ -1326,7 +1351,7 @@ test('受控合并后 Closes 显式关单且仅关闭 M0.x 补丁里程碑，不
         throw new Error('transient 502');
       },
     }),
-    fetchImpl: makeAiOkFetch(),
+    fetchImpl: makeNoopFetch(),
     now: () => '2026-12-25T10:10:00Z',
   });
   const evFlaky = await signQueueEnvelope(QUEUE_SECRET, {
@@ -1416,7 +1441,7 @@ test('check_run 边缘过滤零写入与原生按钮端到端审批合并关单'
   const env = makeEnv(db, queued);
   const worker = createGovernanceWorker({
     ghFactory: () => capturingGh,
-    fetchImpl: makeAiOkFetch(),
+    fetchImpl: makeNoopFetch(),
     now: () => '2026-12-25T10:10:00Z',
   });
 
@@ -1648,22 +1673,32 @@ test('yantai/auto-review 瞬时失败后允许重试且合并前按检查名取�
 
   const worker = createGovernanceWorker({
     ghFactory: () => fake.gh,
-    fetchImpl: makeAiOkFetch(),
+    fetchImpl: makeNoopFetch(),
     now: () => '2026-12-25T10:10:00Z',
   });
   const env = makeEnv(db, []);
 
-  // 重新触发 PR 处理时必须重跑 yantai/auto-review 并推进到 awaiting-human。
-  const evRetry = await signQueueEnvelope(QUEUE_SECRET, {
-    deliveryId: 'd-retry-1',
-    event: 'pull_request',
-    action: 'synchronize',
+  // 重新提交本地审查 approve 后必须覆盖旧的 failure 记录并推进到 awaiting-human。
+  const retryNowSec = Math.floor(Date.parse('2026-12-25T10:10:00Z') / 1000);
+  const retryEnv = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
     repository: 'yantai-retry',
-    repositoryId: repo.id,
     prNumber: 40,
-    receivedAt: '2026-12-25T10:05:00Z',
+    headSha: retryHead,
+    reviewer: 'subagent/review',
+    nonce: 'cccc2222dddd3333',
+    issuedAt: retryNowSec,
+    expiresAt: retryNowSec + 600,
+    review: { verdict: 'approve', summary: '问题修复后复审通过。', findings: [], missing_verifications: [] },
   });
-  await worker.queue({ messages: [{ body: evRetry, ack: () => {}, retry: () => {} }] }, env);
+  const retryResp = await worker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(retryEnv),
+    }),
+    env
+  );
+  assert.equal(retryResp.status, 200);
   assert.ok(fake.actions.includes('check:reviewer:yantai-retry:yantai/auto-review:success'));
   assert.ok(fake.actions.includes('check:admin:yantai-retry:yantai/governance:action_required'));
 
@@ -1734,37 +1769,24 @@ test('processPullRequest 仓库互斥租约：巡检遇忙跳过，队列事件�
   const locked = await acquireRepoLease(db, 'yantai-lease', 'delivery:active', '2026-12-25T12:00:00Z');
   assert.equal(locked, true);
 
-  let aiCalls = 0;
-  const countingFetch: typeof fetch = async (...args) => {
-    aiCalls++;
-    return makeAiOkFetch()(...args);
-  };
   const ctx = {
     db,
     gh: fake.gh,
     adminAppId: ADMIN_APP_ID,
     reviewerAppId: REVIEWER_APP_ID,
-    aiEnv: {
-      AI_PROVIDER: 'stepplan',
-      AI_PROTOCOL: 'openai',
-      AI_BASE_URL: 'https://api.example.com/v1',
-      AI_MODEL: 'step-5',
-      AI_API_KEY: 'sk-test',
-    },
-    fetchImpl: countingFetch,
+    fetchImpl: makeNoopFetch(),
     now: () => '2026-12-25T12:01:00Z',
   };
 
-  // Cron 巡检遇租约忙必须静默跳过，零 AI 调用、零 Check Run 写入。
+  // Cron 巡检遇租约忙必须静默跳过，零 Check Run 写入。
   const swept = await runPrSweepCron(ctx);
   assert.deepEqual(swept, ['yantai-lease#55:skipped']);
-  assert.equal(aiCalls, 0);
   assert.equal(fake.actions.filter((a) => a.startsWith('check:')).length, 0);
 
   // 队列事件遇租约忙必须抛错以触发 Queues 重试，不能静默吞掉。
   const worker = createGovernanceWorker({
     ghFactory: () => fake.gh,
-    fetchImpl: countingFetch,
+    fetchImpl: makeNoopFetch(),
     now: () => '2026-12-25T12:01:00Z',
   });
   let retried = 0;
@@ -1779,7 +1801,29 @@ test('processPullRequest 仓库互斥租约：巡检遇忙跳过，队列事件�
   });
   await worker.queue({ messages: [{ body: evBusy, ack: () => {}, retry: () => { retried++; } }] }, makeEnv(db, []));
   assert.equal(retried, 1);
-  assert.equal(aiCalls, 0);
+
+  // review-submit 遇租约忙返回 409。
+  const busyNowSec = Math.floor(Date.parse('2026-12-25T12:01:00Z') / 1000);
+  const busyReview = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: 'yantai-lease',
+    prNumber: 55,
+    headSha: leaseHead,
+    reviewer: 'subagent/review',
+    nonce: 'eeee4444ffff5555',
+    issuedAt: busyNowSec,
+    expiresAt: busyNowSec + 600,
+    review: { verdict: 'approve', summary: '租约占用场景测试。', findings: [], missing_verifications: [] },
+  });
+  const busyResp = await worker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(busyReview),
+    }),
+    makeEnv(db, [])
+  );
+  assert.equal(busyResp.status, 409);
+  assert.equal(((await busyResp.json()) as { error?: string }).error, 'lease-busy');
 });
 
 test('队列签名升级兼容：新版消费者接收旧版 v1 签名撤销消息写入账本并拒绝夹带未签名新字段的 v1 消息', async () => {
@@ -1845,7 +1889,7 @@ test('队列签名升级兼容：新版消费者接收旧版 v1 签名撤销消�
 
   const worker = createGovernanceWorker({
     ghFactory: () => fake.gh,
-    fetchImpl: makeAiOkFetch(),
+    fetchImpl: makeNoopFetch(),
     now: () => '2026-12-25T16:00:02Z',
   });
   let acked = 0;
@@ -1884,4 +1928,223 @@ test('队列签名升级兼容：新版消费者接收旧版 v1 签名撤销消�
   assert.equal(badAcked, 3);
   const deliveryCount = raw.prepare('SELECT COUNT(*) AS cnt FROM deliveries').get() as { cnt: number };
   assert.equal(deliveryCount.cnt, 0);
+});
+
+test('POST /gov/governance/review-submit Ed25519 验签正反例、防重放、撤销时序、请求体 413 硬限与 30 天投递滚动清理', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-review-api', { id: 1200 });
+  fake.rulesets.set(repo.name, [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${repo.name}` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${repo.name}` },
+  ]);
+  const issue = await fake.gh.createIssue(repo.name, {
+    title: '本地审查端点验收',
+    body: '验证 Ed25519 提交、413 限制与投递清理。',
+    type: 'Feature',
+    labels: ['governance'],
+  });
+  const headSha = 'd'.repeat(64);
+  fake.prs.set(repo.name, [
+    {
+      number: 77,
+      state: 'open',
+      draft: false,
+      title: 'feat(services): 本地审查提交',
+      body: `实现 Ed25519 验签端点。\n\nRefs #${issue.number}\n`,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'feat/77-review',
+      headSha,
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+  fake.prFiles.set(`${repo.name}#77`, [{ filename: 'services/index.ts', status: 'modified' }]);
+  fake.prCommits.set(`${repo.name}#77`, [
+    { sha: 'f'.repeat(40), message: 'feat(services): 本地审查提交', verified: true, authorLogin: 'alice' },
+  ]);
+
+  let currentNow = '2026-12-25T18:00:00Z';
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now: () => currentNow,
+  });
+  const env = makeEnv(db, []);
+  const submitUrl = `https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`;
+  const postSubmit = (body: string) =>
+    worker.fetch(
+      new Request(submitUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      }),
+      env
+    );
+
+  // 1. 路由仅允许 POST，且超过体积上限返回 413。
+  const getResp = await worker.fetch(new Request(submitUrl, { method: 'GET' }), env);
+  assert.equal(getResp.status, 405);
+  assert.equal(getResp.headers.get('x-content-type-options'), SECURITY_HEADERS['x-content-type-options']);
+
+  const hugeReview = await postSubmit('x'.repeat(MAX_REVIEW_BODY_BYTES + 1));
+  assert.equal(hugeReview.status, 413);
+  const hugeWebhook = await worker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/github`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: 'x'.repeat(MAX_WEBHOOK_BODY_BYTES + 1),
+    }),
+    env
+  );
+  assert.equal(hugeWebhook.status, 413);
+
+  const nowSec = Math.floor(Date.parse(currentNow) / 1000);
+  const wrongPair = await generateEd25519PemPair();
+
+  // 2. 错误私钥签名 → 401；过期凭据 → 401；approve 夹带 blocker → 400。
+  const wrongSigEnv = await signReviewSubmission(wrongPair.privPem, {
+    repository: repo.name,
+    prNumber: 77,
+    headSha,
+    reviewer: 'subagent/review',
+    nonce: '0000000000000001',
+    issuedAt: nowSec,
+    expiresAt: nowSec + 600,
+    review: { verdict: 'approve', summary: '错误私钥测试。', findings: [], missing_verifications: [] },
+  });
+  assert.equal((await postSubmit(JSON.stringify(wrongSigEnv))).status, 401);
+
+  const expiredEnv = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: repo.name,
+    prNumber: 77,
+    headSha,
+    reviewer: 'subagent/review',
+    nonce: '0000000000000002',
+    issuedAt: nowSec - 1200,
+    expiresAt: nowSec - 60,
+    review: { verdict: 'approve', summary: '过期凭据测试。', findings: [], missing_verifications: [] },
+  });
+  assert.equal((await postSubmit(JSON.stringify(expiredEnv))).status, 401);
+
+  const contradictoryEnv = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: repo.name,
+    prNumber: 77,
+    headSha,
+    reviewer: 'subagent/review',
+    nonce: '0000000000000003',
+    issuedAt: nowSec,
+    expiresAt: nowSec + 600,
+    review: {
+      verdict: 'approve',
+      summary: '自相矛盾的通过报告。',
+      findings: [{ severity: 'blocker', file: 'services/index.ts', title: '阻断项', detail: '尚未修复。' }],
+      missing_verifications: [],
+    },
+  });
+  assert.equal((await postSubmit(JSON.stringify(contradictoryEnv))).status, 400);
+
+  // 3. 过期 headSha → 409。
+  const staleHeadEnv = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: repo.name,
+    prNumber: 77,
+    headSha: 'e'.repeat(64),
+    reviewer: 'subagent/review',
+    nonce: '0000000000000004',
+    issuedAt: nowSec,
+    expiresAt: nowSec + 600,
+    review: { verdict: 'approve', summary: '过期提交测试。', findings: [], missing_verifications: [] },
+  });
+  assert.equal((await postSubmit(JSON.stringify(staleHeadEnv))).status, 409);
+
+  // 4. 合法 request_changes（不通过）→ 发布 failure 并硬阻断，重复 nonce → 409。
+  const failEnv = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: repo.name,
+    prNumber: 77,
+    headSha,
+    reviewer: 'subagent/review',
+    nonce: '0000000000000005',
+    issuedAt: nowSec,
+    expiresAt: nowSec + 600,
+    review: {
+      verdict: 'request_changes',
+      summary: '发现未修复缺陷，判定不通过。',
+      findings: [{ severity: 'blocker', file: 'services/index.ts', title: '缺陷', detail: '请修复。' }],
+      missing_verifications: [],
+    },
+  });
+  const failResp = await postSubmit(JSON.stringify(failEnv));
+  assert.equal(failResp.status, 200);
+  const failJson = (await failResp.json()) as { passed: boolean; conclusion: string; governanceStatus: string };
+  assert.equal(failJson.passed, false);
+  assert.equal(failJson.conclusion, 'failure');
+  assert.equal(failJson.governanceStatus, 'blocked');
+  assert.equal((await postSubmit(JSON.stringify(failEnv))).status, 409);
+
+  // 5. 撤销时间不早于签发时间 → 409。
+  await recordRevocation(db, {
+    repositoryId: repo.id,
+    prNumber: 77,
+    revokedAt: '2026-12-25T18:00:00Z',
+    revokedBy: 'janssenkm',
+    commentId: 99,
+  });
+  const revokedEnv = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: repo.name,
+    prNumber: 77,
+    headSha,
+    reviewer: 'subagent/review',
+    nonce: '0000000000000006',
+    issuedAt: nowSec,
+    expiresAt: nowSec + 600,
+    review: { verdict: 'approve', summary: '撤销前的旧签发。', findings: [], missing_verifications: [] },
+  });
+  assert.equal((await postSubmit(JSON.stringify(revokedEnv))).status, 409);
+
+  // 6. 撤销后重新签发 approve（通过）→ 发布 success 并推进 awaiting-approval。
+  currentNow = '2026-12-25T18:00:10Z';
+  const passEnv = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: repo.name,
+    prNumber: 77,
+    headSha,
+    reviewer: 'subagent/review',
+    nonce: '0000000000000007',
+    issuedAt: nowSec + 10,
+    expiresAt: nowSec + 610,
+    review: { verdict: 'approve', summary: '修复完成并通过复审。', findings: [], missing_verifications: [] },
+  });
+  const passResp = await postSubmit(JSON.stringify(passEnv));
+  assert.equal(passResp.status, 200);
+  const passJson = (await passResp.json()) as { passed: boolean; conclusion: string; governanceStatus: string };
+  assert.equal(passJson.passed, true);
+  assert.equal(passJson.conclusion, 'success');
+  assert.equal(passJson.governanceStatus, 'awaiting-human');
+  assert.ok(fake.actions.includes(`label:${repo.name}#77:+${BRAND.labelAwaitingApproval}`));
+
+  // 7. 30 天投递滚动清理：仅删除旧终态记录，保留 processing 与 revocations 永久账本。
+  await recordDelivery(db, {
+    deliveryId: 'old-done',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: '2026-11-01T00:00:00Z',
+  });
+  raw.prepare(`UPDATE deliveries SET status = 'done' WHERE delivery_id = 'old-done'`).run();
+  await recordDelivery(db, {
+    deliveryId: 'old-processing',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: '2026-11-01T00:00:00Z',
+  });
+  raw.prepare(`UPDATE deliveries SET status = 'processing' WHERE delivery_id = 'old-processing'`).run();
+  const pruned = await pruneExpiredDeliveries(db, '2026-11-25T18:00:10Z');
+  assert.equal(pruned, 1);
+  assert.equal(await getLatestRevocationAt(db, repo.id, 77), '2026-12-25T18:00:00Z');
+  const remainIds = (raw.prepare(`SELECT delivery_id FROM deliveries ORDER BY delivery_id`).all() as Array<{ delivery_id: string }>).map(
+    (r) => r.delivery_id
+  );
+  assert.equal(remainIds.includes('old-done'), false);
+  assert.equal(remainIds.includes('old-processing'), true);
 });

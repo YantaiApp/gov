@@ -1,18 +1,27 @@
 // Cloudflare Worker 主入口：{ fetch, queue, scheduled }。
 // 本模块不导入任何 node:* 依赖，可在 Cloudflare Workers 原生运行。
 import { BRAND } from '../packages/core/index.ts';
-import type { AiReviewEnv } from '../packages/checks/index.ts';
-import { isAutomationEnabled, markDeliveryStatus, recordDelivery, type D1Like } from './db.ts';
+import {
+  isAutomationEnabled,
+  markDeliveryStatus,
+  pruneExpiredDeliveries,
+  recordDelivery,
+  type D1Like,
+} from './db.ts';
 import { createGitHubGateway, type FourAppCredentials, type GitHubGateway } from './github-client.ts';
 import { DEFAULT_HOOK_FILES } from './hook-bundle.ts';
-import { handleQueueEvent, runDriftAuditCron, runPrSweepCron } from './orchestrator.ts';
+import { handleQueueEvent, runDriftAuditCron, runPrSweepCron, submitExternalReview } from './orchestrator.ts';
 import {
+  MAX_REVIEW_BODY_BYTES,
+  MAX_WEBHOOK_BODY_BYTES,
   jsonResponse,
+  readBoundedBodyBytes,
   redactLogText,
   signQueueEnvelope,
   validateWebhookRoute,
   verifyGitHubSignature,
   verifyQueueEnvelope,
+  verifyReviewSubmission,
   type QueueEventPayload,
   type SignedQueueEnvelope,
 } from './security.ts';
@@ -53,18 +62,7 @@ export type WorkerEnv = {
   MERGER_APP_ID: string;
   MERGER_INSTALLATION_ID: string;
   MERGER_KEY: string;
-  AI_PROVIDER?: string;
-  AI_PROTOCOL?: string;
-  AI_BASE_URL?: string;
-  AI_MODEL?: string;
-  AI_TIMEOUT_MS?: string;
-  AI_API_KEY?: string;
-  AI_FALLBACK_PROVIDER?: string;
-  AI_FALLBACK_PROTOCOL?: string;
-  AI_FALLBACK_BASE_URL?: string;
-  AI_FALLBACK_MODEL?: string;
-  AI_FALLBACK_TIMEOUT_MS?: string;
-  AI_FALLBACK_API_KEY?: string;
+  REVIEW_VERIFIER_PUBLIC_KEY?: string;
 };
 
 export type WorkerDeps = Readonly<{
@@ -108,8 +106,6 @@ function collectSecrets(env: WorkerEnv): readonly (string | undefined)[] {
     env.WRITER_KEY,
     env.REVIEWER_KEY,
     env.MERGER_KEY,
-    env.AI_API_KEY,
-    env.AI_FALLBACK_API_KEY,
   ];
 }
 
@@ -178,26 +174,11 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
     const gh = deps.ghFactory
       ? deps.ghFactory(credentials)
       : createGitHubGateway(credentials, { fetchImpl: deps.fetchImpl });
-    const aiEnv: AiReviewEnv = {
-      AI_PROVIDER: env.AI_PROVIDER,
-      AI_PROTOCOL: env.AI_PROTOCOL,
-      AI_BASE_URL: env.AI_BASE_URL,
-      AI_MODEL: env.AI_MODEL,
-      AI_TIMEOUT_MS: env.AI_TIMEOUT_MS,
-      AI_API_KEY: env.AI_API_KEY,
-      AI_FALLBACK_PROVIDER: env.AI_FALLBACK_PROVIDER,
-      AI_FALLBACK_PROTOCOL: env.AI_FALLBACK_PROTOCOL,
-      AI_FALLBACK_BASE_URL: env.AI_FALLBACK_BASE_URL,
-      AI_FALLBACK_MODEL: env.AI_FALLBACK_MODEL,
-      AI_FALLBACK_TIMEOUT_MS: env.AI_FALLBACK_TIMEOUT_MS,
-      AI_FALLBACK_API_KEY: env.AI_FALLBACK_API_KEY,
-    };
     return {
       db: env.DB,
       gh,
       adminAppId: credentials.admin.appId,
       reviewerAppId: credentials.reviewer.appId,
-      aiEnv,
       hookFiles: deps.hookFiles ?? DEFAULT_HOOK_FILES,
       fetchImpl: deps.fetchImpl,
       now,
@@ -219,8 +200,70 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         return jsonResponse({ error: 'method_not_allowed' }, 405);
       }
 
-      const bodyBuffer = await request.arrayBuffer();
-      const bodyBytes = new Uint8Array(bodyBuffer);
+      if (route === 'review-submit') {
+        const publicKey = env.REVIEW_VERIFIER_PUBLIC_KEY?.trim() ?? '';
+        if (!publicKey) {
+          return jsonResponse({ error: 'verifier_not_configured' }, 503);
+        }
+        const bodyRead = await readBoundedBodyBytes(request, MAX_REVIEW_BODY_BYTES);
+        if (!bodyRead.ok) {
+          return jsonResponse({ error: bodyRead.error }, bodyRead.status);
+        }
+        let envelope: unknown;
+        try {
+          envelope = JSON.parse(new TextDecoder().decode(bodyRead.bytes));
+        } catch {
+          return jsonResponse({ error: 'invalid_json' }, 400);
+        }
+        const receivedAt = now();
+        const nowSec = Math.floor(Date.parse(receivedAt) / 1000);
+        const verified = await verifyReviewSubmission(publicKey, envelope, nowSec);
+        if (!verified.ok) {
+          return jsonResponse({ error: verified.error }, verified.status);
+        }
+        const { submission } = verified;
+        const deliveryId = `review-submit:${submission.nonce}`;
+        const inserted = await recordDelivery(env.DB, {
+          deliveryId,
+          event: 'review_submit',
+          action: submission.review.verdict,
+          repository: submission.repository,
+          receivedAt,
+        });
+        if (!inserted) {
+          return jsonResponse({ error: 'duplicate_nonce' }, 409);
+        }
+        await markDeliveryStatus(env.DB, deliveryId, 'processing', now(), null);
+        try {
+          const ctx = buildOrchestratorCtx(env);
+          const result = await submitExternalReview(ctx, submission, deliveryId);
+          if (!result.ok) {
+            await markDeliveryStatus(env.DB, deliveryId, 'done', now(), `review-submit:${result.code}`);
+            return jsonResponse({ error: result.code, message: result.error }, result.status);
+          }
+          await markDeliveryStatus(
+            env.DB,
+            deliveryId,
+            'done',
+            now(),
+            `review-submit:${result.conclusion}:${result.governanceAction}`
+          );
+          return jsonResponse(result, 200);
+        } catch (error) {
+          const secrets = collectSecrets(env);
+          const rawMsg = error instanceof Error ? error.message : String(error);
+          const safeMsg = redactLogText(rawMsg, secrets).slice(0, 500);
+          log('error', `[yantai-worker] review-submit 处理失败：${safeMsg}`);
+          await markDeliveryStatus(env.DB, deliveryId, 'failed', now(), safeMsg);
+          return jsonResponse({ error: 'internal_error' }, 500);
+        }
+      }
+
+      const bodyRead = await readBoundedBodyBytes(request, MAX_WEBHOOK_BODY_BYTES);
+      if (!bodyRead.ok) {
+        return jsonResponse({ error: bodyRead.error }, bodyRead.status);
+      }
+      const bodyBytes = bodyRead.bytes;
 
       // 必须在处理任何事件（包括 ping）之前完成恒定时间 HMAC-SHA256 验签。
       const sigHeader = request.headers.get('x-hub-signature-256');
@@ -316,7 +359,12 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
       try {
         if (controller.cron === '0 */6 * * *') {
           const alerts = await runDriftAuditCron(ctx);
-          log('info', `[yantai-worker] 配置漂移巡检完成：${alerts.join(', ') || '无漂移'}`);
+          const cutoffIso = new Date(Date.parse(now()) - 30 * 24 * 60 * 60 * 1000).toISOString();
+          const pruned = await pruneExpiredDeliveries(env.DB, cutoffIso);
+          log(
+            'info',
+            `[yantai-worker] 配置漂移巡检完成：${alerts.join(', ') || '无漂移'}；清理过期投递 ${pruned} 条`
+          );
         } else {
           const results = await runPrSweepCron(ctx);
           log('info', `[yantai-worker] PR 定时巡检完成：${results.join(', ') || '无开放 PR'}`);

@@ -1,7 +1,7 @@
 // 核心治理编排器：
 // A. 全新空仓 repository.created 全自动 M0 接入
 // B. 已有消费仓 M0.x 补丁同步（强制走三阶段人工确认，严禁自动合入）
-// C. PR 三阶段检查、AI 审查与受控自动 Squash 合并
+// C. PR 三阶段检查、本地独立审查（Ed25519 验签提交明确通过/不通过）与受控自动 Squash 合并
 // D. 15 分钟 PR 巡检与 6 小时配置漂移巡检及幂等告警 Issue
 // 本模块不导入任何 node:* 依赖，可在 Cloudflare Workers 原生运行。
 import {
@@ -20,13 +20,13 @@ import {
   validateRepoName,
 } from '../packages/core/index.ts';
 import {
+  buildSubmittedReviewResult,
   evaluateGovernance,
   formatCheckRunActionId,
   parseApprovalComment,
-  runAutoReview,
-  type AiReviewEnv,
   type ButtonApprovalInput,
   type GovernanceEvaluation,
+  type ReviewSubmissionPayload,
 } from '../packages/checks/index.ts';
 import {
   acquireRepoLease,
@@ -44,7 +44,6 @@ export type OrchestratorContext = Readonly<{
   gh: GitHubGateway;
   adminAppId: number;
   reviewerAppId: number;
-  aiEnv: AiReviewEnv;
   hookFiles?: Readonly<Record<string, string>>;
   fetchImpl?: typeof fetch;
   now?: () => string;
@@ -68,11 +67,27 @@ export type PatchSyncResult = Readonly<{
 }>;
 
 export type PrProcessResult = Readonly<{
-  action: 'merged' | 'awaiting-human' | 'blocked' | 'auto-review-failed' | 'merge-disabled' | 'skipped';
+  action: 'merged' | 'awaiting-human' | 'blocked' | 'merge-disabled' | 'skipped';
   evaluation?: GovernanceEvaluation;
   mergeSha?: string;
   reason?: string;
 }>;
+
+export type SubmitReviewResult =
+  | Readonly<{
+      ok: true;
+      passed: boolean;
+      conclusion: 'success' | 'failure';
+      digest: string;
+      governanceAction: PrProcessResult['action'];
+      governanceStatus: GovernanceEvaluation['status'] | 'skipped';
+    }>
+  | Readonly<{
+      ok: false;
+      status: 403 | 409;
+      code: 'repo-not-compliant' | 'lease-busy' | 'pr-not-open' | 'head-mismatch' | 'revoked';
+      error: string;
+    }>;
 
 const AWAITING_APPROVAL_LABEL = BRAND.labelAwaitingApproval;
 const SYNC_CMD_RE = /^\/yantai\s+sync$/;
@@ -338,53 +353,84 @@ export async function runConsumerPatchSync(
   }
 }
 
-async function ensureAutoReviewCompleted(
+export async function submitExternalReview(
   ctx: OrchestratorContext,
-  repoName: string,
-  prNumber: number,
-  headSha: string
-): Promise<{ ok: boolean; error?: string }> {
-  const existingRuns = await ctx.gh.listCheckRuns(repoName, headSha);
-  const succeededRun = existingRuns.find(
-    (r) =>
-      r.name === BRAND.checkAutoReview &&
-      r.appId === ctx.reviewerAppId &&
-      r.status === 'completed' &&
-      r.conclusion === 'success'
-  );
-  if (succeededRun) {
-    return { ok: true };
+  submission: ReviewSubmissionPayload,
+  deliveryId: string
+): Promise<SubmitReviewResult> {
+  const repo = await ctx.gh.getRepo(submission.repository);
+  const check = isCompliantPublicRepo(repo, true);
+  if (!check.ok) {
+    return { ok: false, status: 403, code: 'repo-not-compliant', error: check.reason ?? '仓库不符合治理前提' };
   }
 
-  const pr = await ctx.gh.getPullRequest(repoName, prNumber);
-  const diffFiles = await ctx.gh.listPullDiffFiles(repoName, prNumber);
-  const reviewRes = await runAutoReview(
-    {
-      repository: `${BRAND.orgName}/${repoName}`,
-      prNumber,
-      prTitle: pr.title,
-      prBody: pr.body,
-      headSha,
+  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
+  const leaseHolder = `review-submit:${deliveryId}`;
+  const leased = await acquireRepoLease(ctx.db, repo.name, leaseHolder, nowIso);
+  if (!leased) {
+    return { ok: false, status: 409, code: 'lease-busy', error: `仓库 ${repo.name} 正由其他任务持有租约，请稍后重试` };
+  }
+
+  try {
+    const pr = await ctx.gh.getPullRequest(repo.name, submission.prNumber);
+    if (pr.state !== 'open' || pr.draft) {
+      return { ok: false, status: 409, code: 'pr-not-open', error: `PR #${submission.prNumber} 非开放非草稿状态` };
+    }
+    if (pr.headSha !== submission.headSha) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'head-mismatch',
+        error: `审查绑定的 headSha 已过期（提交 ${submission.headSha}，当前 ${pr.headSha}）`,
+      };
+    }
+
+    const revokedAt = await getLatestRevocationAt(ctx.db, repo.id, submission.prNumber);
+    if (revokedAt) {
+      const revokedMs = Date.parse(revokedAt);
+      if (Number.isFinite(revokedMs) && submission.issuedAt * 1000 <= revokedMs) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'revoked',
+          error: '该审查凭据签发时间不晚于最近一次撤销时间，请撤销后重新签发',
+        };
+      }
+    }
+
+    const diffFiles = await ctx.gh.listPullDiffFiles(repo.name, submission.prNumber);
+    const rendered = buildSubmittedReviewResult({
+      repository: `${BRAND.orgName}/${repo.name}`,
+      prNumber: submission.prNumber,
+      headSha: pr.headSha,
+      reviewer: submission.reviewer,
+      model: submission.model,
       files: diffFiles,
-    },
-    ctx.aiEnv,
-    { fetchImpl: ctx.fetchImpl }
-  );
+      review: submission.review,
+    });
 
-  await ctx.gh.publishCheckRun('reviewer', repoName, {
-    name: BRAND.checkAutoReview,
-    headSha,
-    status: 'completed',
-    conclusion: reviewRes.checkConclusion,
-    title: reviewRes.ok ? '自动化与 AI 审查已完成' : '自动化与 AI 审查未完成',
-    summary: reviewRes.checkSummary,
-  });
+    await ctx.gh.publishCheckRun('reviewer', repo.name, {
+      name: BRAND.checkAutoReview,
+      headSha: pr.headSha,
+      status: 'completed',
+      conclusion: rendered.checkConclusion,
+      title: rendered.checkTitle,
+      summary: rendered.checkSummary,
+    });
+    await ctx.gh.postPullReview(repo.name, submission.prNumber, pr.headSha, rendered.reviewBody);
 
-  if (reviewRes.ok) {
-    await ctx.gh.postPullReview(repoName, prNumber, headSha, reviewRes.reviewBody);
-    return { ok: true };
+    const govRes = await processPullRequestLocked(ctx, repo, repo.name, submission.prNumber);
+    return {
+      ok: true,
+      passed: rendered.passed,
+      conclusion: rendered.checkConclusion,
+      digest: rendered.digest,
+      governanceAction: govRes.action,
+      governanceStatus: govRes.evaluation?.status ?? 'skipped',
+    };
+  } finally {
+    await releaseRepoLease(ctx.db, repo.name, leaseHolder);
   }
-  return { ok: false, error: reviewRes.errorMessage };
 }
 
 export type ProcessPullRequestOptions = Readonly<{
@@ -434,8 +480,6 @@ async function processPullRequestLocked(
     return { action: 'skipped', reason: `PR #${prNumber} 非开放非草稿状态` };
   }
 
-  const reviewState = await ensureAutoReviewCompleted(ctx, repoName, prNumber, pr.headSha);
-
   const evaluation = await evaluateGovernance(
     {
       repo,
@@ -472,7 +516,7 @@ async function processPullRequestLocked(
       ? [`全部检查与人工确认已通过（审批人：${evaluation.approverLogin ?? '未知'}）。`]
       : evaluation.status === 'awaiting-human'
         ? [
-            '前置自动化与 AI 审查已全部完成。请点击本页上方操作按钮直接放行，或在 PR 评论末行附带备用指令（可在上方填写中文备注）：',
+            '前置自动化检查与本地独立审查已全部通过。请点击本页上方操作按钮直接放行，或在 PR 评论末行附带备用指令（可在上方填写中文备注）：',
             `\`${evaluation.expectedCommand}\``,
             ...evaluation.violations.map((v) => `- ${v.message}`),
           ]
@@ -515,9 +559,6 @@ async function processPullRequestLocked(
     await ctx.gh.syncLabelOnPr(repoName, prNumber, AWAITING_APPROVAL_LABEL, shouldHaveLabel);
   }
 
-  if (!reviewState.ok && evaluation.status !== 'approved') {
-    return { action: 'auto-review-failed', evaluation, reason: reviewState.error };
-  }
   if (evaluation.status === 'blocked') {
     return { action: 'blocked', evaluation };
   }

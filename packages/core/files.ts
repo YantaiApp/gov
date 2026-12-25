@@ -227,7 +227,7 @@ function governanceGuideMarkdown(repo: string): string {
 
 ## PR 三阶段硬门禁
 
-1. 前置自动化审核必须全部完成：\`${BRAND.checkGovernance}\` 对客观规则硬阻断；仓库自有 CI（若有）须通过；\`${BRAND.checkAutoReview}\`（默认模型 \`${BRAND.defaultAiModel}\`）完成并发布合法结构化中文报告即推进（策略 B），仅在未完成、超时或解析失败时阻断。
+1. 前置审核必须全部完成：\`${BRAND.checkGovernance}\` 对客观规则硬阻断；仓库自有 CI（若有）须通过；\`${BRAND.checkAutoReview}\` 由本地独立只读审查通过 Ed25519 签名提交明确二值结论（\`通过\` / \`不通过\`），仅通过放行至人工确认，不通过硬阻断（ChatGPT Bot 仅作非阻塞辅助参考）。
 2. 前置审核完成后自动打标 \`${BRAND.labelAwaitingApproval}\`，\`${BRAND.checkGovernance}\` 检查页会提供原生操作按钮（\`批准并合并\` 或 \`批准暂不关单\`），网页端直接点击即可；命令行或手机端也支持在 PR 评论中填写中文审批意见并在末行附带 12 位短摘要备用指令（兼容完整 64 位）：
    - 中间 PR（\`Refs #N\`）：\`${BRAND.commandPrefix} approve <12位短摘要>\`
    - 最终交付 PR（\`Closes #N\`）：\`${BRAND.commandPrefix} approve-close <12位短摘要>\`

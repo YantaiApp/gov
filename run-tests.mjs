@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
-const roots = ['packages', 'services', 'tests'];
+const roots = ['packages', 'services', 'scripts', 'tests'];
 const testFileRe = /^(?:test\.(?:ts|mjs)|.+\.test\.(?:ts|mjs))$/;
 const discovered = [];
 

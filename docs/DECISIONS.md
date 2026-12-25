@@ -27,12 +27,13 @@ GitHub App 若按仓授权，每次新建仓库都必须人工到网页勾选，
 
 因此，已有消费仓的 `M0.x` 补丁 PR 必须走与业务 PR 相同的“前置审查 → 人工确认 → 自动合并”流程。仅全新空仓首次 `M0` 初始化（尚无业务代码且仅触发一次）保留全自动闭环。
 
-## 6. AI 审核选用 `step-5`、策略 B 与 Cloudflare 热切换
+## 6. 废弃 Worker 远程 AI API，改用 ChatGPT Bot 辅助 + 本地独立审查与 Ed25519 签名明确通过/不通过门禁
 
-- **为何不依赖 GitHub 自带 AI 套餐**：GitHub Models（`models.github.ai`）已于 2026 年 7 月 30 日下线停服；Copilot Free 不含 PR 自动审查；Copilot Pro 的 Code Review 按 AI Credits 计费且不提供外部 Worker 可调用的定制化硬门禁接口。
-- **为何不以 `chatgpt-codex-connector` 作为必需检查**：该 App 在 ChatGPT Plus 下受滚动额度限制，输出不可强制为结构化中文，且权限要求包含 `contents: write`、`workflows: write`、`actions: write`，远超只读审查最小权限。因此仅作为可选、非阻塞的第二参考视角（推荐手动 `@codex review`）。
-- **本机 9 模型实测与默认选型**：同一份涵盖 12 项客观考点的 PR 审核考核中，`step/step-5` 命中 12/12 且边界意识最强（能发现分页无法感知第 301 文件及提交元数据缺 `committer` 字段）；其自由输出偶发未转义换行符的问题，在 Cloudflare Worker 中通过强制结构化 JSON 输出模式与一次格式修复重试即可收口。同时保留 Cloudflare 环境变量与 Secret 热切换机制（可切至 StepPlan、MiniMax TokenPlan、火山方舟 Coding Plan 或备用 API）。
-- **为何选用策略 B**：AI 审核存在一定的误报与主观性，若由 AI 严重度标签直接硬阻断可能反复卡死合法 PR。因此约定客观规则由 `yantai/governance` 硬阻断，`yantai/auto-review` 只要完成审查并发表合法结构化中文报告即推进给人工最终裁决；仅在审核未完成、超时或输出无法解析时阻断。
+- **为何彻底移除 Worker 远程 AI 调用**：实测表明 Cloudflare Worker 直接从海外边缘节点调用国内订阅制 API（如 Step Plan）易遭遇跨境 HTTP `520`/超时、48KB diff 截断以及协议风控/封禁风险。彻底删除远程大模型 HTTP 适配与密钥后，Worker 只承担零外部 AI 依赖的确定性治理、验签与受控合并。
+- **为何选用 Ed25519 非对称签发而非对称 HMAC**：借鉴 TekalApp 的信任边界设计，本地提交器持有 `0600` 权限的 Ed25519 私钥，Worker 仅配置对应 SPKI 公钥（`REVIEW_VERIFIER_PUBLIC_KEY`）并配合短 TTL（≤30 分钟）与 D1 nonce 防重放。即使云端环境泄露，攻击者也无法反向伪造本地审查通过结论。
+- **为何收紧为严格二值「通过 / 不通过」**：取消模糊的 `comment` 结论与旧策略 B。本地独立只读 `review` Sub-Agent（与编码实现者隔离，可读取完整源码、测试及 `chatgpt-codex-connector` 的非阻塞参考评论）必须明确给出 `approve`（且零 `blocker`）或 `request_changes`；仅通过放行至人工批准，不通过硬阻断且必须修复后重新审查。`approve` 夹带 `blocker` 时服务端直接返回 `400` 拒收。
+- **为何不以 `chatgpt-codex-connector` 作为必需检查**：该 App 在 ChatGPT Plus 下受滚动额度限制，无法由其他 Bot 评论触发，且申请的写入权限远超只读审查最小权限。因此仅作为可选、非阻塞的辅助参考审查。
+- **借鉴 TekalApp 的其他安全加固**：为 `/github`（1 MiB）和 `/review-submit`（256 KiB）增加流式请求体硬限（超限取消读取并返回 `413`）；在 6 小时定时巡检中滚动清理 30 天前的终态 `deliveries` 记录，同时永不清理 `revocations` 安全账本。
 
 ## 7. 本地脚本选用 Node.js 24 原生 TypeScript，放置于 `.github/gov/hooks/`
 

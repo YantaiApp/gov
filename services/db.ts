@@ -61,6 +61,15 @@ export async function markDeliveryStatus(
     .run();
 }
 
+export async function pruneExpiredDeliveries(db: D1Like, cutoffIso: string): Promise<number> {
+  // 仅清理已终态的历史投递去重记录，绝不触碰运行中记录、revocations 永久撤销账本与熔断审计表。
+  const res = await db
+    .prepare(`DELETE FROM deliveries WHERE status IN ('done', 'failed') AND received_at < ?`)
+    .bind(cutoffIso)
+    .run();
+  return res.meta?.changes ?? 0;
+}
+
 export async function acquireRepoLease(
   db: D1Like,
   repository: string,

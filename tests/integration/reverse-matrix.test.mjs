@@ -36,6 +36,7 @@ import {
   SECURITY_HEADERS,
   computeHmacSha256Hex,
   signQueueEnvelope,
+  signReviewSubmission,
 } from '../../services/security.ts';
 import { createOfflineD1 } from './d1.mjs';
 import { createStatefulGitHubMock, generateEphemeralPkcs8Pem } from './github-mock.mjs';
@@ -47,6 +48,21 @@ const QUEUE_SECRET = 'qsec-offline-integration';
 const BASE_SHA = 'a'.repeat(40);
 const HEAD_SHA = 'b'.repeat(40);
 const PEM = await generateEphemeralPkcs8Pem();
+
+async function generateReviewEd25519Pair() {
+  const pair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
+  const spki = new Uint8Array(await crypto.subtle.exportKey('spki', pair.publicKey));
+  const wrap = (label, bytes) => {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const b64 = btoa(bin).match(/.{1,64}/g)?.join('\n') ?? '';
+    return `-----BEGIN ${label}-----\n${b64}\n-----END ${label}-----\n`;
+  };
+  return { privPem: wrap('PRIVATE KEY', pkcs8), pubPem: wrap('PUBLIC KEY', spki) };
+}
+
+const REVIEW_KEYPAIR = await generateReviewEd25519Pair();
 
 function makeWorkerEnv(db, queued, extra = {}) {
   return {
@@ -66,12 +82,7 @@ function makeWorkerEnv(db, queued, extra = {}) {
     MERGER_APP_ID: '104',
     MERGER_INSTALLATION_ID: '4',
     MERGER_KEY: PEM,
-    AI_PROVIDER: 'stepfun',
-    AI_PROTOCOL: 'openai',
-    AI_BASE_URL: 'https://mock-ai.invalid/v1',
-    AI_MODEL: 'step-5',
-    AI_TIMEOUT_MS: '500',
-    AI_API_KEY: 'mock-ai-key',
+    REVIEW_VERIFIER_PUBLIC_KEY: REVIEW_KEYPAIR.pubPem,
     ...extra,
   };
 }
@@ -96,6 +107,23 @@ function setupCompliantRepo(mock, repoName) {
   mock.memberships.set('janssenkm', { state: 'active', role: 'admin' });
   mock.memberships.set('outsider', { state: 'active', role: 'member' });
   return repo;
+}
+
+function seedPassedLocalReview(mock, repoName, headSha, label) {
+  const key = `${repoName}@${headSha}`;
+  const runs = mock.checkRuns.get(key) ?? [];
+  const digest = sha256Hex(label);
+  runs.push({
+    id: 90000 + runs.length,
+    name: BRAND.checkAutoReview,
+    status: 'completed',
+    conclusion: 'success',
+    app: { id: REVIEWER_APP_ID },
+    completed_at: '2026-12-25T10:00:00Z',
+    output: { title: '本地审查结论：通过', summary: `本地审查结论：通过。\n${formatAutoReviewDigestMarker(digest)}` },
+  });
+  mock.checkRuns.set(key, runs);
+  return digest;
 }
 
 async function runQueued(worker, env, payload) {
@@ -204,7 +232,7 @@ test('R-03 仓库前提：私有、fork、非 SHA-256 及非法仓名零写入�
   });
   const mock = createStatefulGitHubMock();
   const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
-  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
 
   for (const [name, opts] of [
     ['yantai-priv', { private: true }],
@@ -237,7 +265,7 @@ test('R-04 受管文件保护：非 writer 修改受管区阻断且篡改 MANIFE
   ]);
 
   const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
-  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
   mock.resetWrites();
 
   const syncRes = await runConsumerPatchSync(ctx, 'yantai-managed', 'r04');
@@ -350,6 +378,7 @@ test('R-06 AI 署名与语言：变形 AI 署名与非白名单英文拦截、de
       author: { login: 'dependabot[bot]' },
     },
   ]);
+  seedPassedLocalReview(mock, 'yantai-lang', depHead, 'r06-dep-review');
   await runQueued(worker, makeWorkerEnv(d1.db, []), {
     deliveryId: 'r06-dep',
     event: 'pull_request',
@@ -431,6 +460,7 @@ test('R-08 审批与撤销：编辑评论、同秒撤销、删除撤销评论仍
     { sha: '1'.repeat(40), commit: { message: 'feat(core): 新增逻辑', verification: { verified: true } }, author: { login: 'alice' } },
   ]);
 
+  seedPassedLocalReview(mock, 'yantai-approve', HEAD_SHA, 'r08-review');
   const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:00:00Z' });
   const env = makeWorkerEnv(d1.db, []);
   await runQueued(worker, env, {
@@ -549,6 +579,7 @@ test('R-09 有界分页：300/301 文件、100/101 提交、100/101 阻塞依赖
     }))
   );
 
+  seedPassedLocalReview(mock, 'yantai-page', HEAD_SHA, 'r09-review');
   const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:00:00Z' });
   const env = makeWorkerEnv(d1.db, []);
   await runQueued(worker, env, {
@@ -579,75 +610,119 @@ test('R-09 有界分页：300/301 文件、100/101 提交、100/101 阻塞依赖
   assert.ok(overRun?.output?.summary?.includes('pagination-limit-exceeded'));
 });
 
-test('R-10 AI 审核门禁：超时与非法 JSON 阻断推进，策略 B 含 blocker 合法中文报告推进人工确认', async () => {
+test('R-10 本地审查 Ed25519 门禁：未提交/伪造/不通过硬阻断，明确通过后推进人工确认', async () => {
   const d1 = createOfflineD1();
   const mock = createStatefulGitHubMock();
   const repo = setupCompliantRepo(mock, 'yantai-ai');
-  mock.addIssue('yantai-ai', { number: 1, title: 'AI 审查门禁', body: '验证策略 B。', type: 'Feature' });
-  mock.addPull('yantai-ai', { number: 2, title: 'AI 门禁 PR', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
+  mock.addIssue('yantai-ai', { number: 1, title: '本地审查门禁', body: '验证二值通过/不通过。', type: 'Feature' });
+  mock.addPull('yantai-ai', { number: 2, title: '本地审查 PR', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
   mock.pullFiles.set('yantai-ai#2', [{ filename: 'src/a.ts', status: 'modified' }]);
   mock.pullCommits.set('yantai-ai#2', [
     { sha: '1'.repeat(40), commit: { message: 'feat(core): 新增逻辑', verification: { verified: true } }, author: { login: 'alice' } },
   ]);
 
-  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:00:00Z' });
+  const nowIso = '2026-12-25T10:00:00Z';
+  const nowSec = Math.floor(Date.parse(nowIso) / 1000);
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => nowIso });
   const env = makeWorkerEnv(d1.db, []);
 
-  // 1. 非法 JSON 重试后仍失败 → 阻断推进人工确认。
-  mock.hooks.aiHandler = async () =>
-    new Response(JSON.stringify({ choices: [{ message: { content: 'not valid json' } }] }), { status: 200 });
+  // 1. 尚未提交本地审查 → 阻断在 awaiting-auto-review，不推进人工确认。
   await runQueued(worker, env, {
-    deliveryId: 'r10-bad-json',
+    deliveryId: 'r10-missing-review',
     event: 'pull_request',
     action: 'opened',
     repository: 'yantai-ai',
     repositoryId: repo.id,
     prNumber: 2,
-    receivedAt: '2026-12-25T10:00:00Z',
+    receivedAt: nowIso,
   });
-  const badGov = (mock.checkRuns.get(`yantai-ai@${HEAD_SHA}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).at(-1);
-  assert.equal(badGov?.conclusion, 'failure');
-  assert.ok(badGov?.output?.summary?.includes('auto-review-failed'));
+  const missingGov = (mock.checkRuns.get(`yantai-ai@${HEAD_SHA}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).at(-1);
+  assert.equal(missingGov?.conclusion, 'failure');
+  assert.ok(missingGov?.output?.summary?.includes('auto-review-incomplete'));
 
-  // 2. 策略 B：审查完成且含 blocker 项，仍完成审查并推进至人工确认。
-  const sha2 = '9'.repeat(40);
-  mock.setBranchSha('yantai-ai', 'feat/1-b', sha2);
-  mock.addPull('yantai-ai', { number: 3, title: '策略 B PR', body: 'Refs #1\n', baseSha: BASE_SHA, headRef: 'feat/1-b', headSha: sha2 });
-  mock.pullFiles.set('yantai-ai#3', [{ filename: 'src/b.ts', status: 'modified' }]);
-  mock.pullCommits.set('yantai-ai#3', [
-    { sha: '2'.repeat(40), commit: { message: 'feat(core): 新增模块', verification: { verified: true } }, author: { login: 'alice' } },
-  ]);
-  mock.hooks.aiHandler = async () =>
-    new Response(
-      JSON.stringify({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                verdict: 'request_changes',
-                summary: '存在一处高风险建议项，请人工裁决。',
-                findings: [{ severity: 'blocker', file: 'src/b.ts', title: '边界缺失', detail: '请核实空值处理。' }],
-                missing_verifications: [],
-              }),
-            },
-          },
-        ],
-      }),
-      { status: 200 }
-    );
-  await runQueued(worker, env, {
-    deliveryId: 'r10-strategy-b',
-    event: 'pull_request',
-    action: 'opened',
+  // 2. 伪造私钥提交 → 401 拒收。
+  const fakePair = await generateReviewEd25519Pair();
+  const forgedEnv = await signReviewSubmission(fakePair.privPem, {
     repository: 'yantai-ai',
-    repositoryId: repo.id,
-    prNumber: 3,
-    receivedAt: '2026-12-25T10:01:00Z',
+    prNumber: 2,
+    headSha: HEAD_SHA,
+    reviewer: 'subagent/review',
+    nonce: '1111111111111111',
+    issuedAt: nowSec,
+    expiresAt: nowSec + 600,
+    review: { verdict: 'approve', summary: '伪造通过。', findings: [], missing_verifications: [] },
   });
-  const okAuto = (mock.checkRuns.get(`yantai-ai@${sha2}`) ?? []).find((r) => r.name === BRAND.checkAutoReview);
-  const okGov = (mock.checkRuns.get(`yantai-ai@${sha2}`) ?? []).find((r) => r.name === BRAND.checkGovernance);
+  const forgedResp = await worker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(forgedEnv),
+    }),
+    env
+  );
+  assert.equal(forgedResp.status, 401);
+
+  // 3. 合法 Ed25519 提交 request_changes（不通过）→ 发布 failure 并硬阻断人工确认。
+  const failEnv = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: 'yantai-ai',
+    prNumber: 2,
+    headSha: HEAD_SHA,
+    reviewer: 'subagent/review',
+    nonce: '2222222222222222',
+    issuedAt: nowSec,
+    expiresAt: nowSec + 600,
+    review: {
+      verdict: 'request_changes',
+      summary: '发现阻断项，判定不通过。',
+      findings: [{ severity: 'blocker', file: 'src/a.ts', title: '边界缺失', detail: '请补充空值处理。' }],
+      missing_verifications: [],
+    },
+  });
+  const failResp = await worker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(failEnv),
+    }),
+    env
+  );
+  assert.equal(failResp.status, 200);
+  const failBody = await failResp.json();
+  assert.equal(failBody.passed, false);
+  assert.equal(failBody.conclusion, 'failure');
+  assert.equal(failBody.governanceStatus, 'blocked');
+
+  // 4. 合法 Ed25519 提交 approve（通过且零 blocker）→ 发布 success 并推进至人工确认。
+  const passEnv = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: 'yantai-ai',
+    prNumber: 2,
+    headSha: HEAD_SHA,
+    reviewer: 'subagent/review',
+    nonce: '3333333333333333',
+    issuedAt: nowSec,
+    expiresAt: nowSec + 600,
+    review: {
+      verdict: 'approve',
+      summary: '问题已修复并复审通过。',
+      findings: [],
+      missing_verifications: [],
+    },
+  });
+  const passResp = await worker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(passEnv),
+    }),
+    env
+  );
+  assert.equal(passResp.status, 200);
+  const passBody = await passResp.json();
+  assert.equal(passBody.passed, true);
+  assert.equal(passBody.conclusion, 'success');
+  assert.equal(passBody.governanceStatus, 'awaiting-human');
+  const okAuto = (mock.checkRuns.get(`yantai-ai@${HEAD_SHA}`) ?? []).filter((r) => r.name === BRAND.checkAutoReview).at(-1);
   assert.equal(okAuto?.conclusion, 'success');
-  assert.equal(okGov?.conclusion, 'action_required');
   assert.ok(extractAutoReviewDigest(okAuto?.output?.summary));
 });
 
@@ -657,7 +732,7 @@ test('R-11 自动合并与 M0.x：熔断关闭或库异常零合并、M0.x 拒�
   const repo = setupCompliantRepo(mock, 'yantai-merge');
   mock.setFile('yantai-merge', 'PROJECT.md', '# 自定义指南\n', 'main');
   const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
-  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
 
   // 1. M0.x 补丁 PR 创建后严禁跳过人工确认自动合并。
   const patchRes = await runConsumerPatchSync(ctx, 'yantai-merge', 'r11-h1', '同步基线');
@@ -866,7 +941,7 @@ test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且�
   const mock = createStatefulGitHubMock();
   mock.addRepo('yantai-blueprint');
   const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
-  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
 
   const expectedM0 = buildM0OnboardingBlueprint('yantai-blueprint');
   const res = await runEmptyRepoOnboarding(ctx, 'yantai-blueprint', 'r13');
