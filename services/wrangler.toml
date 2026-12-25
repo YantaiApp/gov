@@ -13,8 +13,7 @@ crons = ["*/15 * * * *", "0 */6 * * *"]
 [[d1_databases]]
 binding = "DB"
 database_name = "yantai-governance"
-# M2 部署创建 D1 数据库后填写实际 UUID。
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "2a66855d-34cd-4c3b-b731-837516672f6e"
 
 [[queues.producers]]
 binding = "GOVERNANCE_QUEUE"
@@ -29,7 +28,21 @@ dead_letter_queue = "yantai-governance-dlq"
 
 [vars]
 ORG_NAME = "YantaiApp"
-AI_PROVIDER = "stepfun"
+ADMIN_APP_ID = "6390628"
+ADMIN_INSTALLATION_ID = "197308740"
+WRITER_APP_ID = "6390664"
+WRITER_INSTALLATION_ID = "197309576"
+REVIEWER_APP_ID = "6390669"
+REVIEWER_INSTALLATION_ID = "197309869"
+MERGER_APP_ID = "6390679"
+MERGER_INSTALLATION_ID = "197310196"
+AI_PROVIDER = "stepplan"
 AI_PROTOCOL = "openai"
+AI_BASE_URL = "https://api.stepfun.com/step_plan/v1"
 AI_MODEL = "step-5"
 AI_TIMEOUT_MS = "60000"
+AI_FALLBACK_PROVIDER = "stepplan"
+AI_FALLBACK_PROTOCOL = "openai"
+AI_FALLBACK_BASE_URL = "https://api.stepfun.com/step_plan/v1"
+AI_FALLBACK_MODEL = "deepseek-v4.1-flash"
+AI_FALLBACK_TIMEOUT_MS = "60000"

@@ -11,6 +11,7 @@ import {
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
   evaluateRulesets,
+  isGovernanceSpecialRepo,
   managedFiles,
   mergeManagedFile,
   partialManagedFiles,
@@ -401,7 +402,7 @@ export async function processPullRequest(
       prNumber,
       adminAppId: ctx.adminAppId,
       reviewerAppId: ctx.reviewerAppId,
-      enforceGovChecksRuleset: true,
+      enforceGovChecksRuleset: !isGovernanceSpecialRepo(repo.name),
     },
     {
       getRulesets: (r) => ctx.gh.getRulesets(r),
