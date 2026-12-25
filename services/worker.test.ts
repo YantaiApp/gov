@@ -2179,3 +2179,112 @@ test('POST /gov/governance/review-submit Ed25519 验签正反例、防重放、�
   assert.equal(await getLatestRevocationAt(db, repo.id, 77), '2026-12-25T18:00:00Z');
   assert.ok(cronLogs.some((m) => m.includes('清理过期投递 1 条')));
 });
+
+test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接入跳过冗余探测与删分支容错', async () => {
+  const pem = await generateEphemeralPkcs8Pem();
+  const creds: FourAppCredentials = {
+    admin: { appId: ADMIN_APP_ID, installationId: 1, privateKeyPem: pem },
+    writer: { appId: 103, installationId: 2, privateKeyPem: pem },
+    reviewer: { appId: REVIEWER_APP_ID, installationId: 3, privateKeyPem: pem },
+    merger: { appId: 104, installationId: 4, privateKeyPem: pem },
+  };
+
+  const fakeFetch: typeof fetch = async (rawUrl, init) => {
+    const url = new URL(String(rawUrl));
+    const method = String(init?.method ?? 'GET').toUpperCase();
+    if (url.pathname.includes('/access_tokens')) {
+      return new Response(JSON.stringify({ token: 'ghs_test_409_422' }), { status: 201 });
+    }
+    const repoMatch = /^\/repos\/YantaiApp\/([^/]+)$/.exec(url.pathname);
+    if (repoMatch && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          id: 9501,
+          name: repoMatch[1],
+          owner: { login: BRAND.orgName },
+          private: false,
+          fork: false,
+          archived: false,
+          default_branch: 'main',
+        }),
+        { status: 200 }
+      );
+    }
+    const refMatch = /^\/repos\/YantaiApp\/([^/]+)\/git\/ref\/heads\/main$/.exec(url.pathname);
+    if (refMatch && method === 'GET') {
+      if (refMatch[1] === 'repo-empty-409') {
+        return new Response(JSON.stringify({ message: 'Git Repository is empty.', status: '409' }), { status: 409 });
+      }
+      if (refMatch[1] === 'repo-conflict-409') {
+        return new Response(JSON.stringify({ message: 'Conflict', status: '409' }), { status: 409 });
+      }
+    }
+    const deleteMatch = /^\/repos\/YantaiApp\/([^/]+)\/git\/refs\/heads\/(.+)$/.exec(url.pathname);
+    if (deleteMatch && method === 'DELETE') {
+      if (deleteMatch[2] === 'missing-422') {
+        return new Response(JSON.stringify({ message: 'Reference does not exist', status: '422' }), { status: 422 });
+      }
+      if (deleteMatch[2] === 'invalid-422') {
+        return new Response(JSON.stringify({ message: 'Validation Failed', status: '422' }), { status: 422 });
+      }
+    }
+    return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+  };
+
+  const gw = createGitHubGateway(creds, { fetchImpl: fakeFetch });
+
+  // 1. getRepo / isEmptyRepo 对精确文案的 HTTP 409 识别为空仓，对其他 409 必须抛错。
+  assert.equal((await gw.getRepo('repo-empty-409')).objectFormat, 'empty');
+  assert.equal(await gw.isEmptyRepo('repo-empty-409'), true);
+  await assert.rejects(() => gw.getRepo('repo-conflict-409'), /HTTP 409/);
+  await assert.rejects(() => gw.isEmptyRepo('repo-conflict-409'), /HTTP 409/);
+
+  // 2. deleteBranch 对精确文案的 HTTP 422 视为幂等成功，对其他 422 必须抛错。
+  await gw.deleteBranch('repo-empty-409', 'missing-422');
+  await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'invalid-422'), /HTTP 422/);
+
+  // 3. runEmptyRepoOnboarding：objectFormat=empty 时跳过冗余 isEmptyRepo，且 deleteBranch 抛错不阻断后续收尾。
+  const { db } = createSqliteD1();
+  await setAutomationControl(db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T18:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '测试空仓优化与删分支容错',
+  });
+  const fake = makeFakeGitHub();
+  fake.ensureRepo('yantai-onboard-opt', { objectFormat: 'empty' });
+  let isEmptyCalls = 0;
+  let deleteCalls = 0;
+  const wrappedGh: GitHubGateway = {
+    ...fake.gh,
+    isEmptyRepo: async (repo) => {
+      isEmptyCalls += 1;
+      return fake.gh.isEmptyRepo(repo);
+    },
+    createInitialRootCommit: async () => 'a'.repeat(64),
+    deleteBranch: async () => {
+      deleteCalls += 1;
+      throw new Error('模拟删分支瞬时失败');
+    },
+  };
+  const onboarded = await runEmptyRepoOnboarding(
+    { db, gh: wrappedGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+    'yantai-onboard-opt',
+    'holder-opt'
+  );
+  assert.equal(onboarded.action, 'onboarded');
+  assert.equal(isEmptyCalls, 0);
+  assert.equal(deleteCalls, 1);
+
+  const rulesetNames = (fake.rulesets.get('yantai-onboard-opt') ?? []).map(
+    (r) => String((r as Record<string, unknown>).name ?? '')
+  );
+  assert.ok(rulesetNames.includes(BRAND.rulesetBaseline));
+  assert.ok(rulesetNames.includes(BRAND.rulesetGovChecks));
+
+  const m0Issue = (fake.issues.get('yantai-onboard-opt') ?? []).find((i) => i.number === onboarded.issueNumber);
+  assert.equal(m0Issue?.state, 'closed');
+  const m0Milestone = (fake.milestones.get('yantai-onboard-opt') ?? []).find((m) => m.number === onboarded.milestoneNumber);
+  assert.equal(m0Milestone?.state, 'closed');
+});
