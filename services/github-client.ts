@@ -365,8 +365,31 @@ export function createGitHubGateway(
           }),
       });
     },
-    getRulesets: async (repo) =>
-      request<unknown[]>('admin', repo, `/repos/${BRAND.orgName}/${repo}/rulesets?includes_parents=false`),
+    getRulesets: async (repo) => {
+      const summaries = await request<Array<Record<string, unknown>>>(
+        'admin',
+        repo,
+        `/repos/${BRAND.orgName}/${repo}/rulesets?includes_parents=false`
+      );
+      // GitHub REST 列表接口仅返回摘要（不含 conditions 与 rules），逐条回读详情。
+      return Promise.all(
+        summaries.map(async (item) => {
+          const hasDetails =
+            item &&
+            typeof item === 'object' &&
+            Object.hasOwn(item, 'conditions') &&
+            Object.hasOwn(item, 'rules');
+          if (hasDetails || typeof item?.id !== 'number' || !Number.isSafeInteger(item.id) || item.id <= 0) {
+            return item;
+          }
+          return request<Record<string, unknown>>(
+            'admin',
+            repo,
+            `/repos/${BRAND.orgName}/${repo}/rulesets/${item.id}`
+          );
+        })
+      );
+    },
     ensureRuleset: async (repo, desired) => {
       const existing = await request<Array<Record<string, unknown>>>(
         'admin',

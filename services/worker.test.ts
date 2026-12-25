@@ -7,6 +7,7 @@ import {
   BRAND,
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
+  evaluateRulesets,
   managedFiles,
   partialManagedFiles,
   seedFiles,
@@ -914,4 +915,52 @@ test('生产部署就绪：内置钩子包与源码逐字节一致、Shell 权�
   assert.equal(fake.actions.some((a) => a.startsWith('ruleset:')), false);
   assert.equal(fake.actions.some((a) => a.startsWith('milestone:create:')), false);
   assert.equal(fake.actions.some((a) => a.startsWith('pr:create:')), false);
+});
+
+test('getRulesets 自动展开 GitHub REST 列表摘要并通过 evaluateRulesets 校验', async () => {
+  const pem = await generateEphemeralPkcs8Pem();
+  const creds: FourAppCredentials = {
+    admin: { appId: ADMIN_APP_ID, installationId: 1, privateKeyPem: pem },
+    writer: { appId: 103, installationId: 2, privateKeyPem: pem },
+    reviewer: { appId: REVIEWER_APP_ID, installationId: 3, privateKeyPem: pem },
+    merger: { appId: 104, installationId: 4, privateKeyPem: pem },
+  };
+  const baselineDetail = {
+    ...desiredBaselineRuleset(),
+    id: 30490306,
+    source_type: 'Repository',
+    source: `${BRAND.orgName}/gov`,
+  };
+  let detailFetched = 0;
+  const fakeFetch: typeof fetch = async (rawUrl) => {
+    const url = new URL(String(rawUrl));
+    if (url.pathname.includes('/access_tokens')) {
+      return new Response(JSON.stringify({ token: 'ghs_rs_token' }), { status: 201 });
+    }
+    if (url.pathname === `/repos/${BRAND.orgName}/gov/rulesets`) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 30490306,
+            name: BRAND.rulesetBaseline,
+            target: 'branch',
+            enforcement: 'active',
+            source_type: 'Repository',
+            source: `${BRAND.orgName}/gov`,
+          },
+        ]),
+        { status: 200 }
+      );
+    }
+    if (url.pathname === `/repos/${BRAND.orgName}/gov/rulesets/30490306`) {
+      detailFetched++;
+      return new Response(JSON.stringify(baselineDetail), { status: 200 });
+    }
+    return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+  };
+  const gw = createGitHubGateway(creds, { fetchImpl: fakeFetch });
+  const list = await gw.getRulesets('gov');
+  assert.equal(detailFetched, 1);
+  const evaluation = evaluateRulesets(list, 'gov', { adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID });
+  assert.equal(evaluation.status, 'compliant');
 });
