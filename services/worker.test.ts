@@ -964,3 +964,73 @@ test('getRulesets 自动展开 GitHub REST 列表摘要并通过 evaluateRuleset
   const evaluation = evaluateRulesets(list, 'gov', { adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID });
   assert.equal(evaluation.status, 'compliant');
 });
+
+test('createGitHubGateway 在单次调用内按 role:repo 缓存安装令牌并复用不可变 repositoryId', async () => {
+  const pem = await generateEphemeralPkcs8Pem();
+  const creds: FourAppCredentials = {
+    admin: { appId: ADMIN_APP_ID, installationId: 11, privateKeyPem: pem },
+    writer: { appId: 103, installationId: 12, privateKeyPem: pem },
+    reviewer: { appId: REVIEWER_APP_ID, installationId: 13, privateKeyPem: pem },
+    merger: { appId: 104, installationId: 14, privateKeyPem: pem },
+  };
+  const mintedTokens: Array<{ installationId: string; repos: string[] }> = [];
+  let repoGets = 0;
+
+  const fakeFetch: typeof fetch = async (rawUrl, init) => {
+    const url = new URL(String(rawUrl));
+    const tokenMatch = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(url.pathname);
+    if (tokenMatch) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { repositories?: string[] };
+      mintedTokens.push({ installationId: tokenMatch[1], repos: body.repositories ?? [] });
+      return new Response(JSON.stringify({ token: `tok_${tokenMatch[1]}_${(body.repositories ?? []).join(',')}` }), {
+        status: 201,
+      });
+    }
+    if (url.pathname === `/repos/${BRAND.orgName}/gov`) {
+      repoGets++;
+      return new Response(
+        JSON.stringify({ id: 987654, name: 'gov', owner: { login: BRAND.orgName }, default_branch: 'main' }),
+        { status: 200 }
+      );
+    }
+    if (url.pathname === `/repos/${BRAND.orgName}/other`) {
+      return new Response(
+        JSON.stringify({ id: 123456, name: 'other', owner: { login: BRAND.orgName }, default_branch: 'main' }),
+        { status: 200 }
+      );
+    }
+    if (url.pathname === `/repos/${BRAND.orgName}/gov/git/ref/heads/main`) {
+      return new Response(JSON.stringify({ object: { sha: 'a'.repeat(64) } }), { status: 200 });
+    }
+    if (url.pathname === `/repos/${BRAND.orgName}/other/git/ref/heads/main`) {
+      return new Response(JSON.stringify({ object: { sha: 'b'.repeat(64) } }), { status: 200 });
+    }
+    if (url.pathname === `/repos/${BRAND.orgName}/gov/issues/19`) {
+      return new Response(
+        JSON.stringify({ number: 19, state: 'open', title: '测试', body: '正文', type: { name: 'Task' }, labels: [] }),
+        { status: 200 }
+      );
+    }
+    if (url.pathname === `/repos/${BRAND.orgName}/gov/pulls/24/files`) {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+  };
+
+  const gw = createGitHubGateway(creds, { fetchImpl: fakeFetch });
+  const repo = await gw.getRepo('gov');
+  assert.equal(repo.id, 987654);
+  const issue = await gw.getIssue(BRAND.orgName, 'gov', 19);
+  assert.equal(issue?.repositoryId, 987654);
+  assert.equal(repoGets, 1);
+
+  await gw.listPullFiles('gov', 24, 1, 100);
+  await gw.listPullDiffFiles('gov', 24);
+  await gw.getRepo('other');
+
+  assert.deepEqual(mintedTokens, [
+    { installationId: '11', repos: ['gov'] },
+    { installationId: '13', repos: ['gov'] },
+    { installationId: '11', repos: ['other'] },
+  ]);
+});

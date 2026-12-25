@@ -274,6 +274,22 @@ export function createGitHubGateway(
 ): GitHubGateway {
   const apiBase = (options.apiBaseUrl ?? 'https://api.github.com').replace(/\/+$/, '');
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  // 仅在单次 gateway 实例（单次 Worker 调用）内复用令牌与不可变数字 repositoryId，
+  // 严格按 role:repo 隔离，不跨调用/跨角色/跨仓库共享，也不缓存任何可变业务数据。
+  const tokenCache = new Map<string, Promise<string>>();
+  const repoIdCache = new Map<string, number>();
+
+  function getRepoToken(role: AppRole, repoForToken: string): Promise<string> {
+    const cacheKey = `${role}:${repoForToken}`;
+    const existing = tokenCache.get(cacheKey);
+    if (existing) return existing;
+    const pending = mintRepoToken(role, credentials, repoForToken, options).catch((err) => {
+      tokenCache.delete(cacheKey);
+      throw err;
+    });
+    tokenCache.set(cacheKey, pending);
+    return pending;
+  }
 
   async function request<T>(
     role: AppRole,
@@ -281,7 +297,7 @@ export function createGitHubGateway(
     path: string,
     init: { method?: string; body?: unknown; allow404?: boolean } = {}
   ): Promise<T> {
-    const token = await mintRepoToken(role, credentials, repoForToken, options);
+    const token = await getRepoToken(role, repoForToken);
     const res = await fetchImpl(`${apiBase}${path}`, {
       method: init.method ?? 'GET',
       headers: {
@@ -312,6 +328,9 @@ export function createGitHubGateway(
     },
     getRepo: async (repo) => {
       const mapped = mapRepo(await request('admin', repo, `/repos/${BRAND.orgName}/${repo}`));
+      if (mapped.id > 0) {
+        repoIdCache.set(`${mapped.owner.toLowerCase()}/${mapped.name.toLowerCase()}`, mapped.id);
+      }
       if (mapped.objectFormat !== 'unknown') return mapped;
       // GitHub REST GET /repos/{o}/{r} 实测不返回 object_format，改由默认分支提交 SHA 长度探测真实格式。
       const ref = await request<{ object?: { sha?: string } } | null>(
@@ -636,9 +655,17 @@ export function createGitHubGateway(
             .map((l) => (l && typeof l === 'object' ? String((l as Record<string, unknown>).name ?? '') : ''))
             .filter(Boolean)
         : [];
-      const repoInfo = await request<Record<string, unknown>>('admin', repo, `/repos/${owner}/${repo}`);
+      const repoKey = `${owner.toLowerCase()}/${repo.toLowerCase()}`;
+      let repositoryId = repoIdCache.get(repoKey);
+      if (repositoryId === undefined) {
+        const repoInfo = await request<Record<string, unknown>>('admin', repo, `/repos/${owner}/${repo}`);
+        repositoryId = Number(repoInfo.id ?? 0);
+        if (repositoryId > 0) {
+          repoIdCache.set(repoKey, repositoryId);
+        }
+      }
       return {
-        repositoryId: Number(repoInfo.id ?? 0),
+        repositoryId,
         number: Number(raw.number ?? issueNumber),
         state: String(raw.state ?? 'closed'),
         title: String(raw.title ?? ''),
