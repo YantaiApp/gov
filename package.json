@@ -18,6 +18,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --input-type=module -e \"console.log('M1 阶段接入测试矩阵')\""
+    "test": "node run-tests.mjs",
+    "test:coverage": "node run-tests.mjs --experimental-test-coverage"
   }
 }
