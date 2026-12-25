@@ -232,6 +232,17 @@ function classifyObjectFormatFromSha(sha: string | null | undefined): string {
   return 'unknown';
 }
 
+async function readGitHubErrorMessage(res: Response): Promise<string> {
+  try {
+    const text = await res.text();
+    if (!text) return '';
+    const parsed = JSON.parse(text) as { message?: unknown };
+    return typeof parsed?.message === 'string' ? parsed.message : '';
+  } catch {
+    return '';
+  }
+}
+
 function mapRepo(raw: Record<string, unknown>): RepoDetails {
   const owner = raw.owner as Record<string, unknown> | undefined;
   const rawFormat =
@@ -303,7 +314,13 @@ export function createGitHubGateway(
     role: AppRole,
     repoForToken: string,
     path: string,
-    init: { method?: string; body?: unknown; allow404?: boolean } = {}
+    init: {
+      method?: string;
+      body?: unknown;
+      allow404?: boolean;
+      allowEmpty409?: boolean;
+      allowMissingRef422?: boolean;
+    } = {}
   ): Promise<T> {
     const token = await getRepoToken(role, repoForToken);
     const res = await fetchImpl(`${apiBase}${path}`, {
@@ -318,6 +335,14 @@ export function createGitHubGateway(
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
     });
     if (init.allow404 && res.status === 404) return null as T;
+    if (init.allowEmpty409 && res.status === 409) {
+      const message = await readGitHubErrorMessage(res);
+      if (message.toLowerCase().includes('git repository is empty')) return null as T;
+    }
+    if (init.allowMissingRef422 && res.status === 422) {
+      const message = await readGitHubErrorMessage(res);
+      if (message.toLowerCase().includes('reference does not exist')) return null as T;
+    }
     if (!res.ok) {
       throw new Error(`GitHub API ${init.method ?? 'GET'} ${path} 失败（HTTP ${res.status}）`);
     }
@@ -345,7 +370,7 @@ export function createGitHubGateway(
         'admin',
         repo,
         `/repos/${BRAND.orgName}/${repo}/git/ref/heads/${encodeURIComponent(mapped.defaultBranch)}`,
-        { allow404: true }
+        { allow404: true, allowEmpty409: true }
       );
       if (ref === null) {
         return { ...mapped, objectFormat: 'empty' };
@@ -357,7 +382,7 @@ export function createGitHubGateway(
         'admin',
         repo,
         `/repos/${BRAND.orgName}/${repo}/git/ref/heads/main`,
-        { allow404: true }
+        { allow404: true, allowEmpty409: true }
       );
       return ref === null;
     },
@@ -822,6 +847,7 @@ export function createGitHubGateway(
       await request('merger', repo, `/repos/${BRAND.orgName}/${repo}/git/refs/heads/${branch}`, {
         method: 'DELETE',
         allow404: true,
+        allowMissingRef422: true,
       });
     },
     isActiveOrgAdmin: async (login) => {

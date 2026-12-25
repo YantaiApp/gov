@@ -159,7 +159,8 @@ export async function runEmptyRepoOnboarding(
   }
 
   try {
-    const isEmpty = await ctx.gh.isEmptyRepo(repo.name);
+    const isEmpty =
+      repo.objectFormat.toLowerCase() === 'empty' ? true : await ctx.gh.isEmptyRepo(repo.name);
     const milestones = await ctx.gh.listMilestones(repo.name);
     let m0 = milestones.find((m) => m.title === BRAND.m0Title);
 
@@ -234,7 +235,11 @@ export async function runEmptyRepoOnboarding(
       headSha,
       `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`
     );
-    await ctx.gh.deleteBranch(repo.name, branch);
+    try {
+      await ctx.gh.deleteBranch(repo.name, branch);
+    } catch {
+      // delete_branch_on_merge 已删分支或瞬时失败时不得阻断后续规则集下发与 M0 关单。
+    }
 
     await ctx.gh.ensureRuleset(repo.name, desiredGovChecksRuleset(ctx.adminAppId, ctx.reviewerAppId));
     if (m0Issue.state !== 'closed') {
