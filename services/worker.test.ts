@@ -598,6 +598,10 @@ test('空仓 M0 全自动接入与重投幂等，同时跳过私有与非法名�
   assert.ok(fake.actions.includes(`issue:close:yantai-new#${first.issueNumber}`));
   assert.equal(fake.milestones.get('yantai-new')?.[0].state, 'closed');
   assert.ok(fake.actions.includes(`ruleset:yantai-new:${BRAND.rulesetGovChecks}`));
+  assert.ok(
+    fake.actions.indexOf(`ruleset:yantai-new:${BRAND.rulesetGovChecks}`) <
+      fake.actions.indexOf(`issue:close:yantai-new#${first.issueNumber}`)
+  );
 
   // 重投不会重复创建里程碑或 PR。
   const second = await runEmptyRepoOnboarding(ctx, 'yantai-new', 'h2');
@@ -1248,4 +1252,97 @@ test('受控合并后 Closes 显式关单且仅关闭 M0.x 补丁里程碑，不
   await worker.queue({ messages: [{ body: evBiz, ack: () => {}, retry: () => {} }] }, env);
   assert.ok(fake.actions.includes(`issue:close:yantai-close-test#${bizIssue.number}`));
   assert.equal(fake.milestones.get('yantai-close-test')?.find((m) => m.number === bizMs.number)?.state, 'open');
+
+  // 3. deleteBranch 遇瞬时错误时不得阻断 Closes 关联单的显式关闭。
+  const flakyIssue = await fake.gh.createIssue('yantai-close-test', {
+    title: '验证删分支异常隔离',
+    body: '验证。',
+    type: 'Task',
+    labels: ['governance'],
+  });
+  const flakyHead = 'e'.repeat(64);
+  fake.checkRuns.set(`yantai-close-test@${flakyHead}`, [
+    {
+      name: BRAND.checkAutoReview,
+      status: 'completed',
+      conclusion: 'success',
+      appId: REVIEWER_APP_ID,
+      completedAt: '2026-12-25T10:00:00Z',
+      outputSummary: formatAutoReviewDigestMarker(patchAutoDigest),
+      outputText: null,
+    },
+  ]);
+  fake.prs.set('yantai-close-test', [
+    {
+      number: 22,
+      state: 'open',
+      draft: false,
+      title: 'fix(core): 验证删分支异常隔离',
+      body: `说明。\n\nCloses #${flakyIssue.number}\n`,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'fix/3-flaky',
+      headSha: flakyHead,
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+  fake.prFiles.set('yantai-close-test#22', [{ filename: 'src/flaky.ts', status: 'modified' }]);
+  fake.prCommits.set('yantai-close-test#22', [
+    { sha: '4'.repeat(40), message: 'fix(core): 验证删分支异常隔离', verified: true, authorLogin: 'alice' },
+  ]);
+  const flakySnap = fake.issueDetails.get(`yantai-close-test#${flakyIssue.number}`)!;
+  const flakyDigest = computeAcceptanceDigest({
+    repositoryId: repo.id,
+    issueRepositoryId: flakySnap.repositoryId,
+    issueNumber: flakyIssue.number,
+    prNumber: 22,
+    baseSha: BASE_SHA,
+    headSha: flakyHead,
+    issueDigest: computeIssueDigest({
+      title: flakySnap.title,
+      body: flakySnap.body,
+      state: 'open',
+      type: flakySnap.type,
+      labels: flakySnap.labels,
+    }),
+    autoReviewDigest: patchAutoDigest,
+    closesIssue: true,
+  });
+  fake.prComments.set('yantai-close-test#22', [
+    {
+      id: 203,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve-close ${flakyDigest}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+  const flakyWorker = createGovernanceWorker({
+    ghFactory: () => ({
+      ...fake.gh,
+      deleteBranch: async () => {
+        throw new Error('transient 502');
+      },
+    }),
+    fetchImpl: makeAiOkFetch(),
+    now: () => '2026-12-25T10:10:00Z',
+  });
+  const evFlaky = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-flaky-close',
+    event: 'issue_comment',
+    action: 'created',
+    repository: 'yantai-close-test',
+    repositoryId: repo.id,
+    prNumber: 22,
+    commentId: 203,
+    commentBody: `/yantai approve-close ${flakyDigest}`,
+    commentAuthor: 'janssenkm',
+    commentCreatedAt: '2026-12-25T10:05:00Z',
+    commentUpdatedAt: '2026-12-25T10:05:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T10:06:00Z',
+  });
+  await flakyWorker.queue({ messages: [{ body: evFlaky, ack: () => {}, retry: () => {} }] }, env);
+  assert.ok(fake.actions.includes(`issue:close:yantai-close-test#${flakyIssue.number}`));
 });
