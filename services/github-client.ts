@@ -3,7 +3,6 @@
 import {
   BRAND,
   COLLAB_DEFAULT_LABELS,
-  MANAGED_GOV_LABELS,
   reconcileLabels,
   type LabelDef,
 } from '../packages/core/index.ts';
@@ -311,9 +310,11 @@ export function createGitHubGateway(
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/automated-security-fixes`, { method: 'PUT' });
     },
     reconcileRepoLabels: async (repo, customLabels = []) => {
-      await reconcileLabels([...COLLAB_DEFAULT_LABELS, ...MANAGED_GOV_LABELS, ...customLabels].filter(
-        (l, idx, arr) => arr.findIndex((x) => x.name === l.name) === idx
-      ), {
+      // reconcileLabels 内部已包含 MANAGED_GOV_LABELS，此处仅传入协作默认标签与消费仓扩展标签避免重复创建。
+      const extras = [...COLLAB_DEFAULT_LABELS, ...customLabels].filter(
+        (l, idx, arr) => arr.findIndex((x) => x.name.toLowerCase() === l.name.toLowerCase()) === idx
+      );
+      await reconcileLabels(extras, {
         list: () => request<unknown[]>('admin', repo, `/repos/${BRAND.orgName}/${repo}/labels?per_page=100`),
         create: (label) =>
           request('admin', repo, `/repos/${BRAND.orgName}/${repo}/labels`, { method: 'POST', body: label }),

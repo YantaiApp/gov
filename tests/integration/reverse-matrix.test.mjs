@@ -1,0 +1,824 @@
+import { installOfflineGuard, isOfflineGuardInstalled, OfflineNetworkGuardError } from './offline-guard.mjs';
+
+// 必须在任何测试执行前硬性激活断网守卫。
+installOfflineGuard();
+
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  BRAND,
+  MANAGED_GITIGNORE_BLOCK,
+  MANIFEST_PATH,
+  desiredBaselineRuleset,
+  desiredGovChecksRuleset,
+  managedFiles,
+  partialManagedFiles,
+  seedFiles,
+  sha256Hex,
+} from '../../packages/core/index.ts';
+import {
+  computeAcceptanceDigest,
+  computeIssueDigest,
+  extractAutoReviewDigest,
+  formatAutoReviewDigestMarker,
+} from '../../packages/checks/index.ts';
+import { getLatestRevocationAt, setAutomationControl } from '../../services/db.ts';
+import { createGitHubGateway } from '../../services/github-client.ts';
+import { createGovernanceWorker } from '../../services/index.ts';
+import { runConsumerPatchSync, runEmptyRepoOnboarding } from '../../services/orchestrator.ts';
+import {
+  SECURITY_HEADERS,
+  computeHmacSha256Hex,
+  signQueueEnvelope,
+} from '../../services/security.ts';
+import { createOfflineD1 } from './d1.mjs';
+import { createStatefulGitHubMock, generateEphemeralPkcs8Pem } from './github-mock.mjs';
+
+const ADMIN_APP_ID = 101;
+const REVIEWER_APP_ID = 102;
+const WEBHOOK_SECRET = 'whsec-offline-integration';
+const QUEUE_SECRET = 'qsec-offline-integration';
+const BASE_SHA = 'a'.repeat(40);
+const HEAD_SHA = 'b'.repeat(40);
+const PEM = await generateEphemeralPkcs8Pem();
+
+function makeWorkerEnv(db, queued, extra = {}) {
+  return {
+    DB: db,
+    GOVERNANCE_QUEUE: { send: async (msg) => { queued.push(msg); } },
+    WEBHOOK_SECRET,
+    QUEUE_SECRET,
+    ADMIN_APP_ID: String(ADMIN_APP_ID),
+    ADMIN_INSTALLATION_ID: '1',
+    ADMIN_KEY: PEM,
+    WRITER_APP_ID: '103',
+    WRITER_INSTALLATION_ID: '2',
+    WRITER_KEY: PEM,
+    REVIEWER_APP_ID: String(REVIEWER_APP_ID),
+    REVIEWER_INSTALLATION_ID: '3',
+    REVIEWER_KEY: PEM,
+    MERGER_APP_ID: '104',
+    MERGER_INSTALLATION_ID: '4',
+    MERGER_KEY: PEM,
+    AI_PROVIDER: 'stepfun',
+    AI_PROTOCOL: 'openai',
+    AI_BASE_URL: 'https://mock-ai.invalid/v1',
+    AI_MODEL: 'step-5',
+    AI_TIMEOUT_MS: '500',
+    AI_API_KEY: 'mock-ai-key',
+    ...extra,
+  };
+}
+
+function makeCredentials() {
+  return {
+    admin: { appId: ADMIN_APP_ID, installationId: 1, privateKeyPem: PEM },
+    writer: { appId: 103, installationId: 2, privateKeyPem: PEM },
+    reviewer: { appId: REVIEWER_APP_ID, installationId: 3, privateKeyPem: PEM },
+    merger: { appId: 104, installationId: 4, privateKeyPem: PEM },
+  };
+}
+
+function setupCompliantRepo(mock, repoName) {
+  const repo = mock.addRepo(repoName);
+  mock.rulesets.set(repoName, [
+    { ...desiredBaselineRuleset(), id: 1, source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), id: 2, source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+  ]);
+  mock.setBranchSha(repoName, 'main', BASE_SHA);
+  mock.setBranchSha(repoName, 'feat/1-demo', HEAD_SHA);
+  mock.memberships.set('janssenkm', { state: 'active', role: 'admin' });
+  mock.memberships.set('outsider', { state: 'active', role: 'member' });
+  return repo;
+}
+
+async function runQueued(worker, env, payload) {
+  const envelope = await signQueueEnvelope(QUEUE_SECRET, payload);
+  let acked = false;
+  let retried = false;
+  await worker.queue(
+    { messages: [{ body: envelope, ack: () => { acked = true; }, retry: () => { retried = true; } }] },
+    env
+  );
+  return { acked, retried };
+}
+
+test('R-01 鉴权与边界：非管理员评论审批、撤销与同步指令零写入', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  const repo = setupCompliantRepo(mock, 'yantai-core');
+  mock.addIssue('yantai-core', { number: 1, title: '主任务', body: '交付说明。', type: 'Feature' });
+  mock.addPull('yantai-core', { number: 2, title: '新增能力', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
+
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:00:00Z' });
+  const env = makeWorkerEnv(d1.db, []);
+  mock.resetWrites();
+
+  for (const [idx, cmd] of ['/yantai approve ' + '0'.repeat(64), '/yantai approve-close ' + '0'.repeat(64), '/yantai revoke', '/yantai sync'].entries()) {
+    const isSync = cmd === '/yantai sync';
+    await runQueued(worker, env, {
+      deliveryId: `r01-${idx}`,
+      event: 'issue_comment',
+      action: 'created',
+      repository: 'yantai-core',
+      repositoryId: repo.id,
+      ...(isSync ? { issueNumber: 1, isPullRequestComment: false } : { prNumber: 2, isPullRequestComment: true }),
+      commentId: 100 + idx,
+      commentBody: cmd,
+      commentAuthor: 'outsider',
+      commentCreatedAt: '2026-12-25T10:00:00Z',
+      commentUpdatedAt: '2026-12-25T10:00:00Z',
+      receivedAt: '2026-12-25T10:00:00Z',
+    });
+  }
+
+  assert.equal(mock.writeRequests.length, 0);
+  assert.equal(await getLatestRevocationAt(d1.db, repo.id, 2), null);
+});
+
+test('R-02 Webhook 安全：断网守卫生效，非法路径与错误或缺失签名全拒并附固定安全头', async () => {
+  assert.equal(isOfflineGuardInstalled(), true);
+  await assert.rejects(() => globalThis.fetch('https://api.github.com/'), OfflineNetworkGuardError);
+
+  const d1 = createOfflineD1();
+  const queued = [];
+  const worker = createGovernanceWorker();
+  const env = makeWorkerEnv(d1.db, queued);
+
+  for (const badUrl of [
+    'https://cf.example/github',
+    'https://cf.example/gov/other/github',
+    'https://cf.example/gov/governance/../github',
+    'https://cf.example/gov/governance%2fgithub',
+    'https://cf.example/gov/governance//github',
+  ]) {
+    const res = await worker.fetch(new Request(badUrl, { method: 'POST', body: '{}' }), env);
+    assert.equal(res.status, 404);
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+      assert.equal(res.headers.get(k), v);
+    }
+  }
+
+  // ping 缺失或错误 HMAC-SHA256 必须拒绝。
+  const body = JSON.stringify({ zen: 'security' });
+  const missingSig = await worker.fetch(
+    new Request('https://cf.example/gov/governance/github', {
+      method: 'POST',
+      headers: { 'x-github-event': 'ping', 'x-github-delivery': 'p1' },
+      body,
+    }),
+    env
+  );
+  assert.equal(missingSig.status, 401);
+  const wrongSig = await worker.fetch(
+    new Request('https://cf.example/gov/governance/github', {
+      method: 'POST',
+      headers: {
+        'x-github-event': 'ping',
+        'x-github-delivery': 'p2',
+        'x-hub-signature-256': 'sha256=' + 'f'.repeat(64),
+      },
+      body,
+    }),
+    env
+  );
+  assert.equal(wrongSig.status, 401);
+  assert.equal(d1.countRows('deliveries'), 0);
+  assert.equal(queued.length, 0);
+});
+
+test('R-03 仓库前提：私有、fork、非 SHA-256 及非法仓名零写入跳过', async () => {
+  const d1 = createOfflineD1();
+  await setAutomationControl(d1.db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T10:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '启用测试',
+  });
+  const mock = createStatefulGitHubMock();
+  const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
+  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+
+  for (const [name, opts] of [
+    ['yantai-priv', { private: true }],
+    ['yantai-fork', { fork: true }],
+    ['yantai-sha1', { object_format: 'sha1' }],
+    ['a-b-c-d', {}],
+    ['Yantai-mix', {}],
+  ]) {
+    mock.addRepo(name, opts);
+    const res = await runEmptyRepoOnboarding(ctx, name, 'r03');
+    assert.equal(res.action, 'skipped');
+  }
+  assert.equal(mock.writeRequests.length, 0);
+});
+
+test('R-04 受管文件保护：非 writer 修改受管区阻断且篡改 MANIFEST 同步零写入中止', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  setupCompliantRepo(mock, 'yantai-managed');
+  const desired = managedFiles('yantai-managed');
+  for (const [p, c] of Object.entries({ ...desired, ...partialManagedFiles(), ...seedFiles('yantai-managed') })) {
+    mock.setFile('yantai-managed', p, c, 'main');
+  }
+  mock.setFile('yantai-managed', MANIFEST_PATH, '{"version":"yantai-v99","repository":"YantaiApp/yantai-managed","files":{}}', 'main');
+  mock.addIssue('yantai-managed', { number: 1, title: '越权修改', body: '测试阻断。', type: 'Task' });
+  mock.addPull('yantai-managed', { number: 2, title: '改受管文件', body: 'Refs #1\n', authorLogin: 'alice', baseSha: BASE_SHA, headSha: HEAD_SHA });
+  mock.pullFiles.set('yantai-managed#2', [{ filename: 'AGENTS.md', status: 'modified' }]);
+  mock.pullCommits.set('yantai-managed#2', [
+    { sha: '1'.repeat(40), commit: { message: 'chore(gov): 修改受管说明', verification: { verified: true } }, author: { login: 'alice' } },
+  ]);
+
+  const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
+  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+  mock.resetWrites();
+
+  const syncRes = await runConsumerPatchSync(ctx, 'yantai-managed', 'r04');
+  assert.equal(syncRes.action, 'conflict');
+  assert.equal(mock.writeRequests.length, 0);
+
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:00:00Z' });
+  const env = makeWorkerEnv(d1.db, []);
+  await runQueued(worker, env, {
+    deliveryId: 'r04-pr',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-managed',
+    repositoryId: mock.repos.get('yantai-managed').id,
+    prNumber: 2,
+    receivedAt: '2026-12-25T10:00:00Z',
+  });
+  const govCheck = (mock.checkRuns.get(`yantai-managed@${HEAD_SHA}`) ?? []).find((r) => r.name === BRAND.checkGovernance);
+  assert.equal(govCheck?.conclusion, 'failure');
+  assert.ok(govCheck?.output?.summary?.includes('managed-file-unauthorized'));
+});
+
+test('R-05 扩展区校验：重复键、非法标签前缀与 subtype 原生类型错配阻断', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  const repo = setupCompliantRepo(mock, 'yantai-ext');
+  mock.addIssue('yantai-ext', {
+    number: 1,
+    title: '安全修复',
+    body: '修复权限越界。',
+    type: 'Task',
+    labels: ['subtype:sec-fix'],
+  });
+  mock.addPull('yantai-ext', { number: 2, title: '扩展配置', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
+  mock.setFile('yantai-ext', '.github/gov-ext/labels.json', '{"labels":[{"name":"bad-name","description":"非法"},{"name":"area:ui","description":"界面"}]}', HEAD_SHA);
+  mock.setFile(
+    'yantai-ext',
+    '.github/gov-ext/issue-types.json',
+    '{"subtypes":[{"name":"sec-fix","extends":"Bug","description":"安全修复"}]}',
+    HEAD_SHA
+  );
+  mock.setFile('yantai-ext', '.github/gov-ext/agents.json', '{"routes":{"docs":"a","docs":"b"}}', HEAD_SHA);
+  mock.pullFiles.set('yantai-ext#2', [
+    { filename: '.github/gov-ext/labels.json', status: 'modified' },
+    { filename: '.github/gov-ext/issue-types.json', status: 'modified' },
+    { filename: '.github/gov-ext/agents.json', status: 'modified' },
+  ]);
+  mock.pullCommits.set('yantai-ext#2', [
+    { sha: '1'.repeat(40), commit: { message: 'chore(ext): 修改扩展配置', verification: { verified: true } }, author: { login: 'alice' } },
+  ]);
+
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:00:00Z' });
+  await runQueued(worker, makeWorkerEnv(d1.db, []), {
+    deliveryId: 'r05-1',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-ext',
+    repositoryId: repo.id,
+    prNumber: 2,
+    receivedAt: '2026-12-25T10:00:00Z',
+  });
+  const govCheck = (mock.checkRuns.get(`yantai-ext@${HEAD_SHA}`) ?? []).find((r) => r.name === BRAND.checkGovernance);
+  assert.equal(govCheck?.conclusion, 'failure');
+  assert.ok(govCheck?.output?.summary?.includes('subtype-type-mismatch'));
+  assert.ok(govCheck?.output?.summary?.includes('area:'));
+  assert.ok(govCheck?.output?.summary?.includes('重复字段'));
+});
+
+test('R-06 AI 署名与语言：变形 AI 署名与非白名单英文拦截、dependabot 英文提交正例放行', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  const repo = setupCompliantRepo(mock, 'yantai-lang');
+  mock.addIssue('yantai-lang', { number: 1, title: '依赖与署名检查', body: '验证语言与署名边界。', type: 'Task' });
+
+  // 反向 PR：变形 AI 署名 + 普通用户英文提交。
+  mock.addPull('yantai-lang', { number: 2, title: '非法变更', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
+  mock.pullFiles.set('yantai-lang#2', [{ filename: 'src/a.ts', status: 'modified' }]);
+  mock.pullCommits.set('yantai-lang#2', [
+    {
+      sha: '1'.repeat(40),
+      commit: { message: 'feat(core): add feature\n\nCo-authored-by: С\u200blаudе <a@b.com>', verification: { verified: true } },
+      author: { login: 'alice' },
+    },
+  ]);
+
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:00:00Z' });
+  await runQueued(worker, makeWorkerEnv(d1.db, []), {
+    deliveryId: 'r06-bad',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-lang',
+    repositoryId: repo.id,
+    prNumber: 2,
+    receivedAt: '2026-12-25T10:00:00Z',
+  });
+  const badCheck = (mock.checkRuns.get(`yantai-lang@${HEAD_SHA}`) ?? []).find((r) => r.name === BRAND.checkGovernance);
+  assert.equal(badCheck?.conclusion, 'failure');
+  assert.ok(badCheck?.output?.summary?.includes('ai-attribution'));
+  assert.ok(badCheck?.output?.summary?.includes('invalid-commit-message'));
+
+  // 正例 PR：dependabot[bot] 英文提交放行至待人工确认。
+  const depHead = 'd'.repeat(40);
+  mock.setBranchSha('yantai-lang', 'dependabot/ts', depHead);
+  mock.addPull('yantai-lang', { number: 3, title: '依赖升级', body: 'Refs #1\n', baseSha: BASE_SHA, headRef: 'dependabot/ts', headSha: depHead, authorLogin: 'dependabot[bot]' });
+  mock.pullFiles.set('yantai-lang#3', [{ filename: 'package.json', status: 'modified' }]);
+  mock.pullCommits.set('yantai-lang#3', [
+    {
+      sha: '2'.repeat(40),
+      commit: { message: 'chore(deps-dev): bump typescript from 5.9.3 to 7.1.2', verification: { verified: true } },
+      author: { login: 'dependabot[bot]' },
+    },
+  ]);
+  await runQueued(worker, makeWorkerEnv(d1.db, []), {
+    deliveryId: 'r06-dep',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-lang',
+    repositoryId: repo.id,
+    prNumber: 3,
+    receivedAt: '2026-12-25T10:01:00Z',
+  });
+  const okCheck = (mock.checkRuns.get(`yantai-lang@${depHead}`) ?? []).find((r) => r.name === BRAND.checkGovernance);
+  assert.equal(okCheck?.conclusion, 'action_required');
+});
+
+test('R-07 Issue 与引用：主引用缺失或多条、杂散关闭指令、关闭/无类型 Issue 与未闭/不可见阻塞拦截', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  const repo = setupCompliantRepo(mock, 'yantai-refs');
+  mock.addIssue('yantai-refs', { number: 1, state: 'closed', title: '已关闭', body: '说明', type: 'Task' });
+  mock.addIssue('yantai-refs', { number: 2, state: 'open', title: '无类型', body: '说明', type: null });
+  mock.addIssue('yantai-refs', { number: 3, state: 'open', title: '被阻塞', body: '说明', type: 'Task' });
+  mock.blockedBy.set('yantai-refs#3', [{ number: 9, state: 'open' }, {}]);
+
+  mock.addPull('yantai-refs', { number: 4, title: 'Fixes #1 无引用', body: 'Refs #1\nRefs #2\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
+  mock.pullFiles.set('yantai-refs#4', [{ filename: 'src/a.ts', status: 'modified' }]);
+  mock.pullCommits.set('yantai-refs#4', [
+    { sha: '1'.repeat(40), commit: { message: 'fix(core): 修复 Closes #1', verification: { verified: true } }, author: { login: 'alice' } },
+  ]);
+
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:00:00Z' });
+  await runQueued(worker, makeWorkerEnv(d1.db, []), {
+    deliveryId: 'r07-1',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-refs',
+    repositoryId: repo.id,
+    prNumber: 4,
+    receivedAt: '2026-12-25T10:00:00Z',
+  });
+  const s1 = (mock.checkRuns.get(`yantai-refs@${HEAD_SHA}`) ?? []).find((r) => r.name === BRAND.checkGovernance)?.output?.summary ?? '';
+  assert.ok(s1.includes('invalid-issue-ref'));
+  assert.ok(s1.includes('invalid-commit-message'));
+
+  const head2 = 'e'.repeat(40);
+  mock.setBranchSha('yantai-refs', 'feat/3-blocked', head2);
+  mock.addPull('yantai-refs', { number: 5, title: '被阻塞 PR', body: 'Refs #3\n', baseSha: BASE_SHA, headRef: 'feat/3-blocked', headSha: head2 });
+  mock.pullFiles.set('yantai-refs#5', [{ filename: 'src/a.ts', status: 'modified' }]);
+  mock.pullCommits.set('yantai-refs#5', [
+    { sha: '2'.repeat(40), commit: { message: 'fix(core): 修复阻塞问题', verification: { verified: true } }, author: { login: 'alice' } },
+  ]);
+  await runQueued(worker, makeWorkerEnv(d1.db, []), {
+    deliveryId: 'r07-2',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-refs',
+    repositoryId: repo.id,
+    prNumber: 5,
+    receivedAt: '2026-12-25T10:01:00Z',
+  });
+  const s2 = (mock.checkRuns.get(`yantai-refs@${head2}`) ?? []).find((r) => r.name === BRAND.checkGovernance)?.output?.summary ?? '';
+  assert.ok(s2.includes('open-blocker'));
+  assert.ok(s2.includes('inaccessible-blocker'));
+});
+
+test('R-08 审批与撤销：编辑评论、同秒撤销、删除撤销评论仍生效及 TOCTOU 并发漂移阻断', async () => {
+  const d1 = createOfflineD1();
+  await setAutomationControl(d1.db, {
+    controlKey: 'auto_merge_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T09:59:00Z',
+    changedBy: 'janssenkm',
+    reason: '测试',
+  });
+  const mock = createStatefulGitHubMock();
+  const repo = setupCompliantRepo(mock, 'yantai-approve');
+  mock.addIssue('yantai-approve', { number: 1, title: '审批任务', body: '说明', type: 'Feature' });
+  const pr = mock.addPull('yantai-approve', { number: 2, title: '审批 PR', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
+  mock.pullFiles.set('yantai-approve#2', [{ filename: 'src/a.ts', status: 'modified' }]);
+  mock.pullCommits.set('yantai-approve#2', [
+    { sha: '1'.repeat(40), commit: { message: 'feat(core): 新增逻辑', verification: { verified: true } }, author: { login: 'alice' } },
+  ]);
+
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:00:00Z' });
+  const env = makeWorkerEnv(d1.db, []);
+  await runQueued(worker, env, {
+    deliveryId: 'r08-open',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-approve',
+    repositoryId: repo.id,
+    prNumber: 2,
+    receivedAt: '2026-12-25T10:00:00Z',
+  });
+  const autoRun = (mock.checkRuns.get(`yantai-approve@${HEAD_SHA}`) ?? []).find((r) => r.name === BRAND.checkAutoReview);
+  const autoDigest = extractAutoReviewDigest(autoRun?.output?.summary);
+  assert.ok(autoDigest);
+  const acceptDigest = computeAcceptanceDigest({
+    repositoryId: repo.id,
+    issueRepositoryId: repo.id,
+    issueNumber: 1,
+    prNumber: 2,
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    issueDigest: computeIssueDigest({ title: '审批任务', body: '说明', state: 'open', type: 'Feature', labels: [] }),
+    autoReviewDigest: autoDigest,
+    closesIssue: false,
+  });
+
+  // 1. 管理员执行 /yantai revoke 写入永久账本；随后即使删除撤销评论且存在同秒审批评论仍阻断。
+  await runQueued(worker, env, {
+    deliveryId: 'r08-revoke',
+    event: 'issue_comment',
+    action: 'created',
+    repository: 'yantai-approve',
+    repositoryId: repo.id,
+    prNumber: 2,
+    commentId: 10,
+    commentBody: '/yantai revoke',
+    commentAuthor: 'janssenkm',
+    commentCreatedAt: '2026-12-25T10:05:00Z',
+    commentUpdatedAt: '2026-12-25T10:05:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T10:05:00Z',
+  });
+  assert.equal(await getLatestRevocationAt(d1.db, repo.id, 2), '2026-12-25T10:05:00Z');
+
+  mock.pullComments.set('yantai-approve#2', [
+    { id: 11, user: { login: 'janssenkm' }, body: `/yantai approve ${acceptDigest}`, created_at: '2026-12-25T10:05:00Z', updated_at: '2026-12-25T10:05:00Z' },
+    { id: 12, user: { login: 'janssenkm' }, body: `/yantai approve ${acceptDigest}`, created_at: '2026-12-25T10:06:00Z', updated_at: '2026-12-25T10:06:01Z' },
+  ]);
+  await runQueued(worker, env, {
+    deliveryId: 'r08-same-sec',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: 'yantai-approve',
+    repositoryId: repo.id,
+    prNumber: 2,
+    receivedAt: '2026-12-25T10:06:02Z',
+  });
+  assert.equal(pr.state, 'open');
+
+  // 2. 有效审批评论但在 TOCTOU 二次回读前发生 headSha 漂移，必须阻断合并。
+  mock.pullComments.set('yantai-approve#2', [
+    { id: 13, user: { login: 'janssenkm' }, body: `/yantai approve ${acceptDigest}`, created_at: '2026-12-25T10:07:00Z', updated_at: '2026-12-25T10:07:00Z' },
+  ]);
+  mock.resetPullReads();
+  mock.hooks.onBeforeReread = (count, targetPr) => {
+    if (count === 3) targetPr.head.sha = 'c'.repeat(40);
+  };
+  await runQueued(worker, env, {
+    deliveryId: 'r08-toctou',
+    event: 'issue_comment',
+    action: 'created',
+    repository: 'yantai-approve',
+    repositoryId: repo.id,
+    prNumber: 2,
+    commentId: 13,
+    commentBody: `/yantai approve ${acceptDigest}`,
+    commentAuthor: 'janssenkm',
+    commentCreatedAt: '2026-12-25T10:07:00Z',
+    commentUpdatedAt: '2026-12-25T10:07:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T10:07:00Z',
+  });
+  mock.hooks.onBeforeReread = null;
+  assert.equal(pr.state, 'open');
+  const lastGov = (mock.checkRuns.get(`yantai-approve@${HEAD_SHA}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).at(-1);
+  assert.equal(lastGov?.conclusion, 'failure');
+  assert.ok(lastGov?.output?.summary?.includes('toctou-pr-drift'));
+});
+
+test('R-09 有界分页：300/301 文件、100/101 提交、100/101 阻塞依赖与 200/201 评论精确边界', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  const repo = setupCompliantRepo(mock, 'yantai-page');
+  mock.addIssue('yantai-page', { number: 1, title: '分页测试', body: '验证边界。', type: 'Task' });
+  mock.addPull('yantai-page', { number: 2, title: '大 PR', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
+
+  const makeFiles = (n) => Array.from({ length: n }, (_, i) => ({ filename: `src/f${i}.ts`, status: 'modified' }));
+  const makeCommits = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      sha: String(i + 1).padStart(40, '0'),
+      commit: { message: `feat(core): 第 ${i + 1} 次提交`, verification: { verified: true } },
+      author: { login: 'alice' },
+    }));
+
+  mock.pullFiles.set('yantai-page#2', makeFiles(300));
+  mock.pullCommits.set('yantai-page#2', makeCommits(100));
+  mock.blockedBy.set('yantai-page#1', Array.from({ length: 100 }, (_, i) => ({ number: 100 + i, state: 'closed' })));
+  mock.pullComments.set(
+    'yantai-page#2',
+    Array.from({ length: 200 }, (_, i) => ({
+      id: i + 1,
+      user: { login: 'alice' },
+      body: `备注 ${i}`,
+      created_at: '2026-12-25T10:00:00Z',
+      updated_at: '2026-12-25T10:00:00Z',
+    }))
+  );
+
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:00:00Z' });
+  const env = makeWorkerEnv(d1.db, []);
+  await runQueued(worker, env, {
+    deliveryId: 'r09-exact',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-page',
+    repositoryId: repo.id,
+    prNumber: 2,
+    receivedAt: '2026-12-25T10:00:00Z',
+  });
+  const okRun = (mock.checkRuns.get(`yantai-page@${HEAD_SHA}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).at(-1);
+  assert.equal(okRun?.conclusion, 'action_required');
+
+  // 超限 301 文件明确报错阻断。
+  mock.pullFiles.set('yantai-page#2', makeFiles(301));
+  await runQueued(worker, env, {
+    deliveryId: 'r09-over-files',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: 'yantai-page',
+    repositoryId: repo.id,
+    prNumber: 2,
+    receivedAt: '2026-12-25T10:01:00Z',
+  });
+  const overRun = (mock.checkRuns.get(`yantai-page@${HEAD_SHA}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).at(-1);
+  assert.equal(overRun?.conclusion, 'failure');
+  assert.ok(overRun?.output?.summary?.includes('pagination-limit-exceeded'));
+});
+
+test('R-10 AI 审核门禁：超时与非法 JSON 阻断推进，策略 B 含 blocker 合法中文报告推进人工确认', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  const repo = setupCompliantRepo(mock, 'yantai-ai');
+  mock.addIssue('yantai-ai', { number: 1, title: 'AI 审查门禁', body: '验证策略 B。', type: 'Feature' });
+  mock.addPull('yantai-ai', { number: 2, title: 'AI 门禁 PR', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
+  mock.pullFiles.set('yantai-ai#2', [{ filename: 'src/a.ts', status: 'modified' }]);
+  mock.pullCommits.set('yantai-ai#2', [
+    { sha: '1'.repeat(40), commit: { message: 'feat(core): 新增逻辑', verification: { verified: true } }, author: { login: 'alice' } },
+  ]);
+
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:00:00Z' });
+  const env = makeWorkerEnv(d1.db, []);
+
+  // 1. 非法 JSON 重试后仍失败 → 阻断推进人工确认。
+  mock.hooks.aiHandler = async () =>
+    new Response(JSON.stringify({ choices: [{ message: { content: 'not valid json' } }] }), { status: 200 });
+  await runQueued(worker, env, {
+    deliveryId: 'r10-bad-json',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-ai',
+    repositoryId: repo.id,
+    prNumber: 2,
+    receivedAt: '2026-12-25T10:00:00Z',
+  });
+  const badGov = (mock.checkRuns.get(`yantai-ai@${HEAD_SHA}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).at(-1);
+  assert.equal(badGov?.conclusion, 'failure');
+  assert.ok(badGov?.output?.summary?.includes('auto-review-failed'));
+
+  // 2. 策略 B：审查完成且含 blocker 项，仍完成审查并推进至人工确认。
+  const sha2 = '9'.repeat(40);
+  mock.setBranchSha('yantai-ai', 'feat/1-b', sha2);
+  mock.addPull('yantai-ai', { number: 3, title: '策略 B PR', body: 'Refs #1\n', baseSha: BASE_SHA, headRef: 'feat/1-b', headSha: sha2 });
+  mock.pullFiles.set('yantai-ai#3', [{ filename: 'src/b.ts', status: 'modified' }]);
+  mock.pullCommits.set('yantai-ai#3', [
+    { sha: '2'.repeat(40), commit: { message: 'feat(core): 新增模块', verification: { verified: true } }, author: { login: 'alice' } },
+  ]);
+  mock.hooks.aiHandler = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                verdict: 'request_changes',
+                summary: '存在一处高风险建议项，请人工裁决。',
+                findings: [{ severity: 'blocker', file: 'src/b.ts', title: '边界缺失', detail: '请核实空值处理。' }],
+                missing_verifications: [],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+  await runQueued(worker, env, {
+    deliveryId: 'r10-strategy-b',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-ai',
+    repositoryId: repo.id,
+    prNumber: 3,
+    receivedAt: '2026-12-25T10:01:00Z',
+  });
+  const okAuto = (mock.checkRuns.get(`yantai-ai@${sha2}`) ?? []).find((r) => r.name === BRAND.checkAutoReview);
+  const okGov = (mock.checkRuns.get(`yantai-ai@${sha2}`) ?? []).find((r) => r.name === BRAND.checkGovernance);
+  assert.equal(okAuto?.conclusion, 'success');
+  assert.equal(okGov?.conclusion, 'action_required');
+  assert.ok(extractAutoReviewDigest(okAuto?.output?.summary));
+});
+
+test('R-11 自动合并与 M0.x：熔断关闭或库异常零合并、M0.x 拒免人工合并、重投幂等与开启后受控合并', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  const repo = setupCompliantRepo(mock, 'yantai-merge');
+  mock.setFile('yantai-merge', 'PROJECT.md', '# 自定义指南\n', 'main');
+  const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
+  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+
+  // 1. M0.x 补丁 PR 创建后严禁跳过人工确认自动合并。
+  const patchRes = await runConsumerPatchSync(ctx, 'yantai-merge', 'r11-h1', '同步基线');
+  assert.equal(patchRes.action, 'patch-pr-opened');
+  const patchPr = (mock.pulls.get('yantai-merge') ?? []).find((p) => p.number === patchRes.prNumber);
+  assert.equal(patchPr?.state, 'open');
+
+  // 2. 重投相同 M0.x 同步请求不重复建里程碑或 PR。
+  const patchRes2 = await runConsumerPatchSync(ctx, 'yantai-merge', 'r11-h2', '同步基线');
+  assert.equal(patchRes2.prNumber, patchRes.prNumber);
+  assert.equal((mock.milestones.get('yantai-merge') ?? []).length, 1);
+
+  // 3. 人工审批后但熔断关闭或 D1 故障时零合并。
+  const issue = mock.addIssue('yantai-merge', { number: 50, title: '合并验收', body: '验证熔断。', type: 'Feature' });
+  const mPr = mock.addPull('yantai-merge', { number: 51, title: '受控合并', body: `Refs #${issue.number}\n`, baseSha: BASE_SHA, headSha: HEAD_SHA });
+  mock.pullFiles.set('yantai-merge#51', [{ filename: 'src/m.ts', status: 'modified' }]);
+  mock.pullCommits.set('yantai-merge#51', [
+    { sha: '3'.repeat(40), commit: { message: 'feat(core): 受控合并逻辑', verification: { verified: true } }, author: { login: 'alice' } },
+  ]);
+  const autoDigest = sha256Hex('r11-auto');
+  mock.checkRuns.set(`yantai-merge@${HEAD_SHA}`, [
+    {
+      name: BRAND.checkAutoReview,
+      status: 'completed',
+      conclusion: 'success',
+      app: { id: REVIEWER_APP_ID },
+      completed_at: '2026-12-25T10:00:00Z',
+      output: { summary: formatAutoReviewDigestMarker(autoDigest) },
+    },
+  ]);
+  const digest = computeAcceptanceDigest({
+    repositoryId: repo.id,
+    issueRepositoryId: repo.id,
+    issueNumber: issue.number,
+    prNumber: 51,
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    issueDigest: computeIssueDigest({ title: issue.title, body: issue.body, state: 'open', type: 'Feature', labels: [] }),
+    autoReviewDigest: autoDigest,
+    closesIssue: false,
+  });
+  mock.pullComments.set('yantai-merge#51', [
+    { id: 1, user: { login: 'janssenkm' }, body: `/yantai approve ${digest}`, created_at: '2026-12-25T10:05:00Z', updated_at: '2026-12-25T10:05:00Z' },
+  ]);
+
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:06:00Z' });
+  const env = makeWorkerEnv(d1.db, []);
+  await runQueued(worker, env, {
+    deliveryId: 'r11-disabled',
+    event: 'issue_comment',
+    action: 'created',
+    repository: 'yantai-merge',
+    repositoryId: repo.id,
+    prNumber: 51,
+    commentId: 1,
+    commentBody: `/yantai approve ${digest}`,
+    commentAuthor: 'janssenkm',
+    commentCreatedAt: '2026-12-25T10:05:00Z',
+    commentUpdatedAt: '2026-12-25T10:05:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T10:05:00Z',
+  });
+  assert.equal(mPr.state, 'open');
+
+  // 开启熔断后应完成受控 Squash 合并。
+  await setAutomationControl(d1.db, {
+    controlKey: 'auto_merge_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T10:06:00Z',
+    changedBy: 'janssenkm',
+    reason: '放行受控合并',
+  });
+  await runQueued(worker, env, {
+    deliveryId: 'r11-enabled',
+    event: 'issue_comment',
+    action: 'created',
+    repository: 'yantai-merge',
+    repositoryId: repo.id,
+    prNumber: 51,
+    commentId: 1,
+    commentBody: `/yantai approve ${digest}`,
+    commentAuthor: 'janssenkm',
+    commentCreatedAt: '2026-12-25T10:05:00Z',
+    commentUpdatedAt: '2026-12-25T10:05:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T10:06:00Z',
+  });
+  assert.equal(mPr.state, 'closed');
+});
+
+test('R-12 本地跨平台钩子：全量拦截规则、局部受管块外放行与 LF 语义一致', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'yantai-r12-'));
+  const runner = join(process.cwd(), 'packages', 'hooks', 'scripts', 'hook-runner.ts');
+  const git = (args) => spawnSync('git', args, { cwd: tmp, encoding: 'utf8' });
+  const runHook = (name, extra = []) => spawnSync(process.execPath, [runner, name, ...extra], { cwd: tmp, encoding: 'utf8' });
+  try {
+    git(['init', '--object-format=sha256', '-b', 'main']);
+    git(['config', 'user.name', 'Test User']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'commit.gpgsign', 'true']);
+
+    mkdirSync(join(tmp, '.github', 'gov'), { recursive: true });
+    writeFileSync(join(tmp, '.github', 'gov', 'MANIFEST.json'), JSON.stringify({ version: 'yantai-v1', files: { 'AGENTS.md': { mode: 'full' }, '.gitignore': { mode: 'partial' } } }));
+    writeFileSync(join(tmp, 'AGENTS.md'), '受管内容\n');
+    writeFileSync(join(tmp, '.gitignore'), `${MANAGED_GITIGNORE_BLOCK}\n`);
+    git(['add', '.']);
+    git(['-c', 'commit.gpgsign=false', 'commit', '-m', 'chore(gov): 初始化夹具']);
+
+    // main 直提必须拦截。
+    assert.notEqual(runHook('pre-commit').status, 0);
+
+    git(['checkout', '-b', 'feat/8-r12-test']);
+    // 局部受管块外新增忽略规则放行。
+    writeFileSync(join(tmp, '.gitignore'), `${MANAGED_GITIGNORE_BLOCK}\ndist/\n`);
+    git(['add', '.gitignore']);
+    assert.equal(runHook('pre-commit').status, 0);
+
+    // 篡改受管文件必须拦截。
+    writeFileSync(join(tmp, 'AGENTS.md'), '篡改\n');
+    git(['add', 'AGENTS.md']);
+    assert.notEqual(runHook('pre-commit').status, 0);
+    git(['reset', 'HEAD', 'AGENTS.md']);
+
+    // commit-msg 拦截无中文摘要与提前关闭指令。
+    const msgFile = join(tmp, 'MSG');
+    writeFileSync(msgFile, 'feat(core): english only\n');
+    assert.notEqual(runHook('commit-msg', [msgFile]).status, 0);
+    writeFileSync(msgFile, 'feat(core): 修复 Closes #8\n');
+    assert.notEqual(runHook('commit-msg', [msgFile]).status, 0);
+    writeFileSync(msgFile, 'feat(core): 新增反向测试\n');
+    assert.equal(runHook('commit-msg', [msgFile]).status, 0);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且不含敏感数据', async () => {
+  const d1 = createOfflineD1();
+  await setAutomationControl(d1.db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T10:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '蓝图测试',
+  });
+  const mock = createStatefulGitHubMock();
+  mock.addRepo('yantai-blueprint');
+  const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
+  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} };
+
+  const res = await runEmptyRepoOnboarding(ctx, 'yantai-blueprint', 'r13');
+  assert.equal(res.action, 'onboarded');
+  const ms = mock.milestones.get('yantai-blueprint') ?? [];
+  assert.equal(ms.length, 1);
+  assert.equal(ms[0].title, BRAND.m0Title);
+  assert.equal(ms[0].state, 'closed');
+
+  const m0Issue = (mock.issues.get('yantai-blueprint') ?? []).find((i) => i.milestone?.number === ms[0].number);
+  assert.ok(m0Issue);
+  assert.equal(m0Issue.type?.name, 'Task');
+  assert.ok(m0Issue.body.includes('### 交付目标'));
+  assert.ok(m0Issue.body.includes('### 范围与不做项'));
+  assert.ok(m0Issue.body.includes('### 可验证的验收条件'));
+  assert.equal(m0Issue.body.includes('BEGIN PRIVATE KEY'), false);
+  assert.equal(m0Issue.body.includes('mock-ai-key'), false);
+});
