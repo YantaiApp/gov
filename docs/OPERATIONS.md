@@ -5,13 +5,13 @@
 ## 1. 整体架构概览
 
 - **组织信息**：GitHub 组织 `YantaiApp`（已创建，数字 ID `373424930`，Free 计划）。
-- **四个私有 GitHub App**（均全仓安装至 `YantaiApp`）：`yantai-gov-admin`（配置、规则集、Issue/里程碑/标签、Webhook、`yantai/governance`）、`yantai-gov-writer`（根提交与受管 PR）、`yantai-gov-reviewer`（自动化与 AI 审查、`yantai/auto-review`）、`yantai-gov-merger`（受控自动 Squash 合并）。
+- **四个私有 GitHub App**（均全仓安装至 `YantaiApp`）：`Yantai Admin` / `yantai-admin`（配置、规则集、Issue/里程碑/标签、Webhook、`yantai/governance`）、`Yantai Writer` / `yantai-writer`（根提交与受管 PR）、`Yantai Reviewer` / `yantai-reviewer`（自动化与 AI 审查、`yantai/auto-review`）、`Yantai Merger` / `yantai-merger`（受控自动 Squash 合并）。
 - **Cloudflare 运行底座**：本组织 Worker 路由为 `https://cfworker-yantaiapp.ipzz.net/gov/governance/*`（入口 `/github`，关闭 `workers_dev`），配套 D1 数据库、主/死信 Queues 与 Cron 定时巡检（每 15 分钟扫 PR，每 6 小时扫配置）。
 - **AI 审核服务**：默认使用 `step-5`，通过 Cloudflare 环境变量与 Secret 热切换供应商。
 
 ## 2. M2 云端部署清单（待执行）
 
-1. 在 GitHub 组织 `YantaiApp`（数字 ID `373424930`）中创建四个私有 App，按 [REQUIREMENTS.md](REQUIREMENTS.md) 第 2.2 节授予最小权限；仅 `yantai-gov-admin` 开启 Webhook（指向 `https://cfworker-yantaiapp.ipzz.net/gov/governance/github`，`application/json`，开启 SSL 验证）。
+1. 在 GitHub 组织 `YantaiApp`（数字 ID `373424930`）中创建四个私有 App，按 [REQUIREMENTS.md](REQUIREMENTS.md) 第 2.2 节授予最小权限；仅 `yantai-admin` 开启 Webhook（指向 `https://cfworker-yantaiapp.ipzz.net/gov/governance/github`，`application/json`，开启 SSL 验证）。
 2. 在 Cloudflare 创建主队列、死信队列与 D1 数据库并执行 `services/schema.sql`（M1 产出）。
 3. 将四个 App 的 PKCS#8 私钥及所有秘密仅通过 `wrangler secret put` 写入 Cloudflare Workers Secrets（包括 `ADMIN_KEY`、`WRITER_KEY`、`REVIEWER_KEY`、`MERGER_KEY`、`WEBHOOK_SECRET`、`QUEUE_SECRET`、`AI_API_KEY` 以及可选的 `AI_FALLBACK_API_KEY`），严禁写入仓库或日志。
 4. 在 `ipzz.net` Zone 配置橙云占位 DNS 与 Dashboard 托管的 Workers Route，不在 `wrangler.toml` 中托管路由。

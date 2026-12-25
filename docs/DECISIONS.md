@@ -12,7 +12,7 @@
 
 ## 3. 拆分为四个私有 GitHub App 并全仓安装
 
-GitHub App 若按仓授权，每次新建仓库都必须人工到网页勾选，无法实现完全自动化新仓接入。因此统一采用 `All repositories` 全仓安装作为必要的平台取舍，同时拆分为 `yantai-gov-admin`、`yantai-gov-writer`、`yantai-gov-reviewer`、`yantai-gov-merger` 四个独立 App，做到配置与裁决、内容写入、自动化与 AI 审查、受控合并四权分立且权限最小化。
+GitHub App 若按仓授权，每次新建仓库都必须人工到网页勾选，无法实现完全自动化新仓接入。因此统一采用 `All repositories` 全仓安装作为必要的平台取舍，同时拆分为 `Yantai Admin`（`yantai-admin`）、`Yantai Writer`（`yantai-writer`）、`Yantai Reviewer`（`yantai-reviewer`）、`Yantai Merger`（`yantai-merger`） 四个独立 App，做到配置与裁决、内容写入、自动化与 AI 审查、受控合并四权分立且权限最小化。
 
 ## 4. 补丁里程碑选用 `M0.1`、`M0.2` 而非 `M0-1`、`M0-2`
 

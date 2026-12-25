@@ -12,7 +12,7 @@
 
 ## 2. 消费仓受管只读区（Managed）
 
-以下路径由 `yantai-gov-writer[bot]` 统一维护；除该机器人外，任何 PR 修改受管路径或受管区块均会被远端 `yantai/governance` 与本地 `pre-commit` 阻断。
+以下路径由 `yantai-writer[bot]` 统一维护；除该机器人外，任何 PR 修改受管路径或受管区块均会被远端 `yantai/governance` 与本地 `pre-commit` 阻断。
 
 | 路径 | 同步策略 | `MANIFEST.json` 记录方式 | 说明 |
 | --- | --- | --- | --- |

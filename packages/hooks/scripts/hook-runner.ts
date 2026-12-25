@@ -169,7 +169,7 @@ function handlePreCommit(extraArgs: string[]): void {
     const entries = manifest.files ?? {};
     for (const entry of stagedEntries) {
       if (entry.path === MANIFEST_PATH) {
-        fail(`禁止直接修改受管清单 ${MANIFEST_PATH}，治理变更须由 yantai-gov-writer[bot] 同步`);
+        fail(`禁止直接修改受管清单 ${MANIFEST_PATH}，治理变更须由 yantai-writer[bot] 同步`);
       }
       const meta = Object.hasOwn(entries, entry.path) ? entries[entry.path] : undefined;
       if (!meta) continue;
