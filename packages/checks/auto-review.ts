@@ -115,9 +115,15 @@ export function validateStructuredReview(value: unknown): StructuredReview {
   if (!Array.isArray(value.findings)) {
     throw new Error('findings 必须是数组');
   }
+  const allowedFindingKeys = new Set(['severity', 'file', 'line', 'title', 'detail', 'suggestion']);
   const findings: ReviewFinding[] = value.findings.map((item, idx) => {
     if (!isRecord(item)) {
       throw new Error(`findings[${idx}] 必须是对象`);
+    }
+    for (const key of Object.keys(item)) {
+      if (!allowedFindingKeys.has(key)) {
+        throw new Error(`findings[${idx}] 包含未知字段：${key}`);
+      }
     }
     if (typeof item.severity !== 'string' || !SEVERITY_SET.has(item.severity)) {
       throw new Error(`findings[${idx}].severity 必须是 blocker、warning 或 suggestion`);

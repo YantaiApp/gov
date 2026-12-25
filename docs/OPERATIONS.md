@@ -5,7 +5,7 @@
 ## 1. 整体架构概览
 
 - **组织信息**：GitHub 组织 `YantaiApp`（已创建，数字 ID `373424930`，Free 计划）。
-- **四个私有 GitHub App**（均全仓安装至 `YantaiApp`）：`Yantai Admin` / `yantai-admin`（配置、规则集、Issue/里程碑/标签、Webhook、`yantai/governance`）、`Yantai Writer` / `yantai-writer`（根提交与受管 PR）、`Yantai Reviewer` / `yantai-reviewer`（自动化与 AI 审查、`yantai/auto-review`）、`Yantai Merger` / `yantai-merger`（受控自动 Squash 合并）。
+- **四个私有 GitHub App**（均全仓安装至 `YantaiApp`）：`Yantai Admin` / `yantai-admin`（配置、规则集、Issue/里程碑/标签、Webhook、`yantai/governance`）、`Yantai Writer` / `yantai-writer`（根提交与受管 PR）、`Yantai Reviewer` / `yantai-reviewer`（本地独立审查结论发布、`yantai/auto-review`）、`Yantai Merger` / `yantai-merger`（受控自动 Squash 合并）。
 - **Cloudflare 运行底座**：本组织 Worker 路由为 `https://cfworker-yantaiapp.ipzz.net/gov/governance/*`（入口 `/github`，关闭 `workers_dev`），配套 D1 数据库、主/死信 Queues 与 Cron 定时巡检（每 15 分钟扫 PR，每 6 小时扫配置）。
 - **本地独立审查**：Worker 不再调用任何远程大模型 API；`chatgpt-codex-connector` 仅作非阻塞辅助参考，正式 `yantai/auto-review` 由本地独立只读 `review` Sub-Agent 通过 `scripts/submit-review.ts` 使用 Ed25519 私钥签名提交明确「通过 / 不通过」结论，Worker 仅存公钥 `REVIEW_VERIFIER_PUBLIC_KEY`。
 

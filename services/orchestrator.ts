@@ -368,7 +368,7 @@ export async function submitExternalReview(
   const leaseHolder = `review-submit:${deliveryId}`;
   const leased = await acquireRepoLease(ctx.db, repo.name, leaseHolder, nowIso);
   if (!leased) {
-    return { ok: false, status: 409, code: 'lease-busy', error: `仓库 ${repo.name} 正由其他任务持有租约，请稍后重试` };
+    return { ok: false, status: 409, code: 'lease-busy', error: `仓库 ${repo.name} 正由其他任务持有租约，请重新签发并提交` };
   }
 
   try {

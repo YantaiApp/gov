@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BRAND } from '../packages/core/index.ts';
 import {
@@ -91,11 +91,26 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
   if (args.head && !HEAD_SHA_RE.test(args.head)) {
     throw new Error('--head 须为 40 位或 64 位小写十六进制提交 SHA');
   }
+  let parsedEndpoint: URL;
+  try {
+    parsedEndpoint = new URL(args.endpoint);
+  } catch {
+    throw new Error('--endpoint 不是合法的 URL');
+  }
+  const isLoopbackHttp =
+    parsedEndpoint.protocol === 'http:' &&
+    (parsedEndpoint.hostname === 'localhost' ||
+      parsedEndpoint.hostname === '127.0.0.1' ||
+      parsedEndpoint.hostname === '::1' ||
+      parsedEndpoint.hostname === '[::1]');
+  if (parsedEndpoint.protocol !== 'https:' && !isLoopbackHttp) {
+    throw new Error('--endpoint 须使用 https 协议（仅回环调试地址允许 http）');
+  }
   return args;
 }
 
 export function readPrivateKeySafely(keyPath: string): string {
-  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
   const fd = openSync(keyPath, flags);
   try {
     const stat = fstatSync(fd);
@@ -103,7 +118,7 @@ export function readPrivateKeySafely(keyPath: string): string {
       throw new Error('签名私钥路径必须是普通文件');
     }
     if (process.platform !== 'win32') {
-      if ((stat.mode & 0o077) !== 0) {
+      if ((stat.mode & 0o177) !== 0) {
         throw new Error('签名私钥权限过宽，须设置为仅本人可读（如 chmod 600）');
       }
       if (typeof process.geteuid === 'function' && stat.uid !== process.geteuid()) {
@@ -173,6 +188,7 @@ export async function runSubmitReview(
       accept: 'application/json',
     },
     body: JSON.stringify(envelope),
+    signal: AbortSignal.timeout(30_000),
   });
   const body = await resp.json().catch(() => ({}));
   return { ok: resp.ok, status: resp.status, payload: submission, response: body };
@@ -220,7 +236,7 @@ async function main() {
   }
 }
 
-const isDirectEntry = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+const isDirectEntry = process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
 if (isDirectEntry) {
   main().catch((err) => {
     console.error(err instanceof Error ? err.message : String(err));

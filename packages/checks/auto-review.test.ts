@@ -105,6 +105,24 @@ test('validateStructuredReview 强制严格二值结论、中文摘要与 blocke
       }),
     /未知字段/
   );
+  assert.throws(
+    () =>
+      validateStructuredReview({
+        verdict: 'approve',
+        summary: '合法中文。',
+        findings: [
+          {
+            severity: 'suggestion',
+            file: 'packages/checks/auto-review.ts',
+            title: '建议',
+            detail: '说明。',
+            extraField: 'unexpected',
+          },
+        ],
+        missing_verifications: [],
+      }),
+    /未知字段/
+  );
 });
 
 test('runRuleReview 与 buildSubmittedReviewResult 渲染明确「通过 / 不通过」报告与服务端摘要', () => {

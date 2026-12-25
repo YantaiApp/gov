@@ -2147,4 +2147,35 @@ test('POST /gov/governance/review-submit Ed25519 验签正反例、防重放、�
   );
   assert.equal(remainIds.includes('old-done'), false);
   assert.equal(remainIds.includes('old-processing'), true);
+
+  // 8. 端到端验证 worker.scheduled 0 */6 * * * 分支自动触发 30 天终态投递清理并输出日志，保留 revocations。
+  await setAutomationControl(db, {
+    controlKey: 'cron_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T18:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '测试定时清理分支',
+  });
+  await recordDelivery(db, {
+    deliveryId: 'old-scheduled-done',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: '2026-11-01T00:00:00Z',
+  });
+  raw.prepare(`UPDATE deliveries SET status = 'done' WHERE delivery_id = 'old-scheduled-done'`).run();
+  const cronLogs: string[] = [];
+  const cronWorker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now: () => '2026-12-25T18:00:10Z',
+    logger: (_level, message) => cronLogs.push(message),
+  });
+  await cronWorker.scheduled({ cron: '0 */6 * * *', scheduledTime: Date.parse('2026-12-25T18:00:10Z') }, env);
+  const afterCronIds = (raw.prepare(`SELECT delivery_id FROM deliveries`).all() as Array<{ delivery_id: string }>).map(
+    (r) => r.delivery_id
+  );
+  assert.equal(afterCronIds.includes('old-scheduled-done'), false);
+  assert.equal(await getLatestRevocationAt(db, repo.id, 77), '2026-12-25T18:00:00Z');
+  assert.ok(cronLogs.some((m) => m.includes('清理过期投递 1 条')));
 });

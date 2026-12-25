@@ -30,6 +30,11 @@ test('submit-review.ts 拒绝权限过宽私钥、符号链接与非法参数', 
     chmodSync(looseKey, 0o644);
     assert.throws(() => readPrivateKeySafely(looseKey), /权限过宽/);
 
+    const execKey = join(dir, 'exec.pem');
+    writeFileSync(execKey, 'dummy', { mode: 0o700 });
+    chmodSync(execKey, 0o700);
+    assert.throws(() => readPrivateKeySafely(execKey), /权限过宽/);
+
     const safeKey = join(dir, 'safe.pem');
     writeFileSync(safeKey, 'dummy', { mode: 0o600 });
     const symKey = join(dir, 'sym.pem');
@@ -38,6 +43,10 @@ test('submit-review.ts 拒绝权限过宽私钥、符号链接与非法参数', 
 
     assert.throws(() => parseCliArgs(['--repo', 'a/b', '--pr', '1', '--review', 'r.json']), /合法的目标仓库名/);
     assert.throws(() => parseCliArgs(['--repo', 'gov', '--pr', '0', '--review', 'r.json']), /正整数/);
+    assert.throws(
+      () => parseCliArgs(['--repo', 'gov', '--pr', '1', '--review', 'r.json', '--endpoint', 'http://example.com/submit']),
+      /https/
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

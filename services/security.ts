@@ -94,7 +94,11 @@ export async function readBoundedBodyBytes(
       if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel();
+        try {
+          await reader.cancel();
+        } catch {
+          // 忽略取消底层流时的异常，确保超限请求稳定返回 413。
+        }
         return { ok: false, status: 413, error: 'payload_too_large' };
       }
       chunks.push(value);
@@ -420,7 +424,7 @@ export async function verifyReviewSubmission(
   } catch {
     return { ok: false, status: 401, error: 'invalid_verifier_key' };
   }
-  if (sigBytes.byteLength !== 64) {
+  if (sigBytes.byteLength !== 64 || bytesToBase64(sigBytes) !== record.signature) {
     return { ok: false, status: 401, error: 'invalid_signature_length' };
   }
 

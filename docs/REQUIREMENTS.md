@@ -116,7 +116,7 @@
    - 仓库自有产品 CI 必需检查（若已配置）。
    - `yantai/auto-review`（由 `yantai-reviewer` 在验证 Ed25519 签名提交后产出）：采用**明确二值结论**——仅当本地独立只读审查明确判定 `approve`（通过）且零 `blocker` 时发布 `success`（标题“本地审查结论：通过”）并推进至阶段二；判定 `request_changes`（不通过）时发布 `failure`（标题“本地审查结论：不通过”）并硬阻断；未提交、`approve` 夹带 `blocker`、签名无效、过期或 `headSha` 不匹配时一律拒收或阻断。
 2. **阶段二：推送人工确认**
-   - 自动打标 `awaiting-approval`，汇总自动化规则检查与 AI 审查报告。
+   - 自动打标 `awaiting-approval`，汇总自动化规则检查与本地独立审查报告。
    - 计算 SHA-256 绑定摘要（绑定仓库 ID、Issue、PR、Base/Head SHA、协议版本、Issue 摘要、自动审核报告摘要和 `Refs`/`Closes` 模式），在 `yantai/governance` 检查页提供原生操作按钮（`批准并合并` / `批准暂不关单`），并附带 12 位短摘要备用命令（兼容完整 64 位与上方中文备注）：中间 PR 使用 `/yantai approve <12位短摘要>`，最终交付 PR 使用 `/yantai approve-close <12位短摘要>`，撤销使用 `/yantai revoke`。
 3. **阶段三：人工确认后受控自动 Squash 合并**
    - 活跃组织管理员可通过以下任一方式完成确认：点击 `yantai/governance` 检查页原生操作按钮（其所属 Check Run 的 `completed_at` 须严格晚于 D1 `revocations` 中记录的最大撤销时间，杜绝撤销前点击延迟到达绕过），或发表未编辑的确认评论（评论创建时间须严格晚于最大撤销时间）。
@@ -144,7 +144,7 @@
 | 阶段 | 目标与主要交付物 | 验收标准 |
 | --- | --- | --- |
 | **M0 · 底座与规范** | 完成工作区规整、两个 SHA-256 仓库初始化、组织默认仓全套社区文件与六份无编号 YAML 表单，以及治理仓全套 `docs/`、根配置、`brand.ts` 与扩展区示例。 | 文档口径一致、命名集中定义、无电报体与自造词、无 CRLF、全部语法与内部链接校验通过。 |
-| **M1 · 核心代码与离线闭环** | 实现 `packages/core`、`packages/checks`、`packages/hooks`、`services/`（含 `step-5` 热切换适配层）与反向测试矩阵；**在测试收口前完成消费仓 `M0` 里程碑、接入 Issue 与 `M0.x` 补丁 Issue 蓝图规划并固化测试**。 | `npm run typecheck` 与 `npm test` 全部通过，反向矩阵与蓝图校验全覆盖。 |
-| **M2 · 云端部署与新仓实测** | 创建 GitHub 组织与四个私有 App，部署 Cloudflare Worker、D1、Queues 与 `step-5` 配置，使用隔离临时公开 SHA-256 空仓 `YantaiApp/yantai-test`（本地 `yantai-test.git`，零例外遵守消费仓命名规则）实测全自动 M0 接入与三阶段 PR 流程。 | 新仓 `repository.created` 全自动完成 M0 并关闭；真实业务 PR 跑通前置审查 → 人工确认 → 自动 Squash 合并；验收后删除 `yantai-test` 并核验 API 返回 `404`。 |
+| **M1 · 核心代码与离线闭环** | 实现 `packages/core`、`packages/checks`、`packages/hooks`、`services/`（早期规划含远端模型适配层，M2 已按架构调整移除）与反向测试矩阵；**在测试收口前完成消费仓 `M0` 里程碑、接入 Issue 与 `M0.x` 补丁 Issue 蓝图规划并固化测试**。 | `npm run typecheck` 与 `npm test` 全部通过，反向矩阵与蓝图校验全覆盖。 |
+| **M2 · 云端部署与新仓实测** | 创建 GitHub 组织与四个私有 App，部署 Cloudflare Worker、D1、Queues 与 `REVIEW_VERIFIER_PUBLIC_KEY`（Ed25519 本地独立审查验签公钥），使用隔离临时公开 SHA-256 空仓 `YantaiApp/yantai-test`（本地 `yantai-test.git`，零例外遵守消费仓命名规则）实测全自动 M0 接入与三阶段 PR 流程。 | 新仓 `repository.created` 全自动完成 M0 并关闭；真实业务 PR 跑通前置审查 → 人工确认 → 自动 Squash 合并；验收后删除 `yantai-test` 并核验 API 返回 `404`。 |
 | **M3 · 消费仓接入与补丁演练** | 先在临时演练仓 `YantaiApp/yantai-test` 验证 `M0.1` 补丁同步与漂移巡检告警修复（测完即删并核验 `404`），再接入正式消费仓并固化运维实测快照。 | 多设备克隆启用钩子正常，`M0.1` 经人工确认后自动合并并闭环。 |
 | **二期（预留）** | 按需引入离线发布契约校验（JCS、`manifest`、`lock`、`release-record` 签名验证等）。 | 不阻塞一期上线。 |
