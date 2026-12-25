@@ -24,6 +24,7 @@ import {
   validateConsumerRepoName,
   validateRepoName,
   type LabelDef,
+  type ReconcileLabelsResult,
 } from '../packages/core/index.ts';
 import {
   buildSubmittedReviewResult,
@@ -63,10 +64,15 @@ export type OnboardingResult = Readonly<{
   prNumber?: number;
 }>;
 
+export type ConfigReconcileStatus = 'reconciled' | 'partial' | 'manual-required' | 'deferred';
+
 export type PatchSyncResult = Readonly<{
   action: 'patch-pr-opened' | 'up-to-date' | 'conflict' | 'skipped' | 'lease-busy';
   configReconciled?: boolean;
+  configStatus?: ConfigReconcileStatus;
   rulesetsRepaired?: boolean;
+  labelConflicts?: readonly string[];
+  pendingLabels?: readonly string[];
   milestoneTitle?: string;
   issueNumber?: number;
   prNumber?: number;
@@ -100,6 +106,33 @@ export type SubmitReviewResult =
 const AWAITING_APPROVAL_LABEL = BRAND.labelAwaitingApproval;
 const SYNC_CMD_RE = /^\/yantai\s+sync$/;
 const M0_PATCH_RE = /^M0\.(\d+)\b/;
+// 单轮 /yantai sync 标签写入预算：为鉴权、Ruleset 详情/更新、文件读取与回读预留安全余量，避免触及 50 次 subrequest 上限。
+const CONSUMER_SYNC_LABEL_MAX_WRITES = 8;
+const GOV_SYNC_LABEL_MAX_WRITES = 20;
+
+function summarizeConfigReconcile(labelRes: ReconcileLabelsResult): {
+  configReconciled: boolean;
+  configStatus: ConfigReconcileStatus;
+  labelConflicts?: readonly string[];
+  pendingLabels?: readonly string[];
+} {
+  if (labelRes.pending.length > 0) {
+    return {
+      configReconciled: false,
+      configStatus: 'partial',
+      pendingLabels: labelRes.pending,
+      ...(labelRes.conflicts.length > 0 ? { labelConflicts: labelRes.conflicts } : {}),
+    };
+  }
+  if (labelRes.conflicts.length > 0) {
+    return {
+      configReconciled: false,
+      configStatus: 'manual-required',
+      labelConflicts: labelRes.conflicts,
+    };
+  }
+  return { configReconciled: true, configStatus: 'reconciled' };
+}
 
 function isCompliantPublicRepo(
   repo: RepoDetails,
@@ -327,14 +360,16 @@ export async function runConsumerPatchSync(
         return { action: 'conflict', conflicts: evalResult.drift.map((d) => `rulesets: ${d}`) };
       }
       await ctx.gh.alignRepoSettings(repo.name);
-      await ctx.gh.reconcileRepoLabels(repo.name, []);
+      const labelRes = await ctx.gh.reconcileRepoLabels(repo.name, [], {
+        maxWrites: GOV_SYNC_LABEL_MAX_WRITES,
+      });
       const rulesetsRepaired = await repairMissingOrDriftedRulesets(
         ctx,
         repo.name,
         currentRulesets,
         evalResult
       );
-      return { action: 'up-to-date', configReconciled: true, rulesetsRepaired };
+      return { action: 'up-to-date', ...summarizeConfigReconcile(labelRes), rulesetsRepaired };
     }
 
     const desired = buildDesiredConsumerBundle(repo.name, ctx.hookFiles ?? {});
@@ -386,16 +421,18 @@ export async function runConsumerPatchSync(
 
     const hasFileUpdates = Object.keys(toWrite).length > 0;
     if (!hasFileUpdates) {
-      // 无受管文件差异的常规恢复路径：完整对齐仓库设置、标签与选择性修复 Rulesets。
+      // 无受管文件差异的常规恢复路径：完整对齐仓库设置、有界分批标签与选择性修复 Rulesets。
       await ctx.gh.alignRepoSettings(repo.name);
-      await ctx.gh.reconcileRepoLabels(repo.name, customLabels);
+      const labelRes = await ctx.gh.reconcileRepoLabels(repo.name, customLabels, {
+        maxWrites: CONSUMER_SYNC_LABEL_MAX_WRITES,
+      });
       const rulesetsRepaired = await repairMissingOrDriftedRulesets(
         ctx,
         repo.name,
         currentRulesets,
         evalResult
       );
-      return { action: 'up-to-date', configReconciled: true, rulesetsRepaired };
+      return { action: 'up-to-date', ...summarizeConfigReconcile(labelRes), rulesetsRepaired };
     }
 
     // 需新建 M0.1 补丁 PR（约 13 次子请求）时仅选择性修复 Rulesets，避免触及 Cloudflare Workers 50 次 subrequest 上限；
@@ -457,6 +494,7 @@ export async function runConsumerPatchSync(
     return {
       action: 'patch-pr-opened',
       configReconciled: false,
+      configStatus: 'deferred',
       rulesetsRepaired,
       milestoneTitle: milestone.title,
       issueNumber: patchIssue.number,
@@ -777,6 +815,9 @@ export async function handleQueueEvent(
 
     if (isSyncCmd && !payload.isPullRequestComment) {
       const res = await runConsumerPatchSync(ctx, payload.repository, `sync:${payload.deliveryId}`);
+      if (res.configStatus && res.configStatus !== 'reconciled') {
+        return `sync:${res.action}:${res.configStatus}`;
+      }
       return `sync:${res.action}`;
     }
 

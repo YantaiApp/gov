@@ -346,14 +346,33 @@ async function readBackLabels(io: LabelIO, predicate: (snapshot: LabelSnapshot) 
   throw new Error('仓库标签写后回读未通过');
 }
 
+export type ReconcileLabelsOptions = Readonly<{
+  maxWrites?: number;
+}>;
+
+export type ReconcileLabelsResult = Readonly<{
+  created: string[];
+  updated: string[];
+  conflicts: string[];
+  pending: string[];
+}>;
+
 export async function reconcileLabels(
   customLabels: readonly LabelDef[],
-  io: LabelIO
-): Promise<{ created: string[]; updated: string[]; conflicts: string[] }> {
+  io: LabelIO,
+  options?: ReconcileLabelsOptions
+): Promise<ReconcileLabelsResult> {
+  const maxWrites = options?.maxWrites ?? Number.POSITIVE_INFINITY;
+  if (options?.maxWrites !== undefined && (!Number.isSafeInteger(options.maxWrites) || options.maxWrites < 0)) {
+    throw new RangeError(`maxWrites 须为非负安全整数，实际为 ${String(options.maxWrites)}`);
+  }
+
   const desired: LabelDef[] = [...MANAGED_GOV_LABELS, ...customLabels];
   const created: string[] = [];
   const updated: string[] = [];
   const conflicts: string[] = [];
+  const pending: string[] = [];
+  let writesUsed = 0;
   let snapshot = await loadSnapshot(io);
 
   for (const label of desired) {
@@ -363,11 +382,21 @@ export async function reconcileLabels(
       continue;
     }
     if (decision === 'update') {
+      if (writesUsed >= maxWrites) {
+        pending.push(label.name);
+        continue;
+      }
+      writesUsed += 1;
       await io.update(label.name, label);
       updated.push(label.name);
       continue;
     }
     if (decision === 'create') {
+      if (writesUsed >= maxWrites) {
+        pending.push(label.name);
+        continue;
+      }
+      writesUsed += 1;
       try {
         await io.create(label);
         created.push(label.name);
@@ -386,9 +415,10 @@ export async function reconcileLabels(
   }
 
   if (created.length > 0 || updated.length > 0) {
+    const skipped = new Set<string>([...conflicts, ...pending]);
     await readBackLabels(io, (rows) =>
-      desired.every((label) => conflicts.includes(label.name) || classifyLabelAction(rows, label) === 'keep')
+      desired.every((label) => skipped.has(label.name) || classifyLabelAction(rows, label) === 'keep')
     );
   }
-  return { created, updated, conflicts };
+  return { created, updated, conflicts, pending };
 }
