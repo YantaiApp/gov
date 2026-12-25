@@ -42,7 +42,7 @@
 - **PR 三阶段硬门禁**：
   1. 前置自动化审核必须全部完成：确定性检查 `yantai/governance` 对客观规则硬阻断；仓库自有 CI 必需检查（若已配置）必须通过；自动化与 AI 审查 `yantai/auto-review`（默认 `step-5`）完成并输出合法结构化中文报告即推进（策略 B），仅在未完成、超时或解析失败时阻断。
   2. 前置审核完成后打标 `needs-human-review` 并输出精确确认命令；活跃组织管理员发表未编辑评论 `/yantai approve <摘要>`（`Refs`）或 `/yantai approve-close <摘要>`（`Closes`），撤销使用 `/yantai revoke`（写入永久账本，删除评论无法恢复旧授权）。
-  3. 二次回读（TOCTOU）校验通过且 D1 熔断开关允许后，由 `yantai-gov-merger` 执行绑定 head SHA 的自动 Squash 合并并删除源分支。
+  3. 二次回读（TOCTOU）校验通过且 D1 熔断开关允许后，由 `yantai-merger` 执行绑定 head SHA 的自动 Squash 合并并删除源分支。
 - 未经所有者在当前对话中针对具体仓库和 PR 编号给出一次性明确授权，严禁 AI 代理代发审批评论或执行合并；严禁使用 `--admin`、`--auto` 以及任何常驻或间接授权。
 
 ## 新仓接入、补丁同步与例外

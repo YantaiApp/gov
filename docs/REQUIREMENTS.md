@@ -45,10 +45,10 @@
 
 | App 标识 | 职责范围 | 最小权限 | Webhook 订阅 |
 | --- | --- | --- | --- |
-| `yantai-gov-admin` | 对齐仓库设置与安全开关，管理 Rulesets、Issue、里程碑和标签，接收事件并产出必需检查 `yantai/governance` | 写：`administration`、`checks`、`issues`；读：`contents`、`pull_requests`、`members`、`metadata` | 开启：`repository`、`pull_request`、`issues`、`issue_comment`、`issue_dependencies`（不订阅 `check_run` 与 `check_suite`） |
-| `yantai-gov-writer` | 为空仓创建签名根提交，推送受管同步分支，创建或更新受管接入与补丁 PR | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
-| `yantai-gov-reviewer` | 执行自动化规则审核与 AI 审查，发表结构化中文 Review，产出必需检查 `yantai/auto-review` | 写：`checks`、`pull_requests`（仅评论与 Review）；读：`contents`、`issues`、`metadata` | 关闭 |
-| `yantai-gov-merger` | 仅在全部前置检查与人工确认通过且熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支 | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
+| `Yantai Admin`（`yantai-admin`） | 对齐仓库设置与安全开关，管理 Rulesets、Issue、里程碑和标签，接收事件并产出必需检查 `yantai/governance` | 写：`administration`、`checks`、`issues`；读：`contents`、`pull_requests`、`members`、`metadata` | 开启：`repository`、`pull_request`、`issues`、`issue_comment`、`issue_dependencies`（不订阅 `check_run` 与 `check_suite`） |
+| `Yantai Writer`（`yantai-writer`） | 为空仓创建签名根提交，推送受管同步分支，创建或更新受管接入与补丁 PR | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
+| `Yantai Reviewer`（`yantai-reviewer`） | 执行自动化规则审核与 AI 审查，发表结构化中文 Review，产出必需检查 `yantai/auto-review` | 写：`checks`、`pull_requests`（仅评论与 Review）；读：`contents`、`issues`、`metadata` | 关闭 |
+| `Yantai Merger`（`yantai-merger`） | 仅在全部前置检查与人工确认通过且熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支 | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
 
 可按需接入 `chatgpt-codex-connector`（基于 ChatGPT Plus 订阅）作为可选、非阻塞的第二参考审查，建议通过手动评论 `@codex review` 按需触发，不纳入必需检查门禁；治理白名单须将其识别为合法第三方 App，并在权限文档中记录其较宽写入权限的风险边界。
 
@@ -71,12 +71,12 @@
 ### 3.1 公开仓库基础属性与自动对齐项
 
 - 建仓前置条件：公开仓库（`visibility: public`）、非 fork、默认分支 `main`、强制 `hash_algorithm = sha256`（Worker 在任何写入前核验，非 SHA-256 立即拒绝），且空仓创建时不勾选自动初始化文件。
-- 由 `yantai-gov-admin` 自动对齐、写后有界回读并定期巡检修复的开关：允许 Squash 合并、禁止 merge commit 与 rebase 合并、关闭 GitHub 原生 `allow_auto_merge`（自动合并仅由 `yantai-gov-merger` 受控执行）、启用 `delete_branch_on_merge`、启用 `secret_scanning`、`secret_scanning_push_protection`、`dependabot_security_updates` 与 `private-vulnerability-reporting`，并对齐 Actions 只读与 SHA 锁定策略。
+- 由 `yantai-admin` 自动对齐、写后有界回读并定期巡检修复的开关：允许 Squash 合并、禁止 merge commit 与 rebase 合并、关闭 GitHub 原生 `allow_auto_merge`（自动合并仅由 `yantai-merger` 受控执行）、启用 `delete_branch_on_merge`、启用 `secret_scanning`、`secret_scanning_push_protection`、`dependabot_security_updates` 与 `private-vulnerability-reporting`，并对齐 Actions 只读与 SHA 锁定策略。
 
 ### 3.2 逐仓分支 Rulesets（均启用且无绕过主体）
 
 1. **`Yantai main baseline`**（匹配 `refs/heads/main`）：禁止删除、禁止强推、强制提交签名、强制线性历史、强制通过 PR 合入、推送新提交自动撤销过期审核、必需原生批准数为 0、强制解决全部审核讨论、仅允许 `squash` 合并。
-2. **`Yantai governance required checks`**（接入完成后激活，匹配 `refs/heads/main`）：开启严格状态检查，绑定 `yantai/governance`（对应 `yantai-gov-admin` App ID）与 `yantai/auto-review`（对应 `yantai-gov-reviewer` App ID）。
+2. **`Yantai governance required checks`**（接入完成后激活，匹配 `refs/heads/main`）：开启严格状态检查，绑定 `yantai/governance`（对应 `yantai-admin` App ID）与 `yantai/auto-review`（对应 `yantai-reviewer` App ID）。
 3. **`Yantai repository required checks`**（可选加严）：消费仓如需增加自有产品 CI 必需检查，须新建该独立 Ruleset 并为每项检查显式绑定正整数 `integration_id`，不得修改或替代前两套治理 Rulesets。
 
 ### 3.3 里程碑体系与蓝图冻结时机
@@ -112,20 +112,20 @@
 ### 5.2 PR 三阶段硬门禁状态机
 
 1. **阶段一：前置自动化审核（缺一不可）**
-   - `yantai/governance`（由 `yantai-gov-admin` 产出，对客观规则执行**硬阻断**）：校验公开 SHA-256 仓库、开放非草稿 PR、目标 `main`、全部提交有效签名、Conventional Commits 英文类型加中文摘要（白名单合法 GitHub App 豁免英文提交）、禁止所有 AI 工具署名（放行合法 GitHub App `[bot]`）、正文恰好一条独立主引用（其他位置与提交说明禁止关闭指令）、主 Issue 开放非空且属于五类原生类型、派生 `subtype:*` 与 `extends` 一致、原生 `blocked_by` 全部关闭、受管只读文件仅允许 `yantai-gov-writer[bot]` 修改、扩展区 JSON 符合 Schema，并执行有界分页（变更文件上限 300、提交上限 100、阻塞依赖上限 100、PR 评论上限 200，超限直接阻断）。
+   - `yantai/governance`（由 `yantai-admin` 产出，对客观规则执行**硬阻断**）：校验公开 SHA-256 仓库、开放非草稿 PR、目标 `main`、全部提交有效签名、Conventional Commits 英文类型加中文摘要（白名单合法 GitHub App 豁免英文提交）、禁止所有 AI 工具署名（放行合法 GitHub App `[bot]`）、正文恰好一条独立主引用（其他位置与提交说明禁止关闭指令）、主 Issue 开放非空且属于五类原生类型、派生 `subtype:*` 与 `extends` 一致、原生 `blocked_by` 全部关闭、受管只读文件仅允许 `yantai-writer[bot]` 修改、扩展区 JSON 符合 Schema，并执行有界分页（变更文件上限 300、提交上限 100、阻塞依赖上限 100、PR 评论上限 200，超限直接阻断）。
    - 仓库自有产品 CI 必需检查（若已配置）。
-   - `yantai/auto-review`（由 `yantai-gov-reviewer` 产出，默认 `step-5`）：严格依据 Diff、Issue、治理规则和证据诚实度生成结构化中文 JSON 报告并发表 PR Review。**采用策略 B**：只要审查运行完成并成功输出合法结构化中文报告即判通过并推给人工裁决；仅在未完成、超时或输出无法解析时阻断进入阶段二。
+   - `yantai/auto-review`（由 `yantai-reviewer` 产出，默认 `step-5`）：严格依据 Diff、Issue、治理规则和证据诚实度生成结构化中文 JSON 报告并发表 PR Review。**采用策略 B**：只要审查运行完成并成功输出合法结构化中文报告即判通过并推给人工裁决；仅在未完成、超时或输出无法解析时阻断进入阶段二。
 2. **阶段二：推送人工确认**
    - 自动打标 `needs-human-review`，汇总自动化规则检查与 AI 审查报告。
    - 计算 SHA-256 绑定摘要（绑定仓库 ID、Issue、PR、Base/Head SHA、协议版本、Issue 摘要、自动审核报告摘要和 `Refs`/`Closes` 模式），并在检查摘要中打印精确命令：中间 PR 使用 `/yantai approve <摘要>`，最终交付 PR 使用 `/yantai approve-close <摘要>`，撤销使用 `/yantai revoke`。
 3. **阶段三：人工确认后受控自动 Squash 合并**
    - 活跃组织管理员发表未编辑的确认评论，且评论时间严格晚于 D1 `revocations` 中记录的最大撤销时间。
    - `yantai/governance` 执行 TOCTOU 二次全量回读校验（PR、Issue、评论、Ruleset 和撤销账本均未发生变化）后变为通过状态。
-   - `yantai-gov-merger` 确认全部必需检查通过且 D1 熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支。
+   - `yantai-merger` 确认全部必需检查通过且 D1 熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支。
 
 ### 5.3 新仓全自动 M0 接入与消费仓 `M0.x` 补丁同步
 
-- **全新空仓首次 M0 接入**：收到公开 SHA-256 空仓的 `repository.created` 事件后，自动完成命名与格式校验、对齐仓库设置/安全开关/默认标签、创建 `M0 Yantai治理能力建设` 与中文接入 Task、由 `yantai-gov-writer` 创建签名根提交与受管骨架 PR、创建 `Yantai main baseline`、由 `yantai-gov-merger` 在严格核验空仓单根提交与受管文件树后自动 Squash 合并初始 PR，最后由 `yantai-gov-admin` 激活 `Yantai governance required checks` 并关闭接入 Task 与 `M0`。
+- **全新空仓首次 M0 接入**：收到公开 SHA-256 空仓的 `repository.created` 事件后，自动完成命名与格式校验、对齐仓库设置/安全开关/默认标签、创建 `M0 Yantai治理能力建设` 与中文接入 Task、由 `yantai-writer` 创建签名根提交与受管骨架 PR、创建 `Yantai main baseline`、由 `yantai-merger` 在严格核验空仓单根提交与受管文件树后自动 Squash 合并初始 PR，最后由 `yantai-admin` 激活 `Yantai governance required checks` 并关闭接入 Task 与 `M0`。
 - **已有消费仓 `M0.x` 补丁同步**：出于安全隔离（避免同 Worker 凭据异常时静默向全组织消费仓主线注入恶意本地钩子，论证见 [DECISIONS.md](DECISIONS.md)），所有面向已有消费仓的 `M0.x` 补丁同步 PR 必须走与业务 PR 相同的三阶段流程（自动审核 → 人工确认 → 自动合并），合并回读无漂移后再自动关闭补丁 Issue 与 `M0.x` 里程碑。
 
 ### 5.4 本地极简钩子（`.github/gov/hooks/`）

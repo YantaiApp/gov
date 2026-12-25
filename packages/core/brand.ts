@@ -28,11 +28,17 @@ export const BRAND = Object.freeze({
   defaultLocale: 'zh-CN',
   reservedDocLocales: Object.freeze(['en'] as const),
   englishCommitExemptBots: Object.freeze(['dependabot[bot]'] as const),
+  appNames: Object.freeze({
+    admin: 'Yantai Admin',
+    writer: 'Yantai Writer',
+    reviewer: 'Yantai Reviewer',
+    merger: 'Yantai Merger',
+  }),
   appSlugs: Object.freeze({
-    admin: 'yantai-gov-admin',
-    writer: 'yantai-gov-writer',
-    reviewer: 'yantai-gov-reviewer',
-    merger: 'yantai-gov-merger',
+    admin: 'yantai-admin',
+    writer: 'yantai-writer',
+    reviewer: 'yantai-reviewer',
+    merger: 'yantai-merger',
   }),
   nativeIssueTypes: Object.freeze(['Task', 'Bug', 'Feature', 'Design', 'Spike'] as const),
   paginationLimits: Object.freeze({

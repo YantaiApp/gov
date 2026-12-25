@@ -230,9 +230,9 @@ test('AI 署名检测拦截变形绕过并放行合法 GitHub App 机器人', ()
   );
   assert.equal(
     detectAiAttribution({
-      authorName: 'yantai-gov-writer[bot]',
-      authorEmail: '12345+yantai-gov-writer[bot]@users.noreply.github.com',
-      authorLogin: 'yantai-gov-writer[bot]',
+      authorName: 'yantai-writer[bot]',
+      authorEmail: '12345+yantai-writer[bot]@users.noreply.github.com',
+      authorLogin: 'yantai-writer[bot]',
       text: 'chore(gov): 同步受管治理基线',
     }).length,
     0
