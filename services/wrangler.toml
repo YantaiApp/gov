@@ -1,0 +1,34 @@
+# YantaiApp 组织治理 Cloudflare Worker 配置
+# 路由在 Cloudflare Dashboard 托管（https://cfworker-yantaiapp.ipzz.net/gov/governance/*），不在本文件声明 routes。
+name = "yantai-governance"
+main = "index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+[triggers]
+# 每 15 分钟巡检开放 PR；每 6 小时巡检仓库配置与规则集漂移。
+crons = ["*/15 * * * *", "0 */6 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "yantai-governance"
+# M2 部署创建 D1 数据库后填写实际 UUID。
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[[queues.producers]]
+binding = "GOVERNANCE_QUEUE"
+queue = "yantai-governance-events"
+
+[[queues.consumers]]
+queue = "yantai-governance-events"
+max_batch_size = 1
+max_concurrency = 1
+max_retries = 3
+dead_letter_queue = "yantai-governance-dlq"
+
+[vars]
+ORG_NAME = "YantaiApp"
+AI_PROVIDER = "stepfun"
+AI_PROTOCOL = "openai"
+AI_MODEL = "step-5"
+AI_TIMEOUT_MS = "60000"
