@@ -21,9 +21,11 @@ import {
 } from '../packages/core/index.ts';
 import {
   evaluateGovernance,
+  formatCheckRunActionId,
   parseApprovalComment,
   runAutoReview,
   type AiReviewEnv,
+  type ButtonApprovalInput,
   type GovernanceEvaluation,
 } from '../packages/checks/index.ts';
 import {
@@ -72,7 +74,7 @@ export type PrProcessResult = Readonly<{
   reason?: string;
 }>;
 
-const NEEDS_HUMAN_LABEL = 'needs-human-review';
+const AWAITING_APPROVAL_LABEL = BRAND.labelAwaitingApproval;
 const SYNC_CMD_RE = /^\/yantai\s+sync$/;
 const M0_PATCH_RE = /^M0\.(\d+)\b/;
 
@@ -384,7 +386,8 @@ async function ensureAutoReviewCompleted(
 export async function processPullRequest(
   ctx: OrchestratorContext,
   repoName: string,
-  prNumber: number
+  prNumber: number,
+  buttonApproval?: ButtonApprovalInput
 ): Promise<PrProcessResult> {
   const repo = await ctx.gh.getRepo(repoName);
   const check = isCompliantPublicRepo(repo, true);
@@ -406,6 +409,7 @@ export async function processPullRequest(
       adminAppId: ctx.adminAppId,
       reviewerAppId: ctx.reviewerAppId,
       enforceGovChecksRuleset: !isGovernanceSpecialRepo(repo.name),
+      buttonApproval,
     },
     {
       getRulesets: (r) => ctx.gh.getRulesets(r),
@@ -434,7 +438,7 @@ export async function processPullRequest(
       ? [`全部检查与人工确认已通过（审批人：${evaluation.approverLogin ?? '未知'}）。`]
       : evaluation.status === 'awaiting-human'
         ? [
-            '前置自动化与 AI 审查已全部完成，请活跃组织管理员发表未编辑评论确认：',
+            '前置自动化与 AI 审查已全部完成。请点击本页上方操作按钮直接放行，或在 PR 评论末行附带备用指令（可在上方填写中文备注）：',
             `\`${evaluation.expectedCommand}\``,
             ...evaluation.violations.map((v) => `- ${v.message}`),
           ]
@@ -442,6 +446,19 @@ export async function processPullRequest(
             `检查未通过（阶段：${evaluation.stage}）：`,
             ...evaluation.violations.map((v) => `- [${v.code}] ${v.message}`),
           ];
+
+  const checkActions =
+    conclusion === 'action_required' && evaluation.issueRef && evaluation.acceptanceDigest
+      ? [
+          {
+            label: evaluation.issueRef.closesIssue ? '批准并合并' : '批准暂不关单',
+            description: evaluation.issueRef.closesIssue
+              ? '确认审查结果并受控合并且关闭关联单'
+              : '确认审查结果并受控合并（暂不关单）',
+            identifier: formatCheckRunActionId(evaluation.issueRef.closesIssue, evaluation.acceptanceDigest),
+          },
+        ]
+      : undefined;
 
   await ctx.gh.publishCheckRun('admin', repoName, {
     name: BRAND.checkGovernance,
@@ -452,15 +469,16 @@ export async function processPullRequest(
       conclusion === 'success'
         ? '治理检查与人工确认已通过'
         : conclusion === 'action_required'
-          ? '待人工确认'
+          ? '待管理员批准合并'
           : '治理检查阻断',
     summary: summaryLines.join('\n'),
+    actions: checkActions,
   });
 
   const shouldHaveLabel = evaluation.readyForHuman && !evaluation.approved;
-  const hasLabel = pr.labels.includes(NEEDS_HUMAN_LABEL);
+  const hasLabel = pr.labels.includes(AWAITING_APPROVAL_LABEL);
   if (shouldHaveLabel !== hasLabel) {
-    await ctx.gh.syncLabelOnPr(repoName, prNumber, NEEDS_HUMAN_LABEL, shouldHaveLabel);
+    await ctx.gh.syncLabelOnPr(repoName, prNumber, AWAITING_APPROVAL_LABEL, shouldHaveLabel);
   }
 
   if (!reviewState.ok && evaluation.status !== 'approved') {
@@ -569,6 +587,35 @@ export async function handleQueueEvent(
       return `comment:${parsedApproval.kind}:${res.action}`;
     }
     return 'comment:ignored';
+  }
+
+  if (
+    payload.event === 'check_run' &&
+    payload.action === 'requested_action' &&
+    payload.actionActor &&
+    payload.actionIdentifier &&
+    payload.checkRunHeadSha
+  ) {
+    const isAdmin = await ctx.gh.isActiveOrgAdmin(payload.actionActor);
+    if (!isAdmin) {
+      return 'check-run:unauthorized';
+    }
+    let prNumber = payload.prNumber;
+    if (!prNumber) {
+      const openPrs = await ctx.gh.listOpenPullRequests(payload.repository);
+      const matched = openPrs.find((p) => !p.draft && p.headSha === payload.checkRunHeadSha);
+      prNumber = matched?.number;
+    }
+    if (!prNumber) {
+      return 'check-run:no-pr';
+    }
+    const res = await processPullRequest(ctx, payload.repository, prNumber, {
+      actorLogin: payload.actionActor,
+      actionIdentifier: payload.actionIdentifier,
+      headSha: payload.checkRunHeadSha,
+      timestamp: payload.receivedAt,
+    });
+    return `check-run:${res.action}`;
   }
 
   return 'event:ignored';

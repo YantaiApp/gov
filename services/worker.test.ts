@@ -17,6 +17,7 @@ import {
   computeAcceptanceDigest,
   computeIssueDigest,
   formatAutoReviewDigestMarker,
+  formatCheckRunActionId,
   type CheckRunSnapshot,
   type IssueSnapshot,
   type PrCommentEntry,
@@ -1345,4 +1346,187 @@ test('受控合并后 Closes 显式关单且仅关闭 M0.x 补丁里程碑，不
   });
   await flakyWorker.queue({ messages: [{ body: evFlaky, ack: () => {}, retry: () => {} }] }, env);
   assert.ok(fake.actions.includes(`issue:close:yantai-close-test#${flakyIssue.number}`));
+});
+
+test('check_run 边缘过滤零写入与原生按钮端到端审批合并关单', async () => {
+  const { db } = createSqliteD1();
+  await setAutomationControl(db, {
+    controlKey: 'auto_merge_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T10:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '测试按钮审批',
+  });
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-btn');
+  fake.rulesets.set('yantai-btn', [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/yantai-btn` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/yantai-btn` },
+  ]);
+  const issue = await fake.gh.createIssue('yantai-btn', {
+    title: '按钮审批测试',
+    body: '验证按钮审批与 awaiting-approval 标签。',
+    type: 'Task',
+    labels: ['governance'],
+  });
+  const btnHead = 'f'.repeat(64);
+  const autoDigest = sha256Hex('btn-auto');
+  fake.checkRuns.set(`yantai-btn@${btnHead}`, [
+    {
+      name: BRAND.checkAutoReview,
+      status: 'completed',
+      conclusion: 'success',
+      appId: REVIEWER_APP_ID,
+      completedAt: '2026-12-25T10:00:00Z',
+      outputSummary: formatAutoReviewDigestMarker(autoDigest),
+      outputText: null,
+    },
+  ]);
+  fake.prs.set('yantai-btn', [
+    {
+      number: 30,
+      state: 'open',
+      draft: false,
+      title: 'feat(ux): 按钮审批',
+      body: `改动说明。\n\nCloses #${issue.number}\n`,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'feat/30-btn',
+      headSha: btnHead,
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+  fake.prFiles.set('yantai-btn#30', [{ filename: 'src/btn.ts', status: 'added' }]);
+  fake.prCommits.set('yantai-btn#30', [
+    { sha: '5'.repeat(40), message: 'feat(ux): 按钮审批', verified: true, authorLogin: 'alice' },
+  ]);
+
+  const queued: unknown[] = [];
+  const publishedActions: Array<readonly Readonly<{ label: string; description: string; identifier: string }>[] | undefined> = [];
+  const capturingGh: GitHubGateway = {
+    ...fake.gh,
+    publishCheckRun: async (role, name, input) => {
+      if (input.name === BRAND.checkGovernance) {
+        publishedActions.push(input.actions);
+      }
+      await fake.gh.publishCheckRun(role, name, input);
+    },
+  };
+  const env = makeEnv(db, queued);
+  const worker = createGovernanceWorker({
+    ghFactory: () => capturingGh,
+    fetchImpl: makeAiOkFetch(),
+    now: () => '2026-12-25T10:10:00Z',
+  });
+
+  // 1. 非 requested_action 的 check_run 在 HTTP 入口直接忽略：零入队、零 D1 写入。
+  for (const act of ['created', 'completed']) {
+    const rawBody = JSON.stringify({
+      action: act,
+      repository: { id: repo.id, name: 'yantai-btn' },
+      check_run: { head_sha: btnHead, pull_requests: [{ number: 30 }] },
+      sender: { login: 'github-actions[bot]' },
+    });
+    const sig = 'sha256=' + (await computeHmacSha256Hex(WEBHOOK_SECRET, new TextEncoder().encode(rawBody)));
+    const resp = await worker.fetch(
+      new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/github`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': 'check_run',
+          'x-github-delivery': `d-cr-ignore-${act}`,
+          'x-hub-signature-256': sig,
+        },
+        body: rawBody,
+      }),
+      env
+    );
+    assert.equal(resp.status, 200);
+    assert.deepEqual(await resp.json(), { ok: true, ignored: true });
+  }
+  assert.equal(queued.length, 0);
+
+  // 2. PR opened 发布 awaiting-approval 标签与原生「批准并合并」按钮。
+  const evOpen = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-btn-open',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-btn',
+    repositoryId: repo.id,
+    prNumber: 30,
+    receivedAt: '2026-12-25T10:05:00Z',
+  });
+  await worker.queue({ messages: [{ body: evOpen, ack: () => {}, retry: () => {} }] }, env);
+  assert.ok(fake.actions.includes(`label:yantai-btn#30:+${BRAND.labelAwaitingApproval}`));
+  const lastActions = publishedActions[publishedActions.length - 1];
+  assert.equal(lastActions?.[0]?.label, '批准并合并');
+
+  const issueSnap = fake.issueDetails.get(`yantai-btn#${issue.number}`)!;
+  const digest = computeAcceptanceDigest({
+    repositoryId: repo.id,
+    issueRepositoryId: issueSnap.repositoryId,
+    issueNumber: issue.number,
+    prNumber: 30,
+    baseSha: BASE_SHA,
+    headSha: btnHead,
+    issueDigest: computeIssueDigest({
+      title: issueSnap.title,
+      body: issueSnap.body,
+      state: 'open',
+      type: issueSnap.type,
+      labels: issueSnap.labels,
+    }),
+    autoReviewDigest: autoDigest,
+    closesIssue: true,
+  });
+  const actionId = formatCheckRunActionId(true, digest);
+  assert.equal(lastActions?.[0]?.identifier, actionId);
+
+  // 3. 非管理员点击按钮：零合并、零关单。
+  const evBadBtn = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-btn-bad',
+    event: 'check_run',
+    action: 'requested_action',
+    repository: 'yantai-btn',
+    repositoryId: repo.id,
+    prNumber: 30,
+    actionActor: 'outsider',
+    actionIdentifier: actionId,
+    checkRunHeadSha: btnHead,
+    receivedAt: '2026-12-25T10:08:00Z',
+  });
+  await worker.queue({ messages: [{ body: evBadBtn, ack: () => {}, retry: () => {} }] }, env);
+  assert.equal(fake.mergedShas.length, 0);
+
+  // 4. 管理员点击按钮：通过 HTTP -> Queue -> TOCTOU -> 合并 -> 删分支 -> 移除标签 -> 自动关闭 Issue。
+  const btnPayload = JSON.stringify({
+    action: 'requested_action',
+    repository: { id: repo.id, name: 'yantai-btn' },
+    check_run: { head_sha: btnHead, pull_requests: [{ number: 30 }] },
+    requested_action: { identifier: actionId },
+    sender: { login: 'janssenkm' },
+  });
+  const btnSig = 'sha256=' + (await computeHmacSha256Hex(WEBHOOK_SECRET, new TextEncoder().encode(btnPayload)));
+  const btnResp = await worker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/github`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'check_run',
+        'x-github-delivery': 'd-btn-ok',
+        'x-hub-signature-256': btnSig,
+      },
+      body: btnPayload,
+    }),
+    env
+  );
+  assert.equal(btnResp.status, 202);
+  assert.equal(queued.length, 1);
+
+  await worker.queue({ messages: [{ body: queued[0], ack: () => {}, retry: () => {} }] }, env);
+  assert.deepEqual(fake.mergedShas, [`yantai-btn#30@${btnHead}`]);
+  assert.ok(fake.actions.includes(`label:yantai-btn#30:-${BRAND.labelAwaitingApproval}`));
+  assert.ok(fake.actions.includes('delete-branch:yantai-btn:feat/30-btn'));
+  assert.ok(fake.actions.includes(`issue:close:yantai-btn#${issue.number}`));
 });

@@ -131,6 +131,9 @@ export type QueueEventPayload = Readonly<{
   commentCreatedAt?: string;
   commentUpdatedAt?: string;
   isPullRequestComment?: boolean;
+  actionIdentifier?: string;
+  actionActor?: string;
+  checkRunHeadSha?: string;
   receivedAt: string;
 }>;
 
@@ -154,6 +157,9 @@ function canonicalQueueBytes(payload: QueueEventPayload): Uint8Array<ArrayBuffer
     commentCreatedAt: payload.commentCreatedAt ?? null,
     commentUpdatedAt: payload.commentUpdatedAt ?? null,
     isPullRequestComment: payload.isPullRequestComment ?? false,
+    actionIdentifier: payload.actionIdentifier ?? null,
+    actionActor: payload.actionActor ?? null,
+    checkRunHeadSha: payload.checkRunHeadSha ?? null,
     receivedAt: payload.receivedAt,
   });
   return new TextEncoder().encode(canonical);
