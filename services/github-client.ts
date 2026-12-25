@@ -232,6 +232,10 @@ function classifyObjectFormatFromSha(sha: string | null | undefined): string {
   return 'unknown';
 }
 
+function normalizeGitHubErrorMessage(message: string): string {
+  return message.trim().toLowerCase().replace(/\.+$/, '');
+}
+
 async function readGitHubErrorMessage(res: Response): Promise<string> {
   try {
     const text = await res.text();
@@ -337,11 +341,11 @@ export function createGitHubGateway(
     if (init.allow404 && res.status === 404) return null as T;
     if (init.allowEmpty409 && res.status === 409) {
       const message = await readGitHubErrorMessage(res);
-      if (message.toLowerCase().includes('git repository is empty')) return null as T;
+      if (normalizeGitHubErrorMessage(message) === 'git repository is empty') return null as T;
     }
     if (init.allowMissingRef422 && res.status === 422) {
       const message = await readGitHubErrorMessage(res);
-      if (message.toLowerCase().includes('reference does not exist')) return null as T;
+      if (normalizeGitHubErrorMessage(message) === 'reference does not exist') return null as T;
     }
     if (!res.ok) {
       throw new Error(`GitHub API ${init.method ?? 'GET'} ${path} 失败（HTTP ${res.status}）`);

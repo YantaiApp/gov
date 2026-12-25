@@ -1,12 +1,12 @@
 # YantaiApp 组织与仓库治理需求规格说明书（v1.0）
 
-> 状态说明：本文为 M0 底座阶段定稿的需求规格，尚未进入 M1 代码实现与 M2 云端部署。文中标注的云端配置、自动化流程和本地钩子均属于目标需求，不代表已经上线或通过实测。
+> 状态说明：本文为 `YantaiApp` 治理需求规格说明书。M0 规范底座、M1 核心代码与离线反向测试、M2 云端四 App 部署与 `yantai-test` 端到端实测均已落地验证；线上真实资源 ID 与实测终态以 [OPERATIONS.md](OPERATIONS.md) 为准。
 
 ## 1. 建设目标与命名约定
 
 ### 1.1 建设目标
 
-面向 Windows、macOS 和 Linux 多设备协作以及 AI 深度参与的研发场景，建设一套以 GitHub 与 Cloudflare 为运行底座的组织级治理体系，核心流程为“Issue 驱动、前置自动化与 AI 审查、人工确认后受控自动合并、消费仓自包含”。全部治理裁决在远端强制执行，本地仅保留极简、零依赖的防误操作钩子。
+面向 Windows、macOS 和 Linux 多设备协作以及 AI 深度参与的研发场景，建设一套以 GitHub 与 Cloudflare 为运行底座的组织级治理体系，核心流程为“Issue 驱动、前置自动化与本地独立审查、人工确认后受控自动合并、消费仓自包含”。全部治理裁决在远端强制执行，本地仅保留极简、零依赖的防误操作钩子。
 
 ### 1.2 组织标识与集中配置约定
 
@@ -25,7 +25,7 @@
 
 ### 1.4 语言与表达总则
 
-全部文档、Issue 标题与正文、PR 标题与正文、提交摘要（Conventional Commits 英文类型前缀配中文摘要）、自动化审核报告、AI 审查意见、检查摘要与告警通知统一使用中文。所有中文表述必须为自然、准确的完整句子，不写电报体，不自造词语，也不从其他行业搬用偏门词汇；能用一句话说清楚的内容不拆成两句。
+全部文档、Issue 标题与正文、PR 标题与正文、提交摘要（Conventional Commits 英文类型前缀配中文摘要）、自动化审核报告、本地独立审查意见、检查摘要与告警通知统一使用中文。所有中文表述必须为自然、准确的完整句子，不写电报体，不自造词语，也不从其他行业搬用偏门词汇；能用一句话说清楚的内容不拆成两句。
 
 - **白名单机器人英文豁免**：`dependabot[bot]` 等白名单内的合法 GitHub App 豁免提交摘要与 PR 标题须含中文的限制，避免自动依赖更新被误拦。
 - **多语言文档预留规范**：语言代码统一采用标准 BCP 47 格式（简体中文 `zh-CN`，英文 `en`）。GitHub 根入口文件（`README.md`、`CONTRIBUTING.md`、`SECURITY.md` 等）默认中文不加后缀，预留 `*.en.md`（如 `README.en.md`）并在顶部互链；`docs/` 下默认直放简体中文，未来新增语言时按语言代码建子目录（如 `docs/en/`）镜像同名文件；治理受管核心文件（`AGENTS.md`、`.github/gov/`）仅保留单一权威中文版，不做双语并行维护。
@@ -47,7 +47,7 @@
 | --- | --- | --- | --- |
 | `Yantai Admin`（`yantai-admin`） | 对齐仓库设置与安全开关，管理 Rulesets、Issue、里程碑和标签，接收事件并产出必需检查 `yantai/governance` | 写：`administration`、`checks`、`issues`、`pull_requests`（仅标签与状态维护）；读：`contents`、`members`、`metadata` | 开启：`repository`、`pull_request`、`issues`、`issue_comment`、`issue_dependencies`、`check_run`（仅处理按钮 `requested_action`，其余在入口直接丢弃；不订阅 `check_suite`） |
 | `Yantai Writer`（`yantai-writer`） | 为空仓创建签名根提交，推送受管同步分支，创建或更新受管接入与补丁 PR | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
-| `Yantai Reviewer`（`yantai-reviewer`） | 执行自动化规则审核与 AI 审查，发表结构化中文 Review，产出必需检查 `yantai/auto-review` | 写：`checks`、`pull_requests`（仅评论与 Review）；读：`contents`、`issues`、`metadata` | 关闭 |
+| `Yantai Reviewer`（`yantai-reviewer`） | 校验本地独立审查的 Ed25519 签名提交，发表结构化中文 Review，产出必需检查 `yantai/auto-review` | 写：`checks`、`pull_requests`（仅评论与 Review）；读：`contents`、`issues`、`metadata` | 关闭 |
 | `Yantai Merger`（`yantai-merger`） | 仅在全部前置检查与人工确认通过且熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支 | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
 
 可按需接入 `chatgpt-codex-connector`（基于 ChatGPT Plus 订阅）作为可选、非阻塞的第二参考审查，建议通过手动评论 `@codex review` 按需触发，不纳入必需检查门禁；治理白名单须将其识别为合法第三方 App，并在权限文档中记录其较宽写入权限的风险边界。

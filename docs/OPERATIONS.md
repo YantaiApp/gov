@@ -1,21 +1,40 @@
 # 接入、部署、热切换与故障恢复手册
 
-> 当前状态：本文为 **M0 规划态操作手册**。云端部署、四个 GitHub App 的实际 ID 与实测终态将在 M2 部署验证完成后回填，本文当前不代表线上服务已经就绪。
+> 当前状态：本文为 **M2 云端实测收官版操作手册**。四个私有 GitHub App、Cloudflare Worker/D1/Queues、Ed25519 本地审查门禁、`YantaiApp/yantai-test` 端到端演练（含删仓 HTTP `404` 核验）以及双治理仓 `Yantai governance required checks` 规则集均已完成部署与实测验证。
 
 ## 1. 整体架构概览
 
-- **组织信息**：GitHub 组织 `YantaiApp`（已创建，数字 ID `373424930`，Free 计划）。
-- **四个私有 GitHub App**（均全仓安装至 `YantaiApp`）：`Yantai Admin` / `yantai-admin`（配置、规则集、Issue/里程碑/标签、Webhook、`yantai/governance`）、`Yantai Writer` / `yantai-writer`（根提交与受管 PR）、`Yantai Reviewer` / `yantai-reviewer`（本地独立审查结论发布、`yantai/auto-review`）、`Yantai Merger` / `yantai-merger`（受控自动 Squash 合并）。
-- **Cloudflare 运行底座**：本组织 Worker 路由为 `https://cfworker-yantaiapp.ipzz.net/gov/governance/*`（入口 `/github`，关闭 `workers_dev`），配套 D1 数据库、主/死信 Queues 与 Cron 定时巡检（每 15 分钟扫 PR，每 6 小时扫配置）。
-- **本地独立审查**：Worker 不再调用任何远程大模型 API；`chatgpt-codex-connector` 仅作非阻塞辅助参考，正式 `yantai/auto-review` 由本地独立只读 `review` Sub-Agent 通过 `scripts/submit-review.ts` 使用 Ed25519 私钥签名提交明确「通过 / 不通过」结论，Worker 仅存公钥 `REVIEW_VERIFIER_PUBLIC_KEY`。
+- **组织信息**：GitHub 组织 `YantaiApp`（已创建，数字 ID `373424930`，Free 计划，owner `janssenkm`）。
+- **四个私有 GitHub App**（均全仓安装 `All repositories` 至 `YantaiApp`）：
 
-## 2. M2 云端部署清单（待执行）
+| App 名称（Slug） | App ID | Installation ID | 最小权限 | Webhook 订阅 |
+| --- | --- | --- | --- | --- |
+| `Yantai Admin`（`yantai-admin`） | `6390628` | `197308740` | 写：`administration`、`checks`、`issues`、`pull_requests`；读：`contents`、`members`、`metadata` | `check_run`、`issues`、`issue_comment`、`issue_dependencies`、`pull_request`、`repository` |
+| `Yantai Writer`（`yantai-writer`） | `6390664` | `197309576` | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
+| `Yantai Reviewer`（`yantai-reviewer`） | `6390669` | `197309869` | 写：`checks`、`pull_requests`；读：`contents`、`issues`、`metadata` | 关闭 |
+| `Yantai Merger`（`yantai-merger`） | `6390679` | `197310196` | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
 
-1. 在 GitHub 组织 `YantaiApp`（数字 ID `373424930`）中创建四个私有 App，按 [REQUIREMENTS.md](REQUIREMENTS.md) 第 2.2 节授予最小权限；仅 `yantai-admin` 开启 Webhook（指向 `https://cfworker-yantaiapp.ipzz.net/gov/governance/github`，`application/json`，开启 SSL 验证）。
-2. 在 Cloudflare 创建主队列、死信队列与 D1 数据库并执行 `services/schema.sql`（M1 产出）。
-3. 将四个 App 的 PKCS#8 私钥及 Webhook/队列秘密仅通过 `wrangler secret put` 写入 Cloudflare Workers Secrets（包括 `ADMIN_KEY`、`WRITER_KEY`、`REVIEWER_KEY`、`MERGER_KEY`、`WEBHOOK_SECRET`、`QUEUE_SECRET`），并在 `services/wrangler.toml` 配置 `REVIEW_VERIFIER_PUBLIC_KEY`（Ed25519 SPKI 公钥；对应私钥仅存本机 `~/.config/yantai-gov/keys/review-verifier.pkcs8.pem`，权限 `0600`），严禁将私钥写入仓库或日志。
-4. 在 `ipzz.net` Zone 配置橙云占位 DNS 与 Dashboard 托管的 Workers Route，不在 `wrangler.toml` 中托管路由。
-5. 使用隔离临时演练仓 `YantaiApp/yantai-test`（公开、非 fork、SHA-256、默认分支 `main`，本地 `yantai-test.git`，零例外遵守消费仓命名规则）验收 `repository.created` 全自动 `M0` 接入、三阶段 PR、`M0.1` 补丁同步与漂移巡检告警修复；验收完成后在关联 Issue 留存脱敏记录，立即删除远端 `YantaiApp/yantai-test` 并核验 GitHub API 返回 `404`，同时清理本地临时克隆目录。
+- **非阻塞辅助审查 App**：`chatgpt-codex-connector`（App ID `1144995`，已全仓安装，仅作非阻塞参考，不纳入必需检查门禁）。
+- **Cloudflare 运行底座**（账号 `YS`）：
+  - Worker：`yantai-governance`（`workers_dev = false`，`compatibility_flags = ["fetch_redirect_error"]`），Dashboard 托管路由 `https://cfworker-yantaiapp.ipzz.net/gov/governance/*`（Webhook 入口 `/github`，审查提交入口 `/review-submit`）。
+  - Cron 触发器：`*/15 * * * *`（开放 PR 补扫）、`0 */6 * * *`（配置漂移巡检与 30 天终态 `deliveries` 滚动清理）。
+  - D1 数据库：`yantai-governance`（`database_id`: `2a66855d-34cd-4c3b-b731-837516672f6e`，APAC），`services/schema.sql` 已应用，`onboarding_enabled=1`、`auto_merge_enabled=1`、`cron_enabled=1` 均已启用。
+  - Queues：主队列 `yantai-governance-events`（`max_batch_size=1`、`max_concurrency=1`、`max_retries=5`）与死信队列 `yantai-governance-dlq`。
+  - Workers Secrets（仅列名称，共 6 项，严禁读取或回显）：`ADMIN_KEY`、`WRITER_KEY`、`REVIEWER_KEY`、`MERGER_KEY`、`WEBHOOK_SECRET`、`QUEUE_SECRET`（旧远程模型密钥 `AI_API_KEY` 与 `AI_FALLBACK_API_KEY` 已永久删除）。
+  - 非密环境变量 `REVIEW_VERIFIER_PUBLIC_KEY`（Ed25519 SPKI 公钥）：`MCowBQYDK2VwAyEA7QOoHgfeLutZ3esFrcRm967N2Jj6WptMnDUHqZriJg4=`。
+- **本地独立审查**：Worker 不再调用任何远程大模型 API；`chatgpt-codex-connector` 仅作非阻塞辅助参考，正式 `yantai/auto-review` 由本地独立只读审查 Sub-Agent 通过 `scripts/submit-review.ts` 使用 Ed25519 私钥签名提交明确「通过 / 不通过」结论，Worker 仅存公钥 `REVIEW_VERIFIER_PUBLIC_KEY`。
+
+## 2. M2 云端部署与实测终态（已完成）
+
+1. 已在 GitHub 组织 `YantaiApp`（数字 ID `373424930`）中创建四个私有 App，按 [REQUIREMENTS.md](REQUIREMENTS.md) 第 2.2 节授予最小权限；仅 `yantai-admin` 开启 Webhook（指向 `https://cfworker-yantaiapp.ipzz.net/gov/governance/github`，`application/json`，开启 SSL 验证与密钥验签）。
+2. 已在 Cloudflare 创建主队列 `yantai-governance-events`、死信队列 `yantai-governance-dlq` 与 D1 数据库 `yantai-governance` 并执行 `services/schema.sql`。
+3. 四个 App 的 PKCS#8 私钥及 Webhook/队列秘密仅通过 `wrangler secret put` 写入 Cloudflare Workers Secrets（`ADMIN_KEY`、`WRITER_KEY`、`REVIEWER_KEY`、`MERGER_KEY`、`WEBHOOK_SECRET`、`QUEUE_SECRET`），`services/wrangler.toml` 仅保存非密 `REVIEW_VERIFIER_PUBLIC_KEY`（对应私钥仅存本机 `~/.config/yantai-gov/keys/review-verifier.pkcs8.pem`，权限 `0600`），严禁将私钥写入仓库或日志。
+4. 已在 `ipzz.net` Zone 配置橙云占位 DNS（`AAAA cfworker-yantaiapp -> 100::`）与 Dashboard 托管的 Workers Route，不在 `wrangler.toml` 中托管路由。
+5. **双治理仓必需检查 Ruleset 已激活（无绕过主体）**：
+   - `YantaiApp/gov`：`Yantai governance required checks`（Ruleset ID `30509787`，`enforcement: active`，`bypass_actors: []`，`refs/heads/main`，严格状态检查，绑定 `yantai/governance` -> `6390628` 与 `yantai/auto-review` -> `6390669`）。
+   - `YantaiApp/.github`：`Yantai governance required checks`（Ruleset ID `30509790`，配置同上）。
+   - 双仓 `awaiting-approval` 标签均已对齐为 `#5319e7` / `[Yantai] 前置自动化与本地独立审查已通过，待管理员批准合并`。
+6. **隔离临时演练仓 `YantaiApp/yantai-test` 验收与清理已完成**：已完成 `repository.created` 全自动 `M0` 接入、本地 `doctor.ts` 诊断与 4 项反向拦截、Ed25519 本地审查正反例（`request_changes` 阻断 / `approve` 推进 `awaiting-approval`）、管理员授权 `/yantai approve-close` 自动 Squash 合并与显式关单，完整脱敏记录见 [Issue #20 归档评论](https://github.com/YantaiApp/gov/issues/20#issuecomment-8072621199)。验收后已删除远端 `YantaiApp/yantai-test` 并核验 `GET /repos/YantaiApp/yantai-test` 返回 HTTP `404`，本地 `/tmp/yantai-test-drill` 已清理。`M0.1` 补丁同步与 6 小时配置漂移巡检告警演练归入 M3 推进。
 
 ## 3. 本地独立审查与 Ed25519 签名提交
 
@@ -72,4 +91,4 @@ gh pr comment <pr号> -R YantaiApp/<repo> --body "/yantai revoke"
 - **Webhook 丢事件或限流**：核对 GitHub App 投递记录与 Cloudflare 队列积压/死信队列；必要时重投原事件或在 Issue 评论 `/yantai sync`，或等待下一轮定时巡检。
 - **本地审查提交返回 `401`/`409`**：核对本机私钥与 Worker `REVIEW_VERIFIER_PUBLIC_KEY` 是否匹配、系统时钟是否准确、`headSha` 是否已因新提交过期、是否触发撤销需重新签发，或 `nonce` 是否重复使用。严禁移除 `yantai/auto-review` 或 `yantai/governance` 必需检查强行放行。
 - **配置漂移**：定时巡检检出非受管漂移时会输出脱敏日志并幂等维护唯一告警 Issue；核实原因后通过 `/yantai sync` 或审批后的回退 PR 恢复。
-- **凭据疑似泄露**：立即在 Cloudflare 侧关闭熔断开关停用自动合并，吊销并轮换受影响 App 私钥或 API Key，审计受影响时间窗内的提交与合并记录后重新验收。
+- **凭据疑似泄露**：立即在 Cloudflare 侧关闭熔断开关停用自动合并，吊销并轮换受影响 App 私钥或 Webhook/队列密钥及本地审查 Ed25519 密钥对，审计受影响时间窗内的提交与合并记录后重新验收。

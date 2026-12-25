@@ -50,7 +50,13 @@ import {
 } from './github-client.ts';
 import { DEFAULT_HOOK_FILES } from './hook-bundle.ts';
 import { createGovernanceWorker, type QueueMessageLike, type WorkerEnv } from './index.ts';
-import { runConsumerPatchSync, runDriftAuditCron, runEmptyRepoOnboarding, runPrSweepCron } from './orchestrator.ts';
+import {
+  processPullRequest,
+  runConsumerPatchSync,
+  runDriftAuditCron,
+  runEmptyRepoOnboarding,
+  runPrSweepCron,
+} from './orchestrator.ts';
 import {
   MAX_REVIEW_BODY_BYTES,
   MAX_WEBHOOK_BODY_BYTES,
@@ -2218,6 +2224,18 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
       if (refMatch[1] === 'repo-conflict-409') {
         return new Response(JSON.stringify({ message: 'Conflict', status: '409' }), { status: 409 });
       }
+      if (refMatch[1] === 'repo-extra-409') {
+        return new Response(JSON.stringify({ message: 'Git Repository is empty; locked', status: '409' }), { status: 409 });
+      }
+      if (refMatch[1] === 'repo-empty-body-409') {
+        return new Response('', { status: 409 });
+      }
+      if (refMatch[1] === 'repo-html-409') {
+        return new Response('<html>502</html>', { status: 409 });
+      }
+      if (refMatch[1] === 'repo-cross-409') {
+        return new Response(JSON.stringify({ message: 'Reference does not exist', status: '409' }), { status: 409 });
+      }
     }
     const deleteMatch = /^\/repos\/YantaiApp\/([^/]+)\/git\/refs\/heads\/(.+)$/.exec(url.pathname);
     if (deleteMatch && method === 'DELETE') {
@@ -2226,6 +2244,18 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
       }
       if (deleteMatch[2] === 'invalid-422') {
         return new Response(JSON.stringify({ message: 'Validation Failed', status: '422' }), { status: 422 });
+      }
+      if (deleteMatch[2] === 'extra-422') {
+        return new Response(JSON.stringify({ message: 'Reference does not exist: extra', status: '422' }), { status: 422 });
+      }
+      if (deleteMatch[2] === 'empty-body-422') {
+        return new Response('', { status: 422 });
+      }
+      if (deleteMatch[2] === 'html-422') {
+        return new Response('<html>502</html>', { status: 422 });
+      }
+      if (deleteMatch[2] === 'cross-422') {
+        return new Response(JSON.stringify({ message: 'Git Repository is empty.', status: '422' }), { status: 422 });
       }
     }
     return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
@@ -2238,10 +2268,20 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
   assert.equal(await gw.isEmptyRepo('repo-empty-409'), true);
   await assert.rejects(() => gw.getRepo('repo-conflict-409'), /HTTP 409/);
   await assert.rejects(() => gw.isEmptyRepo('repo-conflict-409'), /HTTP 409/);
+  await assert.rejects(() => gw.getRepo('repo-extra-409'), /HTTP 409/);
+  await assert.rejects(() => gw.isEmptyRepo('repo-extra-409'), /HTTP 409/);
+  await assert.rejects(() => gw.getRepo('repo-empty-body-409'), /HTTP 409/);
+  await assert.rejects(() => gw.isEmptyRepo('repo-html-409'), /HTTP 409/);
+  await assert.rejects(() => gw.getRepo('repo-cross-409'), /HTTP 409/);
+  await assert.rejects(() => gw.isEmptyRepo('repo-cross-409'), /HTTP 409/);
 
   // 2. deleteBranch 对精确文案的 HTTP 422 视为幂等成功，对其他 422 必须抛错。
   await gw.deleteBranch('repo-empty-409', 'missing-422');
   await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'invalid-422'), /HTTP 422/);
+  await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'extra-422'), /HTTP 422/);
+  await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'empty-body-422'), /HTTP 422/);
+  await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'html-422'), /HTTP 422/);
+  await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'cross-422'), /HTTP 422/);
 
   // 3. runEmptyRepoOnboarding：objectFormat=empty 时跳过冗余 isEmptyRepo，且 deleteBranch 抛错不阻断后续收尾。
   const { db } = createSqliteD1();
@@ -2287,4 +2327,48 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
   assert.equal(m0Issue?.state, 'closed');
   const m0Milestone = (fake.milestones.get('yantai-onboard-opt') ?? []).find((m) => m.number === onboarded.milestoneNumber);
   assert.equal(m0Milestone?.state, 'closed');
+});
+
+test('治理特殊仓 gov 缺失 Yantai governance required checks 规则集时必须阻断', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  fake.ensureRepo(BRAND.govRepo);
+  fake.rulesets.set(BRAND.govRepo, [desiredBaselineRuleset()]);
+  const issue = await fake.gh.createIssue(BRAND.govRepo, {
+    title: '激活治理必需检查',
+    body: '验收治理仓必需检查 ruleset 强门禁。',
+    type: 'Task',
+    labels: ['governance'],
+  });
+  const headSha = 'b'.repeat(64);
+  fake.prs.set(BRAND.govRepo, [
+    {
+      number: 35,
+      state: 'open',
+      draft: false,
+      title: 'feat(governance): 激活双治理仓必需检查',
+      body: `说明。\n\nCloses #${issue.number}\n`,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'feat/21-activate-gov-checks',
+      headSha,
+      authorLogin: 'janssenkm',
+      labels: [],
+    },
+  ]);
+  fake.prFiles.set(`${BRAND.govRepo}#35`, [{ filename: 'docs/OPERATIONS.md', status: 'modified' }]);
+  fake.prCommits.set(`${BRAND.govRepo}#35`, [
+    { sha: headSha, message: 'feat(governance): 激活双治理仓必需检查', verified: true, authorLogin: 'janssenkm' },
+  ]);
+  const result = await processPullRequest(
+    { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+    BRAND.govRepo,
+    35
+  );
+  assert.equal(result.action, 'blocked');
+  const checks = fake.checkRuns.get(`${BRAND.govRepo}@${headSha}`) ?? [];
+  const govCheck = checks.find((c) => c.name === BRAND.checkGovernance);
+  assert.ok(govCheck);
+  assert.equal(govCheck.conclusion, 'failure');
+  assert.match(govCheck.outputSummary ?? '', /gov-checks-ruleset|ruleset/i);
 });
