@@ -293,13 +293,18 @@ test('证据摘要标记与审批指令解析', () => {
   assert.equal(matchesAcceptanceDigest(AUTO_DIGEST, AUTO_DIGEST), true);
   assert.equal(matchesAcceptanceDigest('000000000000', AUTO_DIGEST), false);
   assert.deepEqual(
-    parseApprovalComment(`已核对改动与测试，同意合并。\n\n/yantai approve-close ${short}\n`),
+    parseApprovalComment(`已核对改动与测试，同意合并。\n\n/yantai approve-close ${short}  \t\n`),
     { kind: 'approve-close', closesIssue: true, digest: short }
   );
   assert.deepEqual(parseApprovalComment('/yantai revoke'), { kind: 'revoke' });
   assert.equal(parseApprovalComment(`/yantai approve ${AUTO_DIGEST}\n多余文字`), null);
   assert.equal(parseApprovalComment(`\`\`\`\n/yantai approve ${short}\n\`\`\``), null);
   assert.equal(parseApprovalComment(`~~~\n/yantai approve ${short}\n~~~`), null);
+  assert.equal(parseApprovalComment(`说明文字\n\n    /yantai approve ${short}`), null);
+  assert.equal(parseApprovalComment(`说明文字\n\n\t/yantai approve ${short}`), null);
+  assert.equal(parseApprovalComment(` /yantai approve ${short}`), null);
+  assert.equal(parseApprovalComment(`<!-- /yantai approve ${short} -->`), null);
+  assert.equal(parseApprovalComment(`<!-- 备注 -->\n/yantai approve ${short}`), null);
   assert.equal(parseApprovalComment(`/yantai approve ${short}\n/yantai revoke`), null);
 
   const actionId = formatCheckRunActionId(true, AUTO_DIGEST);

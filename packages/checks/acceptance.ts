@@ -41,7 +41,7 @@ const APPROVE_CLOSE_CMD_RE = /^\/yantai\s+approve-close\s+([0-9a-f]{12}|[0-9a-f]
 const REVOKE_CMD_RE = /^\/yantai\s+revoke$/;
 const CHECK_RUN_ACTION_RE = /^(ac|ap):([0-9a-f]{16})$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
-const COMMAND_LINE_RE = /^\/yantai\b/i;
+const COMMAND_LINE_RE = /^\s*\/yantai\b/i;
 
 export function formatAutoReviewDigestMarker(digest: string): string {
   if (!HEX64_RE.test(digest)) {
@@ -134,19 +134,20 @@ export function parseCheckRunActionId(identifier: string): ParsedCheckRunAction 
 
 export function parseApprovalComment(body: string): ParsedApprovalCommand | null {
   if (typeof body !== 'string') return null;
-  // 拒绝包含代码围栏的评论，避免引用或示例代码被误解析为审批指令。
-  if (body.includes('```') || body.includes('~~~')) return null;
+  // 拒绝包含代码围栏或 HTML 注释的评论，避免引用、示例代码或隐藏注释被误解析为审批指令。
+  if (body.includes('```') || body.includes('~~~') || body.includes('<!--') || body.includes('-->')) return null;
 
-  const lines = body.split(/\r?\n/).map((line) => line.trim());
-  while (lines.length > 0 && lines[lines.length - 1] === '') {
-    lines.pop();
+  const rawLines = body.split(/\r?\n/);
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1].trim() === '') {
+    rawLines.pop();
   }
-  if (lines.length === 0) return null;
+  if (rawLines.length === 0) return null;
 
-  const cmdLines = lines.filter((line) => COMMAND_LINE_RE.test(line));
+  const cmdLines = rawLines.filter((line) => COMMAND_LINE_RE.test(line));
   if (cmdLines.length !== 1) return null;
 
-  const lastLine = lines[lines.length - 1];
+  // 仅去除行尾空白，保留行首空格与制表符，强制审批指令必须真正顶格纯文本，拒绝缩进代码块。
+  const lastLine = rawLines[rawLines.length - 1].replace(/[ \t]+$/, '');
   const approveClose = APPROVE_CLOSE_CMD_RE.exec(lastLine);
   if (approveClose) {
     return Object.freeze({ kind: 'approve-close', closesIssue: true, digest: approveClose[1] });

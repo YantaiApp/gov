@@ -1781,3 +1781,107 @@ test('processPullRequest 仓库互斥租约：巡检遇忙跳过，队列事件�
   assert.equal(retried, 1);
   assert.equal(aiCalls, 0);
 });
+
+test('队列签名升级兼容：新版消费者接收旧版 v1 签名撤销消息写入账本并拒绝夹带未签名新字段的 v1 消息', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-upgrade', { id: 1099 });
+  fake.prs.set(repo.name, [
+    {
+      number: 9,
+      state: 'open',
+      draft: false,
+      title: 'fix(core): 升级兼容测试',
+      body: '说明。\n\nRefs #1\n',
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'fix/9-upgrade',
+      headSha: 'c'.repeat(64),
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+
+  const v1Payload = {
+    deliveryId: 'd-v1-revoke',
+    event: 'issue_comment',
+    action: 'created',
+    repository: repo.name,
+    repositoryId: repo.id,
+    prNumber: 9,
+    commentId: 901,
+    commentBody: '/yantai revoke',
+    commentAuthor: 'janssenkm',
+    commentCreatedAt: '2026-12-25T16:00:00Z',
+    commentUpdatedAt: '2026-12-25T16:00:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T16:00:01Z',
+  };
+  const v1CanonicalBytes = new TextEncoder().encode(
+    JSON.stringify({
+      deliveryId: v1Payload.deliveryId,
+      event: v1Payload.event,
+      action: v1Payload.action,
+      repository: v1Payload.repository,
+      repositoryId: v1Payload.repositoryId,
+      prNumber: v1Payload.prNumber,
+      issueNumber: null,
+      commentId: v1Payload.commentId,
+      commentBody: v1Payload.commentBody,
+      commentAuthor: v1Payload.commentAuthor,
+      commentCreatedAt: v1Payload.commentCreatedAt,
+      commentUpdatedAt: v1Payload.commentUpdatedAt,
+      isPullRequestComment: v1Payload.isPullRequestComment,
+      receivedAt: v1Payload.receivedAt,
+    })
+  );
+  const v1Sig = await computeHmacSha256Hex(QUEUE_SECRET, v1CanonicalBytes);
+  const v1Envelope = { payload: v1Payload, signature: v1Sig };
+
+  // 正例：合法旧版 v1 撤销消息通过验签，经队列消费者处理后写入永久撤销账本。
+  const verifiedV1 = await verifyQueueEnvelope(QUEUE_SECRET, v1Envelope);
+  assert.ok(verifiedV1);
+  assert.equal(verifiedV1.commentBody, '/yantai revoke');
+
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeAiOkFetch(),
+    now: () => '2026-12-25T16:00:02Z',
+  });
+  let acked = 0;
+  await worker.queue({ messages: [{ body: v1Envelope, ack: () => { acked++; }, retry: () => {} }] }, makeEnv(db, []));
+  assert.equal(acked, 1);
+  assert.equal(await getLatestRevocationAt(db, repo.id, 9), '2026-12-25T16:00:00Z');
+
+  // 反例：同一 v1 签名夹带未签名新版审批字段或篡改 commentBody 一律拒收且零写入。
+  const injectedWithAction = {
+    payload: { ...v1Payload, deliveryId: 'd-v1-inject-1', actionIdentifier: 'ap:0123456789abcdef' },
+    signature: v1Sig,
+  };
+  const injectedWithNullField = {
+    payload: { ...v1Payload, checkRunName: null },
+    signature: v1Sig,
+  };
+  const tamperedBody = {
+    payload: { ...v1Payload, commentBody: '/yantai approve 0123456789ab' },
+    signature: v1Sig,
+  };
+  assert.equal(await verifyQueueEnvelope(QUEUE_SECRET, injectedWithAction), null);
+  assert.equal(await verifyQueueEnvelope(QUEUE_SECRET, injectedWithNullField), null);
+  assert.equal(await verifyQueueEnvelope(QUEUE_SECRET, tamperedBody), null);
+
+  let badAcked = 0;
+  await worker.queue(
+    {
+      messages: [
+        { body: injectedWithAction, ack: () => { badAcked++; }, retry: () => {} },
+        { body: injectedWithNullField, ack: () => { badAcked++; }, retry: () => {} },
+        { body: tamperedBody, ack: () => { badAcked++; }, retry: () => {} },
+      ],
+    },
+    makeEnv(db, [])
+  );
+  assert.equal(badAcked, 3);
+  const deliveryCount = raw.prepare('SELECT COUNT(*) AS cnt FROM deliveries').get() as { cnt: number };
+  assert.equal(deliveryCount.cnt, 0);
+});
