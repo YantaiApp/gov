@@ -4,6 +4,7 @@ import { BRAND } from '../packages/core/index.ts';
 import type { AiReviewEnv } from '../packages/checks/index.ts';
 import { isAutomationEnabled, markDeliveryStatus, recordDelivery, type D1Like } from './db.ts';
 import { createGitHubGateway, type FourAppCredentials, type GitHubGateway } from './github-client.ts';
+import { DEFAULT_HOOK_FILES } from './hook-bundle.ts';
 import { handleQueueEvent, runDriftAuditCron, runPrSweepCron } from './orchestrator.ts';
 import {
   jsonResponse,
@@ -181,7 +182,7 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
       adminAppId: credentials.admin.appId,
       reviewerAppId: credentials.reviewer.appId,
       aiEnv,
-      hookFiles: deps.hookFiles,
+      hookFiles: deps.hookFiles ?? DEFAULT_HOOK_FILES,
       fetchImpl: deps.fetchImpl,
       now,
     };

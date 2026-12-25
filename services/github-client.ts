@@ -195,6 +195,21 @@ export async function mintRepoToken(
   return data.token;
 }
 
+const EXECUTABLE_HOOK_PATHS = new Set<string>([
+  `${BRAND.hooksPath}/pre-commit`,
+  `${BRAND.hooksPath}/commit-msg`,
+  `${BRAND.hooksPath}/pre-push`,
+]);
+
+function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
 function decodeBase64Utf8(b64: string): string {
   const binary = atob(b64.replace(/\s+/g, ''));
   const bytes = new Uint8Array(binary.length);
@@ -202,8 +217,19 @@ function decodeBase64Utf8(b64: string): string {
   return new TextDecoder().decode(bytes);
 }
 
+function classifyObjectFormatFromSha(sha: string | null | undefined): string {
+  if (typeof sha !== 'string') return 'unknown';
+  if (/^[0-9a-f]{64}$/i.test(sha)) return 'sha256';
+  if (/^[0-9a-f]{40}$/i.test(sha)) return 'sha1';
+  return 'unknown';
+}
+
 function mapRepo(raw: Record<string, unknown>): RepoDetails {
   const owner = raw.owner as Record<string, unknown> | undefined;
+  const rawFormat =
+    typeof raw.object_format === 'string' && raw.object_format.trim().length > 0
+      ? raw.object_format.trim().toLowerCase()
+      : 'unknown';
   return {
     id: Number(raw.id ?? 0),
     owner: String(owner?.login ?? BRAND.orgName),
@@ -212,7 +238,7 @@ function mapRepo(raw: Record<string, unknown>): RepoDetails {
     fork: Boolean(raw.fork),
     archived: Boolean(raw.archived),
     defaultBranch: String(raw.default_branch ?? 'main'),
-    objectFormat: String(raw.object_format ?? 'sha256'),
+    objectFormat: rawFormat,
     size: Number(raw.size ?? 0),
     hasIssues: raw.has_issues !== false,
   };
@@ -284,7 +310,21 @@ export function createGitHubGateway(
       );
       return rows.map(mapRepo);
     },
-    getRepo: async (repo) => mapRepo(await request('admin', repo, `/repos/${BRAND.orgName}/${repo}`)),
+    getRepo: async (repo) => {
+      const mapped = mapRepo(await request('admin', repo, `/repos/${BRAND.orgName}/${repo}`));
+      if (mapped.objectFormat !== 'unknown') return mapped;
+      // GitHub REST GET /repos/{o}/{r} 实测不返回 object_format，改由默认分支提交 SHA 长度探测真实格式。
+      const ref = await request<{ object?: { sha?: string } } | null>(
+        'admin',
+        repo,
+        `/repos/${BRAND.orgName}/${repo}/git/ref/heads/${encodeURIComponent(mapped.defaultBranch)}`,
+        { allow404: true }
+      );
+      if (ref === null) {
+        return { ...mapped, objectFormat: 'empty' };
+      }
+      return { ...mapped, objectFormat: classifyObjectFormatFromSha(ref.object?.sha) };
+    },
     isEmptyRepo: async (repo) => {
       const ref = await request<Record<string, unknown> | null>(
         'admin',
@@ -427,7 +467,7 @@ export function createGitHubGateway(
             method: 'PUT',
             body: {
               message: `chore(gov): 初始化仓库 ${path}`,
-              content: btoa(unescape(encodeURIComponent(content))),
+              content: encodeUtf8Base64(content),
               branch: 'main',
             },
           }
@@ -453,7 +493,7 @@ export function createGitHubGateway(
           base_tree: baseCommit.tree.sha,
           tree: Object.entries(files).map(([path, content]) => ({
             path,
-            mode: '100644',
+            mode: EXECUTABLE_HOOK_PATHS.has(path) ? '100755' : '100644',
             type: 'blob',
             content,
           })),
