@@ -61,7 +61,7 @@ npm run review:submit -- --repo <仓库名> --pr <PR编号> --review <审查JSON
    git config --global user.signingkey ~/.ssh/<本设备签名公钥>.pub
    ```
 
-3. 克隆仓库后（待 M1 同步落地 `.github/gov/hooks/`），一次性启用本地受管钩子：
+3. 克隆仓库后，一次性启用本地受管钩子（消费仓路径为 `.github/gov/hooks`，治理仓 `gov.git` 本地路径为 `packages/hooks/scripts`；尚未完成同步的旧仓请先执行同步）：
 
    ```sh
    git config core.hooksPath .github/gov/hooks

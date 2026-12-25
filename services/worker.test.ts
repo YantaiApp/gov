@@ -2329,46 +2329,108 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
   assert.equal(m0Milestone?.state, 'closed');
 });
 
-test('治理特殊仓 gov 缺失 Yantai governance required checks 规则集时必须阻断', async () => {
-  const { db } = createSqliteD1();
-  const fake = makeFakeGitHub();
-  fake.ensureRepo(BRAND.govRepo);
-  fake.rulesets.set(BRAND.govRepo, [desiredBaselineRuleset()]);
-  const issue = await fake.gh.createIssue(BRAND.govRepo, {
-    title: '激活治理必需检查',
-    body: '验收治理仓必需检查 ruleset 强门禁。',
-    type: 'Task',
-    labels: ['governance'],
-  });
-  const headSha = 'b'.repeat(64);
-  fake.prs.set(BRAND.govRepo, [
-    {
-      number: 35,
-      state: 'open',
-      draft: false,
-      title: 'feat(governance): 激活双治理仓必需检查',
-      body: `说明。\n\nCloses #${issue.number}\n`,
-      baseRef: 'main',
-      baseSha: BASE_SHA,
-      headRef: 'feat/21-activate-gov-checks',
-      headSha,
-      authorLogin: 'janssenkm',
-      labels: [],
-    },
-  ]);
-  fake.prFiles.set(`${BRAND.govRepo}#35`, [{ filename: 'docs/OPERATIONS.md', status: 'modified' }]);
-  fake.prCommits.set(`${BRAND.govRepo}#35`, [
-    { sha: headSha, message: 'feat(governance): 激活双治理仓必需检查', verified: true, authorLogin: 'janssenkm' },
-  ]);
-  const result = await processPullRequest(
-    { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
-    BRAND.govRepo,
-    35
-  );
-  assert.equal(result.action, 'blocked');
-  const checks = fake.checkRuns.get(`${BRAND.govRepo}@${headSha}`) ?? [];
-  const govCheck = checks.find((c) => c.name === BRAND.checkGovernance);
-  assert.ok(govCheck);
-  assert.equal(govCheck.conclusion, 'failure');
-  assert.match(govCheck.outputSummary ?? '', /gov-checks-ruleset|ruleset/i);
+test('治理特殊仓 gov 与 .github 强制校验 Yantai governance required checks（缺失/漂移阻断，合规放行）', async () => {
+  for (const repoName of [BRAND.govRepo, BRAND.orgDefaultsRepo] as const) {
+    const isDefaultsRepo = repoName === BRAND.orgDefaultsRepo;
+    const { db } = createSqliteD1();
+    const fake = makeFakeGitHub();
+    fake.ensureRepo(BRAND.govRepo);
+    if (isDefaultsRepo) {
+      fake.ensureRepo(repoName);
+    }
+    const issue = await fake.gh.createIssue(BRAND.govRepo, {
+      title: `激活 ${repoName} 治理必需检查`,
+      body: `验收治理特殊仓 ${repoName} 的必需检查 ruleset 强门禁。`,
+      type: 'Task',
+      labels: ['governance'],
+    });
+    const refLine = isDefaultsRepo ? `Closes ${BRAND.orgName}/${BRAND.govRepo}#${issue.number}` : `Closes #${issue.number}`;
+    const headSha = isDefaultsRepo ? 'd'.repeat(64) : 'b'.repeat(64);
+    const autoDigest = sha256Hex(`gov-checks-${repoName}`);
+    fake.prs.set(repoName, [
+      {
+        number: 35,
+        state: 'open',
+        draft: false,
+        title: 'feat(governance): 激活双治理仓必需检查',
+        body: `说明。\n\n${refLine}\n`,
+        baseRef: 'main',
+        baseSha: BASE_SHA,
+        headRef: 'feat/21-activate-gov-checks',
+        headSha,
+        authorLogin: 'janssenkm',
+        labels: [],
+      },
+    ]);
+    fake.prFiles.set(`${repoName}#35`, [{ filename: 'README.md', status: 'modified' }]);
+    fake.prCommits.set(`${repoName}#35`, [
+      { sha: headSha, message: 'feat(governance): 激活双治理仓必需检查', verified: true, authorLogin: 'janssenkm' },
+    ]);
+
+    const baseline = { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` };
+    const validGovChecks = {
+      ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID),
+      source_type: 'Repository',
+      source: `${BRAND.orgName}/${repoName}`,
+    };
+    const driftedGovChecks = {
+      ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID + 999),
+      source_type: 'Repository',
+      source: `${BRAND.orgName}/${repoName}`,
+    };
+
+    // 1. 缺失 Yantai governance required checks → 精确报错 gov-checks-ruleset-missing 并阻断。
+    fake.rulesets.set(repoName, [baseline]);
+    const missingRes = await processPullRequest(
+      { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      repoName,
+      35
+    );
+    assert.equal(missingRes.action, 'blocked');
+    const missingCheck = (fake.checkRuns.get(`${repoName}@${headSha}`) ?? []).find((c) => c.name === BRAND.checkGovernance);
+    assert.ok(missingCheck);
+    assert.equal(missingCheck.conclusion, 'failure');
+    assert.match(missingCheck.outputSummary ?? '', /\[gov-checks-ruleset-missing\]/);
+
+    // 2. Yantai governance required checks 漂移 → 精确报错 ruleset-non-compliant 与 gov-checks-ruleset-drift 并阻断。
+    fake.rulesets.set(repoName, [baseline, driftedGovChecks]);
+    const driftRes = await processPullRequest(
+      { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      repoName,
+      35
+    );
+    assert.equal(driftRes.action, 'blocked');
+    const driftCheck = (fake.checkRuns.get(`${repoName}@${headSha}`) ?? [])
+      .filter((c) => c.name === BRAND.checkGovernance)
+      .at(-1);
+    assert.ok(driftCheck);
+    assert.equal(driftCheck.conclusion, 'failure');
+    assert.match(driftCheck.outputSummary ?? '', /\[ruleset-non-compliant\]/);
+    assert.match(driftCheck.outputSummary ?? '', /gov-checks-ruleset-drift/);
+
+    // 3. 规则集合规且 yantai/auto-review 已通过 → 推进至 awaiting-human（action_required）。
+    fake.rulesets.set(repoName, [baseline, validGovChecks]);
+    fake.checkRuns.set(`${repoName}@${headSha}`, [
+      {
+        name: BRAND.checkAutoReview,
+        status: 'completed',
+        conclusion: 'success',
+        appId: REVIEWER_APP_ID,
+        completedAt: '2026-12-25T18:00:00Z',
+        outputSummary: formatAutoReviewDigestMarker(autoDigest),
+        outputText: null,
+      },
+    ]);
+    const compliantRes = await processPullRequest(
+      { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      repoName,
+      35
+    );
+    assert.equal(compliantRes.action, 'awaiting-human');
+    const compliantCheck = (fake.checkRuns.get(`${repoName}@${headSha}`) ?? [])
+      .filter((c) => c.name === BRAND.checkGovernance)
+      .at(-1);
+    assert.ok(compliantCheck);
+    assert.equal(compliantCheck.conclusion, 'action_required');
+  }
 });

@@ -4,22 +4,16 @@
 
 ## 当前阶段与推进节奏
 
-- **M0（当前）**：底座规范、组织默认仓模板、工作区规整、品牌命名常量 `packages/core/brand.ts` 与基础工程配置。
-- **M1（下一步）**：实现 `packages/core`、`packages/checks`、`packages/hooks`、`services/` 与完整离线反向测试矩阵；**在 M1 收口前规划定稿消费仓 `M0` 里程碑、接入主单与 `M0.x` 补丁单蓝图并固化测试**。
-- **M2**：创建 GitHub 四个私有 App，部署 Cloudflare 服务并用隔离公开 SHA-256 空仓验收全自动 `M0` 接入与三阶段 PR 流程。
-- **M3**：接入正式消费仓，演练 `M0.1` 补丁同步与漂移告警恢复。
+- **M0（已完成）**：底座规范、组织默认仓模板、工作区规整、品牌命名常量 `packages/core/brand.ts` 与基础工程配置。
+- **M1（已完成）**：`packages/core`、`packages/checks`、`packages/hooks`、`services/` 与完整离线反向测试矩阵（含定稿消费仓 `M0` 里程碑、接入主单与 `M0.x` 补丁单蓝图）。
+- **M2（实测收口中）**：四个私有 GitHub App、Cloudflare Worker/D1/Queues、`yantai-test` 端到端演练（含删仓 `404` 核验）与双治理仓 `Yantai governance required checks` 规则集均已落地验证，实测快照见 [docs/OPERATIONS.md](docs/OPERATIONS.md)；待 PR 合并部署后关闭 M2 里程碑。
+- **M3（下一步）**：接入正式消费仓，演练 `M0.1` 补丁同步与 6 小时配置漂移告警恢复。
 
 ## 工程约束与常用命令
 
 - 所有组织名、前缀、检查上下文、规则集名称、评论命令与受管区块标记必须从 `packages/core/brand.ts` 导入，禁止在其他文件重复硬编码。
 - `packages/core/` 禁止导入 `node:*` 模块；所有新增源码必须使用 Node.js 24 可擦除 TypeScript 语法。
-- 在 M1 安装开发依赖前，可直接使用 Node.js 24 验证 `brand.ts`：
-
-```sh
-node --input-type=module -e "import { BRAND } from './packages/core/brand.ts'; console.log(BRAND)"
-```
-
-- M1 安装锁定依赖并补齐测试后，使用以下标准命令验收：
+- 常用本地验收命令：
 
 ```sh
 npm ci --ignore-scripts --no-audit

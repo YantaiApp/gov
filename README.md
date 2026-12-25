@@ -11,11 +11,11 @@
 ## 目录规划
 
 - `docs/`：默认直放简体中文的需求规格、治理规范、架构决策、AI 协作制度、文件骨架、操作手册、反向测试矩阵及扩展区示例，未来预留 `docs/en/` 镜像目录。
-- `packages/core/`：品牌常量、规则集策略、受管文件生成与合并、扩展区 Schema 校验（M0 先交付 `brand.ts`，其余在 M1 交付）。
+- `packages/core/`：品牌常量、规则集策略、受管文件生成与合并、扩展区 Schema 校验。
 - `packages/checks/`：可信 PR 检查 `yantai/governance` 与本地独立审查验签门禁 `yantai/auto-review`。
-- `packages/hooks/`：同步至消费仓 `.github/gov/hooks/` 的极简零依赖本地钩子脚本（M1 交付）。
-- `services/`：Cloudflare Worker、Webhook、队列、D1 撤销账本、熔断开关与 Cron 巡检（M1 交付）。
-- `tests/integration/`：离线端到端集成测试与反向测试矩阵（M1 交付）。
+- `packages/hooks/`：同步至消费仓 `.github/gov/hooks/` 的极简零依赖本地钩子脚本。
+- `services/`：Cloudflare Worker、Webhook、队列、D1 撤销账本、熔断开关与 Cron 巡检。
+- `tests/integration/`：离线端到端集成测试与反向测试矩阵。
 
 ## 核心文档导航
 
