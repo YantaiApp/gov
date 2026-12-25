@@ -32,8 +32,10 @@ import {
   type D1Like,
   type D1PreparedStatementLike,
 } from './db.ts';
+import { loadHookFiles } from '../packages/hooks/index.ts';
 import {
   ROLE_PERMISSIONS,
+  createGitHubGateway,
   mintRepoToken,
   type FourAppCredentials,
   type GitHubGateway,
@@ -42,6 +44,7 @@ import {
   type PullRequestDetail,
   type RepoDetails,
 } from './github-client.ts';
+import { DEFAULT_HOOK_FILES } from './hook-bundle.ts';
 import { createGovernanceWorker, type QueueMessageLike, type WorkerEnv } from './index.ts';
 import { runConsumerPatchSync, runDriftAuditCron, runEmptyRepoOnboarding, runPrSweepCron } from './orchestrator.ts';
 import {
@@ -392,9 +395,10 @@ test('静态约束：services 非测试源码禁止导入任何 node:* 模块', 
   const dir = join(process.cwd(), 'services');
   const files = readdirSync(dir).filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'));
   assert.ok(files.length >= 5);
+  const nodeImportRe = /^\s*(?:import|export)\s+(?:type\s+)?(?:\*\s+as\s+[A-Za-z_$][\w$]*|\{[^}]*\}|[A-Za-z_$][\w$]*(?:\s*,\s*\{[^}]*\})?)\s+from\s+['"]node:|^\s*import\s+['"]node:|import\s*\(\s*['"]node:/m;
   for (const name of files) {
     const content = readFileSync(join(dir, name), 'utf8');
-    assert.equal(/from\s+['"]node:/.test(content), false, `${name} 不得导入 node:* 模块`);
+    assert.equal(nodeImportRe.test(content), false, `${name} 不得导入 node:* 模块`);
   }
 });
 
@@ -792,4 +796,122 @@ test('Cron 巡检与配置漂移告警 Issue 幂等创建', async () => {
 
   const sweep = await runPrSweepCron(ctx);
   assert.deepEqual(sweep, []);
+});
+
+test('生产部署就绪：内置钩子包与源码逐字节一致、Shell 权限 100755、UTF-8 编码与真实 SHA-256 探测', async () => {
+  // 1. DEFAULT_HOOK_FILES 必须与 packages/hooks/scripts/* 逐字节一致。
+  assert.deepEqual(DEFAULT_HOOK_FILES, loadHookFiles());
+
+  const pem = await generateEphemeralPkcs8Pem();
+  const creds: FourAppCredentials = {
+    admin: { appId: ADMIN_APP_ID, installationId: 1, privateKeyPem: pem },
+    writer: { appId: 103, installationId: 2, privateKeyPem: pem },
+    reviewer: { appId: REVIEWER_APP_ID, installationId: 3, privateKeyPem: pem },
+    merger: { appId: 104, installationId: 4, privateKeyPem: pem },
+  };
+
+  let capturedRootContent = '';
+  let capturedTree: Array<{ path: string; mode: string }> = [];
+  const refResponses = new Map<string, string | null>([
+    ['repo-sha256', 'a'.repeat(64)],
+    ['repo-sha1', 'b'.repeat(40)],
+    ['repo-empty', null],
+  ]);
+
+  const fakeFetch: typeof fetch = async (rawUrl, init) => {
+    const url = new URL(String(rawUrl));
+    const method = String(init?.method ?? 'GET').toUpperCase();
+    const body = typeof init?.body === 'string' && init.body ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+
+    if (url.pathname.includes('/access_tokens')) {
+      return new Response(JSON.stringify({ token: 'ghs_probe_token' }), { status: 201 });
+    }
+    const repoMatch = /^\/repos\/YantaiApp\/([^/]+)$/.exec(url.pathname);
+    if (repoMatch && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          id: 9001,
+          name: repoMatch[1],
+          owner: { login: BRAND.orgName },
+          private: false,
+          fork: false,
+          archived: false,
+          default_branch: 'main',
+        }),
+        { status: 200 }
+      );
+    }
+    const refMatch = /^\/repos\/YantaiApp\/([^/]+)\/git\/ref\/heads\/main$/.exec(url.pathname);
+    if (refMatch && method === 'GET') {
+      if (refMatch[1] === 'repo-tree') {
+        return new Response(JSON.stringify({ object: { sha: 'c'.repeat(64) } }), { status: 200 });
+      }
+      const sha = refResponses.get(refMatch[1]) ?? null;
+      if (sha === null) return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+      return new Response(JSON.stringify({ object: { sha } }), { status: 200 });
+    }
+    if (url.pathname.includes('/contents/') && method === 'PUT') {
+      capturedRootContent = String(body?.content ?? '');
+      return new Response(JSON.stringify({ commit: { sha: 'd'.repeat(64) } }), { status: 201 });
+    }
+    if (url.pathname.includes('/git/commits/') && method === 'GET') {
+      return new Response(JSON.stringify({ tree: { sha: 'e'.repeat(64) } }), { status: 200 });
+    }
+    if (url.pathname.endsWith('/git/trees') && method === 'POST') {
+      capturedTree = (body?.tree as Array<{ path: string; mode: string }>) ?? [];
+      return new Response(JSON.stringify({ sha: 'f'.repeat(64) }), { status: 201 });
+    }
+    if (url.pathname.endsWith('/git/commits') && method === 'POST') {
+      return new Response(JSON.stringify({ sha: '1'.repeat(64) }), { status: 201 });
+    }
+    if (url.pathname.endsWith('/git/refs') && method === 'POST') {
+      return new Response(JSON.stringify({ ref: 'refs/heads/chore/gov-sync-m0' }), { status: 201 });
+    }
+    return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+  };
+
+  const gw = createGitHubGateway(creds, { fetchImpl: fakeFetch });
+  assert.equal((await gw.getRepo('repo-sha256')).objectFormat, 'sha256');
+  assert.equal((await gw.getRepo('repo-sha1')).objectFormat, 'sha1');
+  assert.equal((await gw.getRepo('repo-empty')).objectFormat, 'empty');
+
+  await gw.createInitialRootCommit('repo-tree', { 'README.md': '# 中文标题\n' });
+  assert.equal(Buffer.from(capturedRootContent, 'base64').toString('utf8'), '# 中文标题\n');
+
+  await gw.upsertBranchWithFiles('repo-tree', 'chore/gov-sync-m0', 'main', {
+    ...DEFAULT_HOOK_FILES,
+    'AGENTS.md': '# 说明\n',
+  }, 'chore(gov): 初始化');
+  for (const name of ['pre-commit', 'commit-msg', 'pre-push']) {
+    const entry = capturedTree.find((t) => t.path === `${BRAND.hooksPath}/${name}`);
+    assert.equal(entry?.mode, '100755', `${name} 应具备可执行权限 100755`);
+  }
+  assert.equal(capturedTree.find((t) => t.path === `${BRAND.hooksPath}/doctor.ts`)?.mode, '100644');
+  assert.equal(capturedTree.find((t) => t.path === 'AGENTS.md')?.mode, '100644');
+
+  // 2. 空仓根提交若返回 40 位 SHA-1，必须立即中止且不创建规则集、里程碑或 PR。
+  const { db } = createSqliteD1();
+  await setAutomationControl(db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T10:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '测试 SHA-1 中止',
+  });
+  const fake = makeFakeGitHub();
+  fake.ensureRepo('yantai-sha1-empty', { objectFormat: 'empty' });
+  fake.emptyRepos.add('yantai-sha1-empty');
+  const sha1Gh: GitHubGateway = {
+    ...fake.gh,
+    createInitialRootCommit: async () => '9'.repeat(40),
+  };
+  const aborted = await runEmptyRepoOnboarding(
+    { db, gh: sha1Gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, aiEnv: {} },
+    'yantai-sha1-empty',
+    'h1'
+  );
+  assert.equal(aborted.action, 'skipped');
+  assert.equal(fake.actions.some((a) => a.startsWith('ruleset:')), false);
+  assert.equal(fake.actions.some((a) => a.startsWith('milestone:create:')), false);
+  assert.equal(fake.actions.some((a) => a.startsWith('pr:create:')), false);
 });

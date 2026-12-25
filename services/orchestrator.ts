@@ -75,14 +75,21 @@ const NEEDS_HUMAN_LABEL = 'needs-human-review';
 const SYNC_CMD_RE = /^\/yantai\s+sync$/;
 const M0_PATCH_RE = /^M0\.(\d+)\b/;
 
-function isCompliantPublicRepo(repo: RepoDetails, allowGovRepos = false): { ok: boolean; reason?: string } {
+function isCompliantPublicRepo(
+  repo: RepoDetails,
+  allowGovRepos = false,
+  allowEmptyObjectFormat = false
+): { ok: boolean; reason?: string } {
   if (repo.owner.toLowerCase() !== BRAND.orgName.toLowerCase()) {
     return { ok: false, reason: '非本组织仓库' };
   }
   if (repo.private) return { ok: false, reason: '跳过私有仓库' };
   if (repo.fork) return { ok: false, reason: '跳过 fork 仓库' };
   if (repo.archived) return { ok: false, reason: '跳过已归档仓库' };
-  if (repo.objectFormat.toLowerCase() !== 'sha256') return { ok: false, reason: '对象格式非 sha256' };
+  const fmt = repo.objectFormat.toLowerCase();
+  if (fmt !== 'sha256' && !(allowEmptyObjectFormat && fmt === 'empty')) {
+    return { ok: false, reason: '对象格式非 sha256' };
+  }
   const check = allowGovRepos ? validateRepoName(repo.name) : validateConsumerRepoName(repo.name);
   if (!check.ok) return { ok: false, reason: check.reason };
   return { ok: true };
@@ -118,7 +125,7 @@ export async function runEmptyRepoOnboarding(
 ): Promise<OnboardingResult> {
   const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
   const repo = await ctx.gh.getRepo(repoName);
-  const check = isCompliantPublicRepo(repo, false);
+  const check = isCompliantPublicRepo(repo, false, true);
   if (!check.ok) {
     return { action: 'skipped', reason: check.reason };
   }
@@ -147,9 +154,13 @@ export async function runEmptyRepoOnboarding(
     await ctx.gh.reconcileRepoLabels(repo.name);
 
     if (isEmpty) {
-      await ctx.gh.createInitialRootCommit(repo.name, {
+      const rootSha = await ctx.gh.createInitialRootCommit(repo.name, {
         'README.md': `# ${repo.name}\n`,
       });
+      // 空仓初始化前无法获知对象格式；若首个提交返回 SHA-1（非 64 位十六进制）立即中止后续全部治理写入。
+      if (repo.objectFormat.toLowerCase() === 'empty' && !/^[0-9a-f]{64}$/i.test(rootSha)) {
+        return { action: 'skipped', reason: '初始化根提交为 SHA-1，非 sha256 仓库，已中止后续治理写入' };
+      }
     }
 
     await ctx.gh.ensureRuleset(repo.name, desiredBaselineRuleset());
@@ -231,7 +242,7 @@ export async function runConsumerPatchSync(
 ): Promise<PatchSyncResult> {
   const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
   const repo = await ctx.gh.getRepo(repoName);
-  const check = isCompliantPublicRepo(repo, false);
+  const check = isCompliantPublicRepo(repo, false, true);
   if (!check.ok) {
     return { action: 'skipped', reason: check.reason };
   }
@@ -542,7 +553,17 @@ export async function handleQueueEvent(
 export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly string[]> {
   const results: string[] = [];
   const repos = await ctx.gh.listOrgRepos();
-  for (const repo of repos) {
+  for (const listed of repos) {
+    if (
+      listed.owner.toLowerCase() !== BRAND.orgName.toLowerCase() ||
+      listed.private ||
+      listed.fork ||
+      listed.archived ||
+      !validateRepoName(listed.name).ok
+    ) {
+      continue;
+    }
+    const repo = listed.objectFormat.toLowerCase() === 'unknown' ? await ctx.gh.getRepo(listed.name) : listed;
     const check = isCompliantPublicRepo(repo, true);
     if (!check.ok) continue;
     const prs = await ctx.gh.listOpenPullRequests(repo.name);
@@ -560,7 +581,17 @@ export async function runDriftAuditCron(ctx: OrchestratorContext): Promise<reado
   const repos = await ctx.gh.listOrgRepos();
   const govIssues = await ctx.gh.listIssues(BRAND.govRepo, 'open');
 
-  for (const repo of repos) {
+  for (const listed of repos) {
+    if (
+      listed.owner.toLowerCase() !== BRAND.orgName.toLowerCase() ||
+      listed.private ||
+      listed.fork ||
+      listed.archived ||
+      !validateRepoName(listed.name).ok
+    ) {
+      continue;
+    }
+    const repo = listed.objectFormat.toLowerCase() === 'unknown' ? await ctx.gh.getRepo(listed.name) : listed;
     const check = isCompliantPublicRepo(repo, true);
     if (!check.ok) continue;
     const rulesets = await ctx.gh.getRulesets(repo.name);

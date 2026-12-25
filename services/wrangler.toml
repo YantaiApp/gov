@@ -3,6 +3,7 @@
 name = "yantai-governance"
 main = "index.ts"
 compatibility_date = "2026-12-01"
+compatibility_flags = ["fetch_redirect_error"]
 workers_dev = false
 
 [triggers]
@@ -23,7 +24,7 @@ queue = "yantai-governance-events"
 queue = "yantai-governance-events"
 max_batch_size = 1
 max_concurrency = 1
-max_retries = 3
+max_retries = 5
 dead_letter_queue = "yantai-governance-dlq"
 
 [vars]
