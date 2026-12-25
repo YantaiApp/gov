@@ -1,0 +1,23 @@
+{
+  "name": "gov",
+  "version": "0.0.0",
+  "private": true,
+  "description": "YantaiApp 组织治理规范、自动化服务与接入能力",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "services/*"
+  ],
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261217.1",
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --input-type=module -e \"console.log('M1 阶段接入测试矩阵')\""
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "routes": {
+    "governance": "general-purpose",
+    "docs": "general-purpose",
+    "code": "general-purpose",
+    "review": "general-purpose",
+    "research": "general-purpose"
+  }
+}

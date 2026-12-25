@@ -1,0 +1,14 @@
+{
+  "subtypes": [
+    {
+      "name": "adr",
+      "extends": "Design",
+      "description": "架构决策记录"
+    },
+    {
+      "name": "perf",
+      "extends": "Feature",
+      "description": "性能优化需求"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+# BEGIN yantai-gov managed
+/staging/*
+!/staging/README.md
+# END yantai-gov managed
+
+node_modules/
+.wrangler/
+coverage/
+*.log
+.DS_Store

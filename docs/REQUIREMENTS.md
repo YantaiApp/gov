@@ -1,0 +1,150 @@
+# YantaiApp 组织与仓库治理需求规格说明书（v1.0）
+
+> 状态说明：本文为 M0 底座阶段定稿的需求规格，尚未进入 M1 代码实现与 M2 云端部署。文中标注的云端配置、自动化流程和本地钩子均属于目标需求，不代表已经上线或通过实测。
+
+## 1. 建设目标与命名约定
+
+### 1.1 建设目标
+
+面向 Windows、macOS 和 Linux 多设备协作以及 AI 深度参与的研发场景，建设一套以 GitHub 与 Cloudflare 为运行底座的组织级治理体系，核心流程为“Issue 驱动、前置自动化与 AI 审查、人工确认后受控自动合并、消费仓自包含”。全部治理裁决在远端强制执行，本地仅保留极简、零依赖的防误操作钩子。
+
+### 1.2 组织标识与集中配置约定
+
+- 正式组织名称为 `YantaiApp`，标题简称为 `Yantai`（例如 `M0 Yantai治理能力建设`），短标识与命令前缀为 `yantai`（例如 `yantai/governance`、`/yantai approve`）。
+- 全部代码、模板和配置均通过治理仓的 [packages/core/brand.ts](../packages/core/brand.ts) 或部署环境变量集中引用，便于后续维护与跨组织复用。
+
+### 1.3 三类仓库定义与命名规则
+
+| 仓库角色 | GitHub 远端名 | 本地工作区目录 | 职责边界 |
+| --- | --- | --- | --- |
+| 治理仓 | `YantaiApp/gov` | `gov.git` | 无论组织名称为何，治理仓均固定命名为 `gov`；它是全组织唯一的治理规范源、自动化源码仓、部署配置仓，以及全部治理类 Issue 的唯一入口。 |
+| 组织默认仓 | `YantaiApp/.github` | `github.git` | GitHub 平台保留的组织级默认社区健康文件仓库，本地禁止使用 `.github` 目录名或软链接以免被编辑器、Git 或 AI 工具误识别为父工作区配置，直接使用实体目录 `github.git` 映射远端 `.github`。本仓仅承载组织主页、社区文档和默认 Issue/PR 模板，关闭自身 Issues（`has_issues: false`），变更通过跨仓引用 `YantaiApp/gov#<编号>` 推进，接受治理仓同等约束。 |
+| 消费仓 | `YantaiApp/<Repo>` | `<Repo>.git` | 除 `gov` 与 `.github` 外的全部业务、工具和文档仓库，自动接入 `M0` 治理能力并在本仓内自包含所需说明，按受控扩展区自行维护项目配置。 |
+
+消费仓远端名称仅允许大驼峰（如 `YantaiCore`）或小写连字符风格（如 `yantai-core`），本地克隆目录统一带 `.git` 后缀（如 `YantaiCore.git`、`yantai-core.git`）；连字符 `-` 最多允许 2 个，禁止首尾连字符、连续 `--` 以及大小写与连字符混用。
+
+### 1.4 语言与表达总则
+
+全部文档、Issue 标题与正文、PR 标题与正文、提交摘要（Conventional Commits 英文类型前缀配中文摘要）、自动化审核报告、AI 审查意见、检查摘要与告警通知统一使用中文。所有中文表述必须为自然、准确的完整句子，不写电报体，不自造词语，也不从其他行业搬用偏门词汇；能用一句话说清楚的内容不拆成两句。
+
+- **白名单机器人英文豁免**：`dependabot[bot]` 等白名单内的合法 GitHub App 豁免提交摘要与 PR 标题须含中文的限制，避免自动依赖更新被误拦。
+- **多语言文档预留规范**：语言代码统一采用标准 BCP 47 格式（简体中文 `zh-CN`，英文 `en`）。GitHub 根入口文件（`README.md`、`CONTRIBUTING.md`、`SECURITY.md` 等）默认中文不加后缀，预留 `*.en.md`（如 `README.en.md`）并在顶部互链；`docs/` 下默认直放简体中文，未来新增语言时按语言代码建子目录（如 `docs/en/`）镜像同名文件；治理受管核心文件（`AGENTS.md`、`.github/gov/`）仅保留单一权威中文版，不做双语并行维护。
+
+## 2. GitHub 端配置需求
+
+### 2.1 组织级基础配置（GitHub Free 公开仓方案）
+
+- 成员默认仓库权限为 `read`，默认分支统一为 `main`。
+- Actions 启用范围设为 `all`，仅允许使用 GitHub 官方 Actions、Verified Creators 和 `YantaiApp/*`（`allowed_actions: selected`）。
+- 强制开启 `sha_pinning_required: true`，要求全部工作流引用的 Action 锁定完整 40 位提交 SHA；默认工作流令牌为只读，禁止工作流创建或批准 PR。
+- 启用五类原生 Issue Type（`Task`、`Bug`、`Feature`、`Design`、`Spike`）、原生 Issue Fields（`Priority`、`Start date`、`Target date`、`Effort`）和原生 Planning Statuses（`Draft`、`Backlog`、`Todo`、`In progress`、`In review`、`Done`、`Not planned`、`Duplicate`）。
+
+### 2.2 四个私有 GitHub App（四权分立与最小权限）
+
+为避免每次新建仓库都必须人工到 GitHub 网页勾选授权，四个私有 App 统一采用 `All repositories` 全仓安装，并通过职责拆分落实最小权限隔离：
+
+| App 标识 | 职责范围 | 最小权限 | Webhook 订阅 |
+| --- | --- | --- | --- |
+| `yantai-gov-admin` | 对齐仓库设置与安全开关，管理 Rulesets、Issue、里程碑和标签，接收事件并产出必需检查 `yantai/governance` | 写：`administration`、`checks`、`issues`；读：`contents`、`pull_requests`、`members`、`metadata` | 开启：`repository`、`pull_request`、`issues`、`issue_comment`、`issue_dependencies`（不订阅 `check_run` 与 `check_suite`） |
+| `yantai-gov-writer` | 为空仓创建签名根提交，推送受管同步分支，创建或更新受管接入与补丁 PR | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
+| `yantai-gov-reviewer` | 执行自动化规则审核与 AI 审查，发表结构化中文 Review，产出必需检查 `yantai/auto-review` | 写：`checks`、`pull_requests`（仅评论与 Review）；读：`contents`、`issues`、`metadata` | 关闭 |
+| `yantai-gov-merger` | 仅在全部前置检查与人工确认通过且熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支 | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
+
+可按需接入 `chatgpt-codex-connector`（基于 ChatGPT Plus 订阅）作为可选、非阻塞的第二参考审查，建议通过手动评论 `@codex review` 按需触发，不纳入必需检查门禁；治理白名单须将其识别为合法第三方 App，并在权限文档中记录其较宽写入权限的风险边界。
+
+### 2.3 Cloudflare 云端基础设施配置
+
+- **Worker 路由与安全响应头**：本组织路由为 `https://cfworker-yantaiapp.ipzz.net/gov/governance/*`（遵循 `https://cfworker-{org}.ipzz.net/gov/governance/*` 规范，`ROUTE_PREFIX = "/gov/governance"`，Webhook 入口 `/github`，关闭 `workers_dev`，启用 `fetch_redirect_error` 兼容标志）；全部响应固定携带 `X-Content-Type-Options: nosniff`、`Cache-Control: no-store`、`X-Frame-Options: DENY` 与 `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`，拒绝裸 `/github`、非法前缀和路径穿越。
+- **D1 数据库核心表**：包含 `deliveries`（投递 ID 去重与运行锁，15 分钟过期、30 天清理）、`repository_leases`（按稳定 `repository_id` 串行协调的租约，10 分钟过期）、`revocations`（按 `(repository_id, pr)` 永久记录最大撤销 Unix 秒）、`automation_controls` 与 `automation_control_audit`（受控自动合并熔断开关与同批事务审计记录）。
+- **Queues 队列**：主队列（批大小 1、并发 1、最多重试 5 次）配合死信队列；队列消息使用独立 `QUEUE_SECRET` 签名，且仅存最小公开路由投影，不将评论正文或凭据写入队列。
+- **Cron 定时巡检**：每 15 分钟分页补扫全组织公开仓的开放 PR；每 6 小时核对全组织公开仓配置，发现非受管漂移时幂等维护漂移告警 Issue。
+- **AI 审核模型热切换**：Worker 内置统一适配层，兼容 OpenAI 与 Anthropic 两种接口协议，通过 Cloudflare 环境变量（`AI_PROVIDER`、`AI_PROTOCOL`、`AI_BASE_URL`、`AI_MODEL`、`AI_TIMEOUT_MS` 及同结构备用变量 `AI_FALLBACK_*`）和 Secret（`AI_API_KEY`、`AI_FALLBACK_API_KEY`）热切换 StepPlan、MiniMax TokenPlan、火山方舟 Coding Plan 或其他标准 API；主力模型默认定为 `step-5`，强制开启结构化 JSON 输出模式并配一次格式修复重试。
+- **Secrets 管理**：四个 App 的 PKCS#8 私钥、`WEBHOOK_SECRET`、`QUEUE_SECRET`、`AI_API_KEY` 与备用密钥仅存于 Cloudflare Workers Secrets，严禁进入任何 Git 仓库。
+
+### 2.4 私有仓库与多设备密钥边界
+
+- 内部资料可建立私有仓库，但因 GitHub Free 组织不支持私仓 Rulesets，治理 Worker 显式跳过私有仓库，仅对公开仓执行 Rulesets 强治理。
+- 严禁向任何仓库（包括私有仓库）提交明文私钥。多设备场景下，每台设备各自独立生成 SSH 提交签名密钥并将公钥登记到 GitHub 账号；App 私钥和 API Key 仅通过密码管理器或强口令加密后的密文做容灾备份。
+
+## 3. 仓库端配置需求
+
+### 3.1 公开仓库基础属性与自动对齐项
+
+- 建仓前置条件：公开仓库（`visibility: public`）、非 fork、默认分支 `main`、强制 `hash_algorithm = sha256`（Worker 在任何写入前核验，非 SHA-256 立即拒绝），且空仓创建时不勾选自动初始化文件。
+- 由 `yantai-gov-admin` 自动对齐、写后有界回读并定期巡检修复的开关：允许 Squash 合并、禁止 merge commit 与 rebase 合并、关闭 GitHub 原生 `allow_auto_merge`（自动合并仅由 `yantai-gov-merger` 受控执行）、启用 `delete_branch_on_merge`、启用 `secret_scanning`、`secret_scanning_push_protection`、`dependabot_security_updates` 与 `private-vulnerability-reporting`，并对齐 Actions 只读与 SHA 锁定策略。
+
+### 3.2 逐仓分支 Rulesets（均启用且无绕过主体）
+
+1. **`Yantai main baseline`**（匹配 `refs/heads/main`）：禁止删除、禁止强推、强制提交签名、强制线性历史、强制通过 PR 合入、推送新提交自动撤销过期审核、必需原生批准数为 0、强制解决全部审核讨论、仅允许 `squash` 合并。
+2. **`Yantai governance required checks`**（接入完成后激活，匹配 `refs/heads/main`）：开启严格状态检查，绑定 `yantai/governance`（对应 `yantai-gov-admin` App ID）与 `yantai/auto-review`（对应 `yantai-gov-reviewer` App ID）。
+3. **`Yantai repository required checks`**（可选加严）：消费仓如需增加自有产品 CI 必需检查，须新建该独立 Ruleset 并为每项检查显式绑定正整数 `integration_id`，不得修改或替代前两套治理 Rulesets。
+
+### 3.3 里程碑体系与蓝图冻结时机
+
+- 治理仓 `YantaiApp/gov` 可自由划分多个里程碑（如 `M0`、`M1`、`M2`）。
+- 每个消费仓仅有**一个**主治理里程碑 `M0 Yantai治理能力建设`，随全新空仓首次自动接入完成后关闭且永不重开。
+- 后续治理仓向消费仓同步更新治理能力时，采用点分补丁里程碑 `M0.1`、`M0.2`……（格式为 `M0.<序号> 治理能力同步：<摘要>`）并同步创建消费仓补丁 Issue，补丁 PR 合并核验通过后自动关闭该补丁 Issue 与 `M0.x` 里程碑。
+- 消费仓业务里程碑统一命名为 `M<正整数> <简洁中文交付目标>`，调整目标时原地更新名称和描述，保留 GitHub 里程碑编号。
+- **蓝图冻结时机**：消费仓初始化时自动创建的 `M0` 里程碑描述、接入主单正文以及后续 `M0.x` 补丁 Issue 模板，不在 M0 阶段提前写死，而是在 **M1 治理仓代码与离线测试全部完成后、进入 M2 云端部署前** 统一规划定稿并纳入集成测试校验。
+
+### 3.4 标签与 Issue Type 派生机制
+
+- 组织默认标签剔除 GitHub 原生中无用或与原生 Type 重复的标签（`good first issue`、`help wanted`、`invalid`、`bug`、`enhancement`），保留协作标签（`documentation`、`dependencies`、`duplicate`、`wontfix`、`question`）与受管治理标签（`governance`、`needs-human-review`、`risk:low`、`risk:high`、`priority:urgent`、`priority:high`、`priority:medium`、`priority:low`）。
+- 消费仓可在 `.github/gov-ext/labels.json` 中按受控命名空间（如 `area:*`、`module:*`）派生自定义标签，禁止与原生 Type、Planning Status 或治理保留前缀冲突，由云端自动同步到仓库 Labels。
+- 组织原生启用五类 Issue Type（`Task`、`Bug`、`Feature`、`Design`、`Spike`）。消费仓可在 `.github/gov-ext/issue-types.json` 中定义派生子类型（同步为 `subtype:<名称>` 标签），每项必须声明 `extends` 指向上述五类之一；`yantai/governance` 核验主 Issue 时，若存在 `subtype:*` 标签，必须确认其已登记且当前 Issue 原生 Type 与 `extends` 目标一致，否则阻断放行。
+
+## 4. 本地文档体系与消费仓双区骨架
+
+完整的文件分类、同步策略、局部受管块规则和禁止同步黑名单以 [FILE-SKELETON.md](FILE-SKELETON.md) 为准。关键要求如下：
+
+- **组织默认仓（`YantaiApp/.github`）**：根目录维护社区健康文档，`profile/README.md` 维护组织主页，`.github/ISSUE_TEMPLATE/` 维护无数字编号的六份 YAML（`config.yml`、`task.yml`、`bug.yml`、`feature.yml`、`design.yml`、`spike.yml`），`.github/PULL_REQUEST_TEMPLATE.md` 维护默认 PR 模板。
+- **消费仓受管只读区（Managed）**：`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.github/gov/GOVERNANCE.md`、`.github/gov/AGENTS-POLICY.md`、`.github/gov/MANIFEST.json`、`.github/gov/hooks/` 为整文件受管；`.claude/settings.json`（仅 `attribution` 字段）、`.gitignore` 与 `.gitattributes`（均使用 `# BEGIN yantai-gov managed` / `# END yantai-gov managed` 区块）为局部受管。`MANIFEST.json` 不包含自身摘要，避免自引用循环。
+- **消费仓受控扩展区（Seed-Once）**：首次 M0 接入时生成 `PROJECT.md`、`README.md`、`.github/gov-ext/labels.json`、`.github/gov-ext/issue-types.json`、`.github/gov-ext/agents.json` 与 `.github/gov-ext/hooks/` 目录占位，第二次及以后永不覆盖。
+- **`AGENTS.md` 精炼自包含**：根目录 `AGENTS.md` 保持精炼自然中文，顶部明确核心开发理念与进入仓库后的自动启动自检，写全全部硬铁律并引导阅读本仓自包含的 `.github/gov/GOVERNANCE.md`、`.github/gov/AGENTS-POLICY.md`、`PROJECT.md` 与 `.github/gov-ext/agents.json`；消费仓受管生成的 `CLAUDE.md` 与 `GEMINI.md` 将直接用 `@` 语法同时引入 `AGENTS.md`、`PROJECT.md`、`.github/gov/GOVERNANCE.md` 和 `.github/gov/AGENTS-POLICY.md`（M0 阶段治理仓与组织默认仓尚未落地 `.github/gov/`，暂只引入 `AGENTS.md` 与 `PROJECT.md` 以避免悬空引用），确保 Codex、Claude Code、Gemini CLI 与 Antigravity 启动即完整掌握开发理念与规则，无需跨仓查阅治理仓。
+- **跨平台保障**：通过局部受管 `.gitattributes` 强制代码、文档、JSON、YAML 和钩子脚本统一使用 LF 换行符，防止 Windows CRLF 破坏校验和与钩子执行。
+
+## 5. 核心代码与运行时流程需求
+
+### 5.1 技术栈与模块边界
+
+统一采用 Node.js 24 原生 TypeScript 类型擦除（`erasableSyntaxOnly: true`、无构建步骤、零运行时第三方依赖）、npm Workspaces、Cloudflare Workers、D1、Queues 以及内置 `node:test` 与 `node:sqlite`。`packages/core/` 严禁导入任何 `node:*` 模块，确保可在 Cloudflare Workers 与本地 Node.js 两侧直接复用。
+
+### 5.2 PR 三阶段硬门禁状态机
+
+1. **阶段一：前置自动化审核（缺一不可）**
+   - `yantai/governance`（由 `yantai-gov-admin` 产出，对客观规则执行**硬阻断**）：校验公开 SHA-256 仓库、开放非草稿 PR、目标 `main`、全部提交有效签名、Conventional Commits 英文类型加中文摘要（白名单合法 GitHub App 豁免英文提交）、禁止所有 AI 工具署名（放行合法 GitHub App `[bot]`）、正文恰好一条独立主引用（其他位置与提交说明禁止关闭指令）、主 Issue 开放非空且属于五类原生类型、派生 `subtype:*` 与 `extends` 一致、原生 `blocked_by` 全部关闭、受管只读文件仅允许 `yantai-gov-writer[bot]` 修改、扩展区 JSON 符合 Schema，并执行有界分页（变更文件上限 300、提交上限 100、阻塞依赖上限 100、PR 评论上限 200，超限直接阻断）。
+   - 仓库自有产品 CI 必需检查（若已配置）。
+   - `yantai/auto-review`（由 `yantai-gov-reviewer` 产出，默认 `step-5`）：严格依据 Diff、Issue、治理规则和证据诚实度生成结构化中文 JSON 报告并发表 PR Review。**采用策略 B**：只要审查运行完成并成功输出合法结构化中文报告即判通过并推给人工裁决；仅在未完成、超时或输出无法解析时阻断进入阶段二。
+2. **阶段二：推送人工确认**
+   - 自动打标 `needs-human-review`，汇总自动化规则检查与 AI 审查报告。
+   - 计算 SHA-256 绑定摘要（绑定仓库 ID、Issue、PR、Base/Head SHA、协议版本、Issue 摘要、自动审核报告摘要和 `Refs`/`Closes` 模式），并在检查摘要中打印精确命令：中间 PR 使用 `/yantai approve <摘要>`，最终交付 PR 使用 `/yantai approve-close <摘要>`，撤销使用 `/yantai revoke`。
+3. **阶段三：人工确认后受控自动 Squash 合并**
+   - 活跃组织管理员发表未编辑的确认评论，且评论时间严格晚于 D1 `revocations` 中记录的最大撤销时间。
+   - `yantai/governance` 执行 TOCTOU 二次全量回读校验（PR、Issue、评论、Ruleset 和撤销账本均未发生变化）后变为通过状态。
+   - `yantai-gov-merger` 确认全部必需检查通过且 D1 熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支。
+
+### 5.3 新仓全自动 M0 接入与消费仓 `M0.x` 补丁同步
+
+- **全新空仓首次 M0 接入**：收到公开 SHA-256 空仓的 `repository.created` 事件后，自动完成命名与格式校验、对齐仓库设置/安全开关/默认标签、创建 `M0 Yantai治理能力建设` 与中文接入 Task、由 `yantai-gov-writer` 创建签名根提交与受管骨架 PR、创建 `Yantai main baseline`、由 `yantai-gov-merger` 在严格核验空仓单根提交与受管文件树后自动 Squash 合并初始 PR，最后由 `yantai-gov-admin` 激活 `Yantai governance required checks` 并关闭接入 Task 与 `M0`。
+- **已有消费仓 `M0.x` 补丁同步**：出于安全隔离（避免同 Worker 凭据异常时静默向全组织消费仓主线注入恶意本地钩子，论证见 [DECISIONS.md](DECISIONS.md)），所有面向已有消费仓的 `M0.x` 补丁同步 PR 必须走与业务 PR 相同的三阶段流程（自动审核 → 人工确认 → 自动合并），合并回读无漂移后再自动关闭补丁 Issue 与 `M0.x` 里程碑。
+
+### 5.4 本地极简钩子（`.github/gov/hooks/`）
+
+本地钩子使用 Node.js 24 原生 TypeScript 编写，零第三方依赖；各钩子入口为 2 行轻量 Shell 壳，立即将控制权交给同目录 `.ts` 脚本。新克隆设备一次性执行 `git config core.hooksPath .github/gov/hooks` 即可启用；本地钩子仅作防误操作与防 AI 幻觉护栏，不可替代远端门禁。
+
+- **`pre-commit`（不联网）**：禁止在 `main` 上直接提交；对照 `MANIFEST.json` 拦截对整文件受管路径与局部受管区块的未授权修改（消费仓在区块外修改 `.gitignore` 或 `.gitattributes` 以及修改 `.claude/settings.json` 非 `attribution` 字段均不误拦截）；禁止提交 `staging/` 临时文件（除 `staging/README.md`）与常见明文密钥文件（`.env`、`*.pem`、`*.key`）；核验仓库 `sha256` 对象格式与 `commit.gpgsign=true`；若存在 `.github/gov-ext/hooks/pre-commit.ts` 则串联执行。
+- **`commit-msg`**：校验 Conventional Commits 英文类型配含中文摘要；拦截所有 AI 工具署名形态；拦截提交说明中的关闭指令（如 `Closes #N`、`Fixes #N`）；串联执行消费仓扩展钩子。
+- **`pre-push`（联网）**：禁止向 `refs/heads/main` 推送、强推或删除；检查远端 `origin/main` 与同名分支是否已有新提交，落后时阻断推送并提示先拉取同步；校验短期分支命名规范；串联执行消费仓扩展钩子。
+- **只读环境自检脚本（`doctor.ts`）**：随 `.github/gov/hooks/` 同步提供零依赖只读自检脚本，供 AI 启动自检或开发者在新机器上一键核验 Git 版本、SHA-256 对象格式、SSH 提交签名配置、Node.js 24、`core.hooksPath` 与 `gh` 登录状态；发现缺项时给出明确建议，经用户确认后方可代为配置（严禁读取或输出私钥内容）。
+
+## 6. 离线测试要求与分阶段规划
+
+强制反向测试清单详见 [REVERSE-TESTS.md](REVERSE-TESTS.md)，M1 必须基于 `node:test`、`node:sqlite`、有状态 GitHub 模拟器与断网守卫全部覆盖。
+
+| 阶段 | 目标与主要交付物 | 验收标准 |
+| --- | --- | --- |
+| **M0 · 底座与规范** | 完成工作区规整、两个 SHA-256 仓库初始化、组织默认仓全套社区文件与六份无编号 YAML 表单，以及治理仓全套 `docs/`、根配置、`brand.ts` 与扩展区示例。 | 文档口径一致、命名集中定义、无电报体与自造词、无 CRLF、全部语法与内部链接校验通过。 |
+| **M1 · 核心代码与离线闭环** | 实现 `packages/core`、`packages/checks`、`packages/hooks`、`services/`（含 `step-5` 热切换适配层）与反向测试矩阵；**在测试收口前完成消费仓 `M0` 里程碑、接入 Issue 与 `M0.x` 补丁 Issue 蓝图规划并固化测试**。 | `npm run typecheck` 与 `npm test` 全部通过，反向矩阵与蓝图校验全覆盖。 |
+| **M2 · 云端部署与新仓实测** | 创建 GitHub 组织与四个私有 App，部署 Cloudflare Worker、D1、Queues 与 `step-5` 配置，使用隔离临时公开 SHA-256 空仓 `YantaiApp/yantai-test`（本地 `yantai-test.git`，零例外遵守消费仓命名规则）实测全自动 M0 接入与三阶段 PR 流程。 | 新仓 `repository.created` 全自动完成 M0 并关闭；真实业务 PR 跑通前置审查 → 人工确认 → 自动 Squash 合并；验收后删除 `yantai-test` 并核验 API 返回 `404`。 |
+| **M3 · 消费仓接入与补丁演练** | 先在临时演练仓 `YantaiApp/yantai-test` 验证 `M0.1` 补丁同步与漂移巡检告警修复（测完即删并核验 `404`），再接入正式消费仓并固化运维实测快照。 | 多设备克隆启用钩子正常，`M0.1` 经人工确认后自动合并并闭环。 |
+| **二期（预留）** | 按需引入离线发布契约校验（JCS、`manifest`、`lock`、`release-record` 签名验证等）。 | 不阻塞一期上线。 |

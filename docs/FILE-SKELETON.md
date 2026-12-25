@@ -1,0 +1,71 @@
+# 治理仓与消费仓文件骨架规范
+
+本文是 `YantaiApp/gov` 维护文件分类、受管区、消费仓受控扩展区、局部受管块与禁止同步边界的唯一权威规范。当前处于 M0 规范阶段，同步生成器与 `MANIFEST.json` 计算逻辑将在 M1 的 `packages/core/` 中实现。
+
+## 1. 文件三大分类
+
+| 类别 | 定义 | 典型路径 |
+| --- | --- | --- |
+| 本仓自用 | 仅服务 `YantaiApp/gov` 自身开发、测试、部署与治理文档维护，不自动同步到消费仓 | `docs/`、`packages/`、`services/`、`tests/`、治理仓根 `package.json`、`tsconfig.json`、`.github/workflows/`、`.github/dependabot.yml` |
+| 同步给消费仓 | 由治理仓生成器写入、合并或首次初始化到消费仓的目标路径 | 本文第 2 节的受管只读区与第 3 节的受控扩展区 |
+| 生成物与过程产物 | 工具输出、缓存、临时证据与日志，不是手工维护的源 | `node_modules/`、`.wrangler/`、`coverage/`、`staging/<issue>/`（除 `staging/README.md`） |
+
+## 2. 消费仓受管只读区（Managed）
+
+以下路径由 `yantai-gov-writer[bot]` 统一维护；除该机器人外，任何 PR 修改受管路径或受管区块均会被远端 `yantai/governance` 与本地 `pre-commit` 阻断。
+
+| 路径 | 同步策略 | `MANIFEST.json` 记录方式 | 说明 |
+| --- | --- | --- | --- |
+| `AGENTS.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | 精炼 AI 总入口、文件权限边界、全部铁律与本仓自包含规则索引 |
+| `CLAUDE.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | Claude Code 桥接入口；消费仓受管生成时用 `@` 直接引入 `AGENTS.md`、`PROJECT.md`、`.github/gov/GOVERNANCE.md` 与 `.github/gov/AGENTS-POLICY.md`（M0 阶段暂只引入前两者以避免悬空引用） |
+| `GEMINI.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | Gemini CLI / Antigravity 桥接入口；消费仓受管生成时用 `@` 直接引入 `AGENTS.md`、`PROJECT.md`、`.github/gov/GOVERNANCE.md` 与 `.github/gov/AGENTS-POLICY.md`（M0 阶段暂只引入前两者以避免悬空引用） |
+| `.github/gov/GOVERNANCE.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | 消费仓自包含完整中文治理指南 |
+| `.github/gov/AGENTS-POLICY.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | 主会话允许动作、默认 Sub-Agent 路由与交接标准 |
+| `.github/gov/MANIFEST.json` | 整文件受管 | 不包含自身摘要（避免自引用循环） | 记录治理版本、受管路径清单、同步模式与整文件 SHA-256 校验和 |
+| `.github/gov/hooks/*` | 整文件受管 | 逐文件精确 SHA-256（`mode: "full"`） | `pre-commit`、`commit-msg`、`pre-push` 的 2 行 Shell 壳及对应的 Node.js 24 原生 TypeScript 校验脚本 |
+| `.claude/settings.json` | 局部受管 | 标记 `mode: "partial"` | 仅管控 `attribution` 字段（关闭 AI 提交/PR 署名与会话链接），保留其余字段 |
+| `.gitignore` | 局部受管 | 标记 `mode: "partial"` | 仅管控 `# BEGIN yantai-gov managed` 与 `# END yantai-gov managed` 之间的治理忽略项（`/staging/*` 与 `!/staging/README.md`） |
+| `.gitattributes` | 局部受管 | 标记 `mode: "partial"` | 仅管控 `# BEGIN yantai-gov managed` 与 `# END yantai-gov managed` 之间的跨平台 `eol=lf` 规则 |
+
+校验规则要求：本地 `pre-commit` 仅拦截局部受管文件的受管区块或 `attribution` 字段变更，消费仓在区块之外新增自身忽略规则或配置字段不会触发误报。
+
+## 3. 消费仓受控扩展区（Seed-Once）
+
+以下路径仅在全新空仓首次 `M0` 接入时生成初始模板或目录占位；文件一旦存在，后续任何治理同步永不覆盖、永不报冲突。
+
+| 路径 | 初始内容 | 治理约束 |
+| --- | --- | --- |
+| `PROJECT.md` | 项目指南初始模板 | 自由维护架构、命令、业务阶段和加严规则，不得削弱受管基线 |
+| `README.md` | 仓库标题占位 | 空仓首次生成，后续自由维护 |
+| `.github/gov-ext/labels.json` | `{"labels":[]}` | 按约定命名空间（如 `area:*`、`module:*`）声明派生标签，须通过 Schema 校验 |
+| `.github/gov-ext/issue-types.json` | `{"subtypes":[]}` | 声明派生子类型，每项 `extends` 必须指向五类原生 Issue Type 之一 |
+| `.github/gov-ext/agents.json` | `{"routes":{}}` | 定义任务域到专属 Sub-Agent 的映射，未定义项自动回退 `general-purpose` |
+| `.github/gov-ext/hooks/` | 目录说明文件 `README.md` | 存放消费仓自定义 `.ts` 钩子脚本（如 `pre-commit.ts`），由受管钩子自动发现并按序串联执行 |
+
+消费仓可自由维护 `.claude/rules/`、`.agents/rules/`、`.github/workflows/` 及业务源码与文档，但不得自行创建 `.github/ISSUE_TEMPLATE/` 或 `.github/PULL_REQUEST_TEMPLATE.md` 以免覆盖组织默认模板继承。扩展区三个 JSON 文件的示例结构见 [docs/examples/gov-ext/](examples/gov-ext/)。
+
+## 4. 组织默认仓（`YantaiApp/.github`，本地实体目录 `github.git`）的特殊说明
+
+本地工作区直接使用实体目录 `github.git` 映射远端 `YantaiApp/.github`，禁止使用 `.github` 目录名或软链接以免被其他工具误识别。仓内根目录放置社区健康文件，`profile/README.md` 放置组织主页，`.github/ISSUE_TEMPLATE/` 放置无数字编号的六份默认 YAML 表单，`.github/PULL_REQUEST_TEMPLATE.md` 放置默认 PR 模板。在该仓库内同步治理受管目录 `.github/gov/` 及根目录入口文件不会干扰 GitHub 的组织模板继承机制。
+
+## 5. 禁止同步黑名单
+
+治理同步器严禁将以下内容写入或伪装成生成物同步到消费仓：
+
+- 凭据与敏感信息：私钥、Token、密码、`.env`、`.env.*`、`.dev.vars`、Wrangler Secrets 及任何真实敏感数据。
+- 治理仓过程与内部文档：`staging/`、盘点报告、完整对话、内部推理记录、未脱敏日志以及整个 `docs/` 目录（含 `docs/REQUIREMENTS.md`、`docs/DECISIONS.md`、`docs/OPERATIONS.md`、`docs/FILE-SKELETON.md`、`docs/REVERSE-TESTS.md` 及未来预留的 `docs/en/`；消费仓只接收专门生成的自包含 `.github/gov/` 精简权威文件）。
+- 云端服务与测试夹具：`services/`、`tests/`、`packages/` 源码、模拟器和各类 `*.test.*` 文件。
+- 治理仓自身工程配置：`package.json`、`package-lock.json`、`tsconfig.json`、`.github/workflows/`、`.github/dependabot.yml` 以及治理仓 `README.md` 与 `PROJECT.md` 正文。
+- 构建缓存与系统垃圾：`node_modules/`、`.wrangler/`、`coverage/`、`*.log`、`.DS_Store`。
+
+## 6. 多语言文档预留约定
+
+多语言文档统一采用标准 BCP 47 语言代码（简体中文 `zh-CN`，英文 `en`）：
+
+- GitHub 根目录入口文件（如 `README.md`、`CONTRIBUTING.md`、`SECURITY.md`）默认中文且不加后缀，未来提供英文版时使用 `*.en.md`（如 `README.en.md`）并在文件顶部互相链接。
+- `docs/` 目录默认直放简体中文文档；未来新增其他语言时，按语言代码建立子目录（如 `docs/en/`）镜像同名文件，避免在当前单语阶段增加冗余层级。
+- 治理受管核心文件（`AGENTS.md`、`.github/gov/`）仅维持单一权威中文版，不做双语并行维护，以防规则条款出现漂移冲突。
+
+## 7. 变更规则
+
+新增、删除、改名受管路径或调整合并策略时，必须在同一 PR 中同步更新本文、`packages/core/` 同步实现及对应正反向测试；若涉及消费仓受管内容变化，发布后须通过 `M0.x` 补丁 PR 经人工确认后逐仓同步。
