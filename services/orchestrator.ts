@@ -220,6 +220,9 @@ export async function runEmptyRepoOnboarding(
     await ctx.gh.deleteBranch(repo.name, branch);
 
     await ctx.gh.ensureRuleset(repo.name, desiredGovChecksRuleset(ctx.adminAppId, ctx.reviewerAppId));
+    if (m0Issue.state !== 'closed') {
+      await ctx.gh.closeIssue(repo.name, m0Issue.number);
+    }
     if (m0.state !== 'closed') {
       await ctx.gh.closeMilestone(repo.name, m0.number);
     }
@@ -492,7 +495,27 @@ export async function processPullRequest(
   }
 
   const mergeSha = await ctx.gh.squashMergePullRequest(repoName, prNumber, evaluation.headSha, pr.title);
-  await ctx.gh.deleteBranch(repoName, pr.headRef);
+  try {
+    await ctx.gh.deleteBranch(repoName, pr.headRef);
+  } catch {
+    // 删除源分支瞬时失败不得阻断已合入 PR 的显式关单，且仓库已启用 delete_branch_on_merge。
+  }
+  // yantai-merger 按四权分立不具备 issues:write，合并成功后由 yantai-admin 显式关闭 Closes 关联单与开放的 M0.x 补丁里程碑。
+  if (
+    evaluation.issueRef &&
+    evaluation.issueRef.closesIssue &&
+    evaluation.issueRef.repo.toLowerCase() === repoName.toLowerCase()
+  ) {
+    const closed = await ctx.gh.closeIssue(repoName, evaluation.issueRef.number);
+    // 按治理规范每个 M0.x 补丁里程碑仅包含单张补丁单，补丁单关闭后即可关闭该里程碑。
+    if (
+      closed.milestone &&
+      closed.milestone.state !== 'closed' &&
+      M0_PATCH_RE.test(closed.milestone.title)
+    ) {
+      await ctx.gh.closeMilestone(repoName, closed.milestone.number);
+    }
+  }
   return { action: 'merged', evaluation, mergeSha };
 }
 

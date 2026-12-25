@@ -142,6 +142,9 @@ export function createStatefulGitHubMock() {
   function addIssue(repo, input) {
     const number = input.number ?? nextIssueNo++;
     if (number >= nextIssueNo) nextIssueNo = number + 1;
+    const ms = input.milestone
+      ? (milestones.get(repo) ?? []).find((m) => m.number === input.milestone) ?? { number: input.milestone, title: '', state: 'open' }
+      : null;
     const issue = {
       number,
       state: input.state ?? 'open',
@@ -149,7 +152,7 @@ export function createStatefulGitHubMock() {
       body: input.body ?? '交付目标说明。',
       type: input.type === null ? null : { name: input.type ?? 'Task' },
       labels: (input.labels ?? []).map((name) => ({ name })),
-      milestone: input.milestone ? { number: input.milestone } : null,
+      milestone: ms ? { number: ms.number, title: ms.title, state: ms.state } : null,
       pull_request: input.isPullRequest ? {} : undefined,
     };
     ensureMap(issues, repo, () => []).push(issue);
@@ -365,6 +368,19 @@ export function createStatefulGitHubMock() {
       const item = (issues.get(repoName) ?? []).find((i) => i.number === Number(issueDetailMatch[1]));
       if (!item) return jsonResp({ message: 'not found' }, 404);
       return jsonResp(item);
+    }
+    if (issueDetailMatch && method === 'PATCH') {
+      const item = (issues.get(repoName) ?? []).find((i) => i.number === Number(issueDetailMatch[1]));
+      if (!item) return jsonResp({ message: 'not found' }, 404);
+      if (typeof bodyObj.state === 'string') item.state = bodyObj.state;
+      if (typeof bodyObj.state_reason === 'string') item.state_reason = bodyObj.state_reason;
+      const ms = item.milestone
+        ? (milestones.get(repoName) ?? []).find((m) => m.number === item.milestone.number)
+        : null;
+      return jsonResp({
+        ...item,
+        milestone: ms ? { number: ms.number, title: ms.title, state: ms.state } : item.milestone,
+      });
     }
 
     // Contents
