@@ -1710,3 +1710,74 @@ test('yantai/auto-review 瞬时失败后允许重试且合并前按检查名取�
   await worker.queue({ messages: [{ body: evApprove, ack: () => {}, retry: () => {} }] }, env);
   assert.deepEqual(fake.mergedShas, [`yantai-retry#40@${retryHead}`]);
 });
+
+test('processPullRequest 仓库互斥租约：巡检遇忙跳过，队列事件遇忙抛错等待重试', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-lease');
+  const leaseHead = '7'.repeat(64);
+  fake.prs.set('yantai-lease', [
+    {
+      number: 55,
+      state: 'open',
+      draft: false,
+      title: 'fix(core): 租约互斥测试',
+      body: '说明。\n\nRefs #1\n',
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'fix/55-lease',
+      headSha: leaseHead,
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+  const locked = await acquireRepoLease(db, 'yantai-lease', 'delivery:active', '2026-12-25T12:00:00Z');
+  assert.equal(locked, true);
+
+  let aiCalls = 0;
+  const countingFetch: typeof fetch = async (...args) => {
+    aiCalls++;
+    return makeAiOkFetch()(...args);
+  };
+  const ctx = {
+    db,
+    gh: fake.gh,
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+    aiEnv: {
+      AI_PROVIDER: 'stepplan',
+      AI_PROTOCOL: 'openai',
+      AI_BASE_URL: 'https://api.example.com/v1',
+      AI_MODEL: 'step-5',
+      AI_API_KEY: 'sk-test',
+    },
+    fetchImpl: countingFetch,
+    now: () => '2026-12-25T12:01:00Z',
+  };
+
+  // Cron 巡检遇租约忙必须静默跳过，零 AI 调用、零 Check Run 写入。
+  const swept = await runPrSweepCron(ctx);
+  assert.deepEqual(swept, ['yantai-lease#55:skipped']);
+  assert.equal(aiCalls, 0);
+  assert.equal(fake.actions.filter((a) => a.startsWith('check:')).length, 0);
+
+  // 队列事件遇租约忙必须抛错以触发 Queues 重试，不能静默吞掉。
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: countingFetch,
+    now: () => '2026-12-25T12:01:00Z',
+  });
+  let retried = 0;
+  const evBusy = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-busy-1',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: 'yantai-lease',
+    repositoryId: repo.id,
+    prNumber: 55,
+    receivedAt: '2026-12-25T12:01:00Z',
+  });
+  await worker.queue({ messages: [{ body: evBusy, ack: () => {}, retry: () => { retried++; } }] }, makeEnv(db, []));
+  assert.equal(retried, 1);
+  assert.equal(aiCalls, 0);
+});

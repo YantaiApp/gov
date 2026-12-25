@@ -387,11 +387,17 @@ async function ensureAutoReviewCompleted(
   return { ok: false, error: reviewRes.errorMessage };
 }
 
+export type ProcessPullRequestOptions = Readonly<{
+  leaseHolder?: string;
+  retryOnLeaseBusy?: boolean;
+}>;
+
 export async function processPullRequest(
   ctx: OrchestratorContext,
   repoName: string,
   prNumber: number,
-  buttonApproval?: ButtonApprovalInput
+  buttonApproval?: ButtonApprovalInput,
+  options?: ProcessPullRequestOptions
 ): Promise<PrProcessResult> {
   const repo = await ctx.gh.getRepo(repoName);
   const check = isCompliantPublicRepo(repo, true);
@@ -399,6 +405,30 @@ export async function processPullRequest(
     return { action: 'skipped', reason: check.reason };
   }
 
+  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
+  const leaseHolder = options?.leaseHolder ?? `pr:${repo.name}#${prNumber}:${nowIso}`;
+  const leased = await acquireRepoLease(ctx.db, repo.name, leaseHolder, nowIso);
+  if (!leased) {
+    if (options?.retryOnLeaseBusy) {
+      throw new Error(`仓库 ${repo.name} 正由其他任务持有租约，等待队列重试`);
+    }
+    return { action: 'skipped', reason: '仓库当前正由其他任务持有租约' };
+  }
+
+  try {
+    return await processPullRequestLocked(ctx, repo, repoName, prNumber, buttonApproval);
+  } finally {
+    await releaseRepoLease(ctx.db, repo.name, leaseHolder);
+  }
+}
+
+async function processPullRequestLocked(
+  ctx: OrchestratorContext,
+  repo: RepoDetails,
+  repoName: string,
+  prNumber: number,
+  buttonApproval?: ButtonApprovalInput
+): Promise<PrProcessResult> {
   const pr = await ctx.gh.getPullRequest(repoName, prNumber);
   if (pr.state !== 'open' || pr.draft) {
     return { action: 'skipped', reason: `PR #${prNumber} 非开放非草稿状态` };
@@ -567,7 +597,10 @@ export async function handleQueueEvent(
 
   if (payload.event === 'pull_request' && payload.prNumber) {
     if (['opened', 'reopened', 'synchronize', 'ready_for_review', 'edited'].includes(payload.action)) {
-      const res = await processPullRequest(ctx, payload.repository, payload.prNumber);
+      const res = await processPullRequest(ctx, payload.repository, payload.prNumber, undefined, {
+        leaseHolder: `delivery:${payload.deliveryId}`,
+        retryOnLeaseBusy: true,
+      });
       return `pr:${res.action}`;
     }
     return 'pr:ignored';
@@ -602,7 +635,10 @@ export async function handleQueueEvent(
           commentId: payload.commentId ?? null,
         });
       }
-      const res = await processPullRequest(ctx, payload.repository, payload.prNumber);
+      const res = await processPullRequest(ctx, payload.repository, payload.prNumber, undefined, {
+        leaseHolder: `delivery:${payload.deliveryId}`,
+        retryOnLeaseBusy: true,
+      });
       return `comment:${parsedApproval.kind}:${res.action}`;
     }
     return 'comment:ignored';
@@ -635,12 +671,18 @@ export async function handleQueueEvent(
     }
     // 数学不变式：check_run.completed_at <= 实际点击时间 <= webhook 接收时间。
     // 以 completed_at 对齐撤销账本，杜绝“先点击、后撤销、webhook 延迟到达”绕过撤销门禁。
-    const res = await processPullRequest(ctx, payload.repository, prNumber, {
-      actorLogin: payload.actionActor,
-      actionIdentifier: payload.actionIdentifier,
-      headSha: payload.checkRunHeadSha,
-      timestamp: payload.checkRunCompletedAt,
-    });
+    const res = await processPullRequest(
+      ctx,
+      payload.repository,
+      prNumber,
+      {
+        actorLogin: payload.actionActor,
+        actionIdentifier: payload.actionIdentifier,
+        headSha: payload.checkRunHeadSha,
+        timestamp: payload.checkRunCompletedAt,
+      },
+      { leaseHolder: `delivery:${payload.deliveryId}`, retryOnLeaseBusy: true }
+    );
     return `check-run:${res.action}`;
   }
 
@@ -649,6 +691,7 @@ export async function handleQueueEvent(
 
 export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly string[]> {
   const results: string[] = [];
+  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
   const repos = await ctx.gh.listOrgRepos();
   for (const listed of repos) {
     if (
@@ -666,7 +709,10 @@ export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly
     const prs = await ctx.gh.listOpenPullRequests(repo.name);
     for (const pr of prs) {
       if (pr.draft) continue;
-      const res = await processPullRequest(ctx, repo.name, pr.number);
+      const res = await processPullRequest(ctx, repo.name, pr.number, undefined, {
+        leaseHolder: `cron:pr-sweep:${nowIso}`,
+        retryOnLeaseBusy: false,
+      });
       results.push(`${repo.name}#${pr.number}:${res.action}`);
     }
   }
