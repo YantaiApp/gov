@@ -53,3 +53,12 @@ export {
   type MergeAction,
   type MergeResult,
 } from './files.ts';
+export {
+  buildM0OnboardingBlueprint,
+  buildM0PatchBlueprint,
+  TASK_TEMPLATE_SECTIONS,
+  type ConsumerIssueBlueprint,
+  type ConsumerMilestoneBlueprint,
+  type ConsumerOnboardingBlueprint,
+  type ConsumerPatchBlueprint,
+} from './blueprints.ts';

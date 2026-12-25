@@ -9,4 +9,5 @@
 - `policy.ts`：生成 `Yantai main baseline` 与 `Yantai governance required checks` 目标规则集，并评估漂移、冲突与合法加严扩展。
 - `ext-schema.ts`：校验 `.github/gov-ext/` 下三类 JSON 配置（严格拒绝重复字段、未知字段与未绑定五类原生 Issue Type 的派生子类型），并提供幂等标签协调逻辑。
 - `files.ts`：纯 TypeScript 同步 SHA-256、受管只读区（含自校验头与不含自身的 `MANIFEST.json`）生成、局部受管区块合并以及消费仓受控扩展区首次初始化模板。
+- `blueprints.ts`：生成消费仓定稿的 `M0` 治理主里程碑、接入主单与 `M0.x` 补丁里程碑、补丁单（严格对齐 `task.yml` 四段结构）。
 - `index.ts`：统一公共导出入口。

@@ -6,6 +6,8 @@
 // 本模块不导入任何 node:* 依赖，可在 Cloudflare Workers 原生运行。
 import {
   BRAND,
+  buildM0OnboardingBlueprint,
+  buildM0PatchBlueprint,
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
   evaluateRulesets,
@@ -97,7 +99,7 @@ function buildDesiredConsumerBundle(
   };
 }
 
-function nextPatchVersion(existingTitles: readonly string[]): string {
+function nextPatchNumber(existingTitles: readonly string[]): number {
   let max = 0;
   for (const title of existingTitles) {
     const match = M0_PATCH_RE.exec(title);
@@ -106,7 +108,7 @@ function nextPatchVersion(existingTitles: readonly string[]): string {
       if (Number.isSafeInteger(n) && n > max) max = n;
     }
   }
-  return `M0.${max + 1}`;
+  return max + 1;
 }
 
 export async function runEmptyRepoOnboarding(
@@ -152,11 +154,13 @@ export async function runEmptyRepoOnboarding(
 
     await ctx.gh.ensureRuleset(repo.name, desiredBaselineRuleset());
 
+    const m0Blueprint = buildM0OnboardingBlueprint(repo.name);
+
     if (!m0) {
       m0 = await ctx.gh.createMilestone(
         repo.name,
-        BRAND.m0Title,
-        `为 ${BRAND.orgName}/${repo.name} 完成首次全自动治理基线接入、规则集激活与受管文件初始化。`
+        m0Blueprint.milestone.title,
+        m0Blueprint.milestone.description
       );
     }
 
@@ -164,24 +168,11 @@ export async function runEmptyRepoOnboarding(
     let m0Issue = issues.find((i) => i.milestoneNumber === m0!.number && i.title.includes('初始化治理基线'));
     if (!m0Issue) {
       m0Issue = await ctx.gh.createIssue(repo.name, {
-        title: `初始化治理基线（${BRAND.managedBaselineVersion}）`,
-        body: [
-          '### 交付目标',
-          '',
-          `为新消费仓 \`${BRAND.orgName}/${repo.name}\` 自动落盘受管治理文件、局部受管区块、扩展区初始占位、默认标签及基线规则集。`,
-          '',
-          '### 范围与不做项',
-          '',
-          '- 自动完成：仓库设置对齐、基线与必需检查规则集、受管区与扩展区初始模板。',
-          '- 后续人工待办（不阻塞本单关闭）：补充 `PROJECT.md` 架构说明、按需配置 `.github/gov-ext/` 与业务 CI。',
-          '',
-          '### 可验证的验收条件',
-          '',
-          '- M0 接入 PR 合并至 `main`，且 `Yantai governance required checks` 规则集已激活。',
-        ].join('\n'),
+        title: m0Blueprint.issue.title,
+        body: m0Blueprint.issue.body,
         milestoneNumber: m0.number,
-        labels: ['governance'],
-        type: 'Task',
+        labels: m0Blueprint.issue.labels,
+        type: m0Blueprint.issue.type,
       });
     }
 
@@ -274,40 +265,28 @@ export async function runConsumerPatchSync(
 
     const milestones = await ctx.gh.listMilestones(repo.name);
     const openPatchMilestone = milestones.find((m) => m.state === 'open' && M0_PATCH_RE.test(m.title));
-    const version = openPatchMilestone
-      ? (M0_PATCH_RE.exec(openPatchMilestone.title)?.[0] ?? nextPatchVersion(milestones.map((m) => m.title)))
-      : nextPatchVersion(milestones.map((m) => m.title));
-    const milestoneTitle = openPatchMilestone?.title ?? `${version} ${summary}`;
+    const parsedOpenNum = openPatchMilestone ? Number(M0_PATCH_RE.exec(openPatchMilestone.title)?.[1] ?? '0') : 0;
+    const patchNumber = parsedOpenNum > 0 ? parsedOpenNum : nextPatchNumber(milestones.map((m) => m.title));
+    const patchBlueprint = buildM0PatchBlueprint(repo.name, patchNumber, summary, Object.keys(toWrite).length);
+    const version = patchBlueprint.version;
 
     const milestone =
       openPatchMilestone ??
       (await ctx.gh.createMilestone(
         repo.name,
-        milestoneTitle,
-        `同步 ${BRAND.orgName}/${BRAND.govRepo} 治理基线（${BRAND.managedBaselineVersion}），须经人工确认后合入。`
+        patchBlueprint.milestone.title,
+        patchBlueprint.milestone.description
       ));
 
     const issues = await ctx.gh.listIssues(repo.name, 'all');
     let patchIssue = issues.find((i) => i.milestoneNumber === milestone.number);
     if (!patchIssue) {
       patchIssue = await ctx.gh.createIssue(repo.name, {
-        title: `${version} 同步治理基线（${BRAND.managedBaselineVersion}）`,
-        body: [
-          '### 交付目标',
-          '',
-          `将最新受管治理基线（\`${BRAND.managedBaselineVersion}\`）同步至本仓。`,
-          '',
-          '### 合并要求',
-          '',
-          '- 已有消费仓的 `M0.x` 治理补丁 PR 严禁跳过人工确认，必须完成 `yantai/governance`、`yantai/auto-review` 及管理员确认后才可自动合并。',
-          '',
-          '### 可验证的验收条件',
-          '',
-          `- 补丁 PR 涉及 ${Object.keys(toWrite).length} 个受管或局部受管文件，合并后与基线一致且不覆盖扩展区。`,
-        ].join('\n'),
+        title: patchBlueprint.issue.title,
+        body: patchBlueprint.issue.body,
         milestoneNumber: milestone.number,
-        labels: ['governance'],
-        type: 'Task',
+        labels: patchBlueprint.issue.labels,
+        type: patchBlueprint.issue.type,
       });
     }
 
