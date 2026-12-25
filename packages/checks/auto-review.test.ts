@@ -58,10 +58,12 @@ test('配置加载默认使用 step-5，且缺少密钥时报错不泄露凭据'
   const cfg = loadAiReviewConfig({
     AI_BASE_URL: 'https://api.example.com/v1/',
     AI_API_KEY: 'secret-token-value',
+    AI_TIMEOUT_MS: '120000',
   });
   assert.equal(cfg.primary.model, BRAND.defaultAiModel);
   assert.equal(cfg.primary.protocol, 'openai');
   assert.equal(cfg.primary.baseUrl, 'https://api.example.com/v1');
+  assert.equal(cfg.primary.timeoutMs, 120_000);
   assert.equal(cfg.fallback, null);
 
   assert.throws(() => loadAiReviewConfig({ AI_BASE_URL: 'https://api.example.com/v1' }), /AI_API_KEY/);
@@ -116,6 +118,11 @@ test('OpenAI 协议构造与策略 B：含 blocker 与 request_changes 的合法
   assert.equal(capturedHeaders.authorization, 'Bearer sk-test-openai');
   assert.deepEqual(capturedBody.response_format, { type: 'json_object' });
   assert.equal(capturedBody.model, 'step-5');
+  const sysMsg = ((capturedBody.messages as Array<{ role: string; content: string }>) ?? []).find(
+    (m) => m.role === 'system'
+  );
+  assert.ok(sysMsg?.content.includes('严禁对未读取到的源码实现'));
+  assert.ok(sysMsg?.content.includes('missing_verifications'));
 
   assert.equal(res.ok, true);
   assert.equal(res.checkConclusion, 'success');
