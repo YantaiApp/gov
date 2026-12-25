@@ -134,6 +134,7 @@ export type QueueEventPayload = Readonly<{
   actionIdentifier?: string;
   actionActor?: string;
   checkRunHeadSha?: string;
+  checkRunCompletedAt?: string;
   receivedAt: string;
 }>;
 
@@ -160,6 +161,7 @@ function canonicalQueueBytes(payload: QueueEventPayload): Uint8Array<ArrayBuffer
     actionIdentifier: payload.actionIdentifier ?? null,
     actionActor: payload.actionActor ?? null,
     checkRunHeadSha: payload.checkRunHeadSha ?? null,
+    checkRunCompletedAt: payload.checkRunCompletedAt ?? null,
     receivedAt: payload.receivedAt,
   });
   return new TextEncoder().encode(canonical);

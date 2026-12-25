@@ -299,6 +299,7 @@ test('证据摘要标记与审批指令解析', () => {
   assert.deepEqual(parseApprovalComment('/yantai revoke'), { kind: 'revoke' });
   assert.equal(parseApprovalComment(`/yantai approve ${AUTO_DIGEST}\n多余文字`), null);
   assert.equal(parseApprovalComment(`\`\`\`\n/yantai approve ${short}\n\`\`\``), null);
+  assert.equal(parseApprovalComment(`~~~\n/yantai approve ${short}\n~~~`), null);
   assert.equal(parseApprovalComment(`/yantai approve ${short}\n/yantai revoke`), null);
 
   const actionId = formatCheckRunActionId(true, AUTO_DIGEST);

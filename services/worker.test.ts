@@ -1446,6 +1446,8 @@ test('check_run 边缘过滤零写入与原生按钮端到端审批合并关单'
     assert.deepEqual(await resp.json(), { ok: true, ignored: true });
   }
   assert.equal(queued.length, 0);
+  const deliveriesAfterIgnored = await db.prepare('SELECT COUNT(*) AS c FROM deliveries').first<{ c: number }>();
+  assert.equal(deliveriesAfterIgnored?.c, 0);
 
   // 2. PR opened 发布 awaiting-approval 标签与原生「批准并合并」按钮。
   const evOpen = await signQueueEnvelope(QUEUE_SECRET, {
@@ -1494,16 +1496,41 @@ test('check_run 边缘过滤零写入与原生按钮端到端审批合并关单'
     actionActor: 'outsider',
     actionIdentifier: actionId,
     checkRunHeadSha: btnHead,
+    checkRunCompletedAt: '2026-12-25T10:07:00Z',
     receivedAt: '2026-12-25T10:08:00Z',
   });
   await worker.queue({ messages: [{ body: evBadBtn, ack: () => {}, retry: () => {} }] }, env);
   assert.equal(fake.mergedShas.length, 0);
 
-  // 4. 管理员点击按钮：通过 HTTP -> Queue -> TOCTOU -> 合并 -> 删分支 -> 移除标签 -> 自动关闭 Issue。
+  // 3b. 延迟到达漏洞拦截：check_run.completed_at 早于撤销时间（即使 receivedAt 晚于撤销时间）必须零合并。
+  await recordRevocation(db, {
+    repositoryId: repo.id,
+    prNumber: 30,
+    revokedAt: '2026-12-25T10:07:30Z',
+    revokedBy: 'janssenkm',
+    commentId: 999,
+  });
+  const evDelayedBtn = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-btn-delayed',
+    event: 'check_run',
+    action: 'requested_action',
+    repository: 'yantai-btn',
+    repositoryId: repo.id,
+    prNumber: 30,
+    actionActor: 'janssenkm',
+    actionIdentifier: actionId,
+    checkRunHeadSha: btnHead,
+    checkRunCompletedAt: '2026-12-25T10:07:00Z',
+    receivedAt: '2026-12-25T10:09:00Z',
+  });
+  await worker.queue({ messages: [{ body: evDelayedBtn, ack: () => {}, retry: () => {} }] }, env);
+  assert.equal(fake.mergedShas.length, 0);
+
+  // 4. 管理员点击严格晚于撤销时间的检查按钮：通过 HTTP -> Queue -> TOCTOU -> 合并 -> 删分支 -> 移除标签 -> 自动关闭 Issue。
   const btnPayload = JSON.stringify({
     action: 'requested_action',
     repository: { id: repo.id, name: 'yantai-btn' },
-    check_run: { head_sha: btnHead, pull_requests: [{ number: 30 }] },
+    check_run: { head_sha: btnHead, completed_at: '2026-12-25T10:08:00Z', pull_requests: [{ number: 30 }] },
     requested_action: { identifier: actionId },
     sender: { login: 'janssenkm' },
   });

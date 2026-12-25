@@ -135,7 +135,7 @@ export function parseCheckRunActionId(identifier: string): ParsedCheckRunAction 
 export function parseApprovalComment(body: string): ParsedApprovalCommand | null {
   if (typeof body !== 'string') return null;
   // 拒绝包含代码围栏的评论，避免引用或示例代码被误解析为审批指令。
-  if (body.includes('```')) return null;
+  if (body.includes('```') || body.includes('~~~')) return null;
 
   const lines = body.split(/\r?\n/).map((line) => line.trim());
   while (lines.length > 0 && lines[lines.length - 1] === '') {

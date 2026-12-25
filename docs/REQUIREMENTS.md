@@ -119,8 +119,8 @@
    - 自动打标 `awaiting-approval`，汇总自动化规则检查与 AI 审查报告。
    - 计算 SHA-256 绑定摘要（绑定仓库 ID、Issue、PR、Base/Head SHA、协议版本、Issue 摘要、自动审核报告摘要和 `Refs`/`Closes` 模式），在 `yantai/governance` 检查页提供原生操作按钮（`批准并合并` / `批准暂不关单`），并附带 12 位短摘要备用命令（兼容完整 64 位与上方中文备注）：中间 PR 使用 `/yantai approve <12位短摘要>`，最终交付 PR 使用 `/yantai approve-close <12位短摘要>`，撤销使用 `/yantai revoke`。
 3. **阶段三：人工确认后受控自动 Squash 合并**
-   - 活跃组织管理员发表未编辑的确认评论，且评论时间严格晚于 D1 `revocations` 中记录的最大撤销时间。
-   - `yantai/governance` 执行 TOCTOU 二次全量回读校验（PR、Issue、评论、Ruleset 和撤销账本均未发生变化）后变为通过状态。
+   - 活跃组织管理员可通过以下任一方式完成确认：点击 `yantai/governance` 检查页原生操作按钮（其所属 Check Run 的 `completed_at` 须严格晚于 D1 `revocations` 中记录的最大撤销时间，杜绝撤销前点击延迟到达绕过），或发表未编辑的确认评论（评论创建时间须严格晚于最大撤销时间）。
+   - `yantai/governance` 针对两种审批路径均执行 TOCTOU 二次全量回读校验（PR、Issue、Ruleset、撤销账本、评论原文及审批人活跃管理员身份均未发生变化）后变为通过状态。
    - `yantai-merger` 确认全部必需检查通过且 D1 熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支；随后由已有 `issues: write` 权限的 `yantai-admin` 显式关闭本仓 `Closes #N` 关联单与开放的 `M0.x` 补丁里程碑。
 
 ### 5.3 新仓全自动 M0 接入与消费仓 `M0.x` 补丁同步

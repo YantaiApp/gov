@@ -161,6 +161,7 @@ function buildMinimalProjection(
     ...(typeof requestedAction?.identifier === 'string' ? { actionIdentifier: requestedAction.identifier } : {}),
     ...(event === 'check_run' && typeof senderObj?.login === 'string' ? { actionActor: senderObj.login } : {}),
     ...(typeof checkRunObj?.head_sha === 'string' ? { checkRunHeadSha: checkRunObj.head_sha } : {}),
+    ...(typeof checkRunObj?.completed_at === 'string' ? { checkRunCompletedAt: checkRunObj.completed_at } : {}),
     receivedAt,
   };
 }

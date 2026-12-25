@@ -594,7 +594,8 @@ export async function handleQueueEvent(
     payload.action === 'requested_action' &&
     payload.actionActor &&
     payload.actionIdentifier &&
-    payload.checkRunHeadSha
+    payload.checkRunHeadSha &&
+    payload.checkRunCompletedAt
   ) {
     const isAdmin = await ctx.gh.isActiveOrgAdmin(payload.actionActor);
     if (!isAdmin) {
@@ -609,11 +610,13 @@ export async function handleQueueEvent(
     if (!prNumber) {
       return 'check-run:no-pr';
     }
+    // 数学不变式：check_run.completed_at <= 实际点击时间 <= webhook 接收时间。
+    // 以 completed_at 对齐撤销账本，杜绝“先点击、后撤销、webhook 延迟到达”绕过撤销门禁。
     const res = await processPullRequest(ctx, payload.repository, prNumber, {
       actorLogin: payload.actionActor,
       actionIdentifier: payload.actionIdentifier,
       headSha: payload.checkRunHeadSha,
-      timestamp: payload.receivedAt,
+      timestamp: payload.checkRunCompletedAt,
     });
     return `check-run:${res.action}`;
   }
