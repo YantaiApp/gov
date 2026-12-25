@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  BRAND,
+  MANAGED_GITATTRIBUTES_PATH,
+  MANAGED_GITIGNORE_PATH,
+  MANAGED_SETTINGS_PATH,
+  MANIFEST_PATH,
+  managedFiles,
+  mergeManagedFile,
+  partialManagedFiles,
+  seedFiles,
+  sha256Hex,
+  type ManagedManifest,
+} from './index.ts';
+
+test('纯 TypeScript SHA-256 匹配标准测试向量', () => {
+  assert.equal(sha256Hex(''), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  assert.equal(sha256Hex('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  assert.equal(
+    sha256Hex('YantaiApp'),
+    '43967eb6d493d7aa98dc87625a152c201da89b01ea4281944feebf68b7d8ac9a'
+  );
+});
+
+test('受管文件包含完整三端自动引入入口且 MANIFEST.json 不包含自身摘要', () => {
+  const files = managedFiles('yantai-core', {
+    [`${BRAND.hooksPath}/doctor.ts`]: 'export const ok = true;\n',
+  });
+  const manifest = JSON.parse(files[MANIFEST_PATH]) as ManagedManifest;
+  assert.equal(manifest.version, BRAND.managedBaselineVersion);
+  assert.equal(manifest.repository, 'YantaiApp/yantai-core');
+  assert.equal(Object.hasOwn(manifest.files, MANIFEST_PATH), false);
+
+  for (const [path, entry] of Object.entries(manifest.files)) {
+    if (entry.mode === 'full') {
+      assert.equal(entry.sha256, sha256Hex(files[path]), `校验和不匹配：${path}`);
+    } else {
+      assert.ok([MANAGED_SETTINGS_PATH, MANAGED_GITIGNORE_PATH, MANAGED_GITATTRIBUTES_PATH].includes(path));
+    }
+  }
+
+  for (const entry of ['CLAUDE.md', 'GEMINI.md']) {
+    assert.ok(files[entry].includes('AGENTS.md'));
+    assert.ok(files[entry].includes('PROJECT.md'));
+    assert.ok(files[entry].includes(`${BRAND.managedDir}/GOVERNANCE.md`));
+    assert.ok(files[entry].includes(`${BRAND.managedDir}/AGENTS-POLICY.md`));
+  }
+  assert.ok(files['AGENTS.md'].includes('核心开发理念与启动自检'));
+  assert.ok(files['AGENTS.md'].includes('Karpathy'));
+});
+
+test('mergeManagedFile 拒绝篡改受管文件并保留局部受管块外的自定义配置', () => {
+  const desired = managedFiles('yantai-core');
+  const partials = partialManagedFiles();
+
+  assert.equal(mergeManagedFile('AGENTS.md', null, desired['AGENTS.md'], 'yantai-core').action, 'create');
+  assert.equal(
+    mergeManagedFile('AGENTS.md', desired['AGENTS.md'], desired['AGENTS.md'], 'yantai-core').action,
+    'keep'
+  );
+
+  const tampered = `${desired['AGENTS.md']}\n偷偷追加的一行\n`;
+  assert.equal(
+    mergeManagedFile('AGENTS.md', tampered, desired['AGENTS.md'], 'yantai-core').action,
+    'conflict'
+  );
+
+  const unknownVersion = desired['AGENTS.md'].replace('version="yantai-v1"', 'version="yantai-v99"');
+  assert.equal(
+    mergeManagedFile('AGENTS.md', unknownVersion, desired['AGENTS.md'], 'yantai-core').action,
+    'conflict'
+  );
+
+  const settingsMerged = mergeManagedFile(
+    MANAGED_SETTINGS_PATH,
+    JSON.stringify({ permissions: { allow: ['read'] }, attribution: { commit: 'AI' } }),
+    partials[MANAGED_SETTINGS_PATH],
+    'yantai-core'
+  );
+  assert.equal(settingsMerged.action, 'update');
+  const parsed = JSON.parse(settingsMerged.content) as Record<string, unknown>;
+  assert.deepEqual(parsed.permissions, { allow: ['read'] });
+  assert.deepEqual(parsed.attribution, { commit: '', pr: '', sessionUrl: false });
+
+  const gitignoreMerged = mergeManagedFile(
+    MANAGED_GITIGNORE_PATH,
+    'dist/\nnode_modules/\n',
+    partials[MANAGED_GITIGNORE_PATH],
+    'yantai-core'
+  );
+  assert.equal(gitignoreMerged.action, 'update');
+  assert.ok(gitignoreMerged.content.includes('dist/\nnode_modules/'));
+  assert.ok(gitignoreMerged.content.includes(BRAND.managedBlockStart));
+  assert.ok(gitignoreMerged.content.includes(BRAND.managedBlockEnd));
+
+  const brokenBlock = `${BRAND.managedBlockStart}\n/staging/*\n`;
+  assert.equal(
+    mergeManagedFile(MANAGED_GITATTRIBUTES_PATH, brokenBlock, partials[MANAGED_GITATTRIBUTES_PATH], 'yantai-core')
+      .action,
+    'conflict'
+  );
+});
+
+test('扩展区首次创建后永不覆盖', () => {
+  const seeds = seedFiles('yantai-core');
+  assert.equal(mergeManagedFile('PROJECT.md', null, seeds['PROJECT.md'], 'yantai-core').action, 'create');
+  const existing = '# 我的自定义项目指南\n';
+  const kept = mergeManagedFile('PROJECT.md', existing, seeds['PROJECT.md'], 'yantai-core');
+  assert.deepEqual(kept, { action: 'keep', content: existing });
+  const extKept = mergeManagedFile(
+    `${BRAND.extDir}/labels.json`,
+    '{"labels":[{"name":"area:ui","description":"界面"}]}\n',
+    seeds[`${BRAND.extDir}/labels.json`],
+    'yantai-core'
+  );
+  assert.equal(extKept.action, 'keep');
+});
+
+test('静态约束：packages/core 非测试源码禁止导入任何 node:* 模块', () => {
+  const coreDir = join(process.cwd(), 'packages', 'core');
+  const files = readdirSync(coreDir).filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'));
+  assert.ok(files.length >= 5);
+  for (const name of files) {
+    const content = readFileSync(join(coreDir, name), 'utf8');
+    assert.equal(/from\s+['"]node:/.test(content), false, `${name} 不得导入 node:* 模块`);
+  }
+});
