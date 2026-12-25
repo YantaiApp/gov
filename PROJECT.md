@@ -6,7 +6,7 @@
 
 - **M0（已完成）**：底座规范、组织默认仓模板、工作区规整、品牌命名常量 `packages/core/brand.ts` 与基础工程配置。
 - **M1（已完成）**：`packages/core`、`packages/checks`、`packages/hooks`、`services/` 与完整离线反向测试矩阵（含定稿消费仓 `M0` 里程碑、接入主单与 `M0.x` 补丁单蓝图）。
-- **M2（实测收口中）**：四个私有 GitHub App、Cloudflare Worker/D1/Queues、`yantai-test` 端到端演练（含删仓 `404` 核验）与双治理仓 `Yantai governance required checks` 规则集均已落地验证，实测快照见 [docs/OPERATIONS.md](docs/OPERATIONS.md)；待 PR 合并部署后关闭 M2 里程碑。
+- **M2（已完成）**：四个私有 GitHub App、Cloudflare Worker/D1/Queues、`yantai-test` 端到端演练（含删仓 `404` 核验）与双治理仓 `Yantai governance required checks` 规则集均已落地验证并关闭里程碑，实测快照见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
 - **M3（下一步）**：接入正式消费仓，演练 `M0.1` 补丁同步与 6 小时配置漂移告警恢复。
 
 ## 工程约束与常用命令

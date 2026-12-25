@@ -69,7 +69,11 @@ export type GitHubGateway = Readonly<{
   alignRepoSettings: (repo: string) => Promise<void>;
   reconcileRepoLabels: (repo: string, customLabels?: readonly LabelDef[]) => Promise<void>;
   getRulesets: (repo: string) => Promise<unknown[]>;
-  ensureRuleset: (repo: string, desired: Record<string, unknown>) => Promise<void>;
+  ensureRuleset: (
+    repo: string,
+    desired: Record<string, unknown>,
+    existingRulesets?: readonly unknown[]
+  ) => Promise<void>;
   listMilestones: (repo: string) => Promise<readonly MilestoneSummary[]>;
   createMilestone: (repo: string, title: string, description: string) => Promise<MilestoneSummary>;
   closeMilestone: (repo: string, milestoneNumber: number) => Promise<void>;
@@ -233,7 +237,7 @@ function classifyObjectFormatFromSha(sha: string | null | undefined): string {
 }
 
 function normalizeGitHubErrorMessage(message: string): string {
-  return message.trim().toLowerCase().replace(/\.+$/, '');
+  return message.trim().toLowerCase().replace(/\.$/, '');
 }
 
 async function readGitHubErrorMessage(res: Response): Promise<string> {
@@ -446,13 +450,16 @@ export function createGitHubGateway(
         })
       );
     },
-    ensureRuleset: async (repo, desired) => {
-      const existing = await request<Array<Record<string, unknown>>>(
-        'admin',
-        repo,
-        `/repos/${BRAND.orgName}/${repo}/rulesets?includes_parents=false`
-      );
-      const hit = existing.find((r) => r.name === desired.name);
+    ensureRuleset: async (repo, desired, existingRulesets) => {
+      const existing =
+        existingRulesets !== undefined
+          ? (existingRulesets as Array<Record<string, unknown>>)
+          : await request<Array<Record<string, unknown>>>(
+              'admin',
+              repo,
+              `/repos/${BRAND.orgName}/${repo}/rulesets?includes_parents=false`
+            );
+      const hit = existing.find((r) => r && typeof r === 'object' && r.name === desired.name);
       if (hit && typeof hit.id === 'number') {
         await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/rulesets/${hit.id}`, {
           method: 'PUT',

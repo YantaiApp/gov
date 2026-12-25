@@ -233,6 +233,7 @@ function governanceGuideMarkdown(repo: string): string {
    - 最终交付 PR（\`Closes #N\`）：\`${BRAND.commandPrefix} approve-close <12位短摘要>\`
    - 撤销授权：\`${BRAND.commandPrefix} revoke\`（写入永久账本，删除评论无法恢复旧授权）
 3. 活跃组织管理员确认且通过二次回读校验后，由 \`${BRAND.appSlugs.merger}\` 受控自动执行 Squash 合并并删除源分支，再由 \`${BRAND.appSlugs.admin}\` 显式关闭本仓 \`Closes #N\` 关联单与开放的 \`M0.x\` 补丁里程碑。
+- 活跃组织管理员在本仓任意开放的普通 Issue 评论 \`${BRAND.commandPrefix} sync\`，可幂等核验并恢复仓库设置、标签与治理 Rulesets，并在受管基线更新时生成 \`M0.x\` 补丁 PR（同样须经人工确认后合入）。
 `;
   return wrapManagedMarkdown('gov-guide', `本文件由 ${BRAND.orgName}/${BRAND.govRepo} 自动同步覆盖，禁止直接修改。`, body);
 }

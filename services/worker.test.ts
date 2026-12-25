@@ -5,6 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
   BRAND,
+  COLLAB_DEFAULT_LABELS,
+  MANAGED_GOV_LABELS,
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
   evaluateRulesets,
@@ -190,7 +192,9 @@ function makeFakeGitHub() {
     },
     isEmptyRepo: async (name) => emptyRepos.has(name),
     alignRepoSettings: async (name) => { actions.push(`align:${name}`); },
-    reconcileRepoLabels: async (name) => { actions.push(`labels:${name}`); },
+    reconcileRepoLabels: async (name, customLabels = []) => {
+      actions.push(`labels:${name}:${customLabels.map((l) => l.name).join(',')}`);
+    },
     getRulesets: async (name) => rulesets.get(name) ?? [],
     ensureRuleset: async (name, desired) => {
       actions.push(`ruleset:${name}:${String(desired.name)}`);
@@ -2227,6 +2231,9 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
       if (refMatch[1] === 'repo-extra-409') {
         return new Response(JSON.stringify({ message: 'Git Repository is empty; locked', status: '409' }), { status: 409 });
       }
+      if (refMatch[1] === 'repo-multi-dot-409') {
+        return new Response(JSON.stringify({ message: 'Git Repository is empty...', status: '409' }), { status: 409 });
+      }
       if (refMatch[1] === 'repo-empty-body-409') {
         return new Response('', { status: 409 });
       }
@@ -2247,6 +2254,9 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
       }
       if (deleteMatch[2] === 'extra-422') {
         return new Response(JSON.stringify({ message: 'Reference does not exist: extra', status: '422' }), { status: 422 });
+      }
+      if (deleteMatch[2] === 'multi-dot-422') {
+        return new Response(JSON.stringify({ message: 'Reference does not exist..', status: '422' }), { status: 422 });
       }
       if (deleteMatch[2] === 'empty-body-422') {
         return new Response('', { status: 422 });
@@ -2270,6 +2280,8 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
   await assert.rejects(() => gw.isEmptyRepo('repo-conflict-409'), /HTTP 409/);
   await assert.rejects(() => gw.getRepo('repo-extra-409'), /HTTP 409/);
   await assert.rejects(() => gw.isEmptyRepo('repo-extra-409'), /HTTP 409/);
+  await assert.rejects(() => gw.getRepo('repo-multi-dot-409'), /HTTP 409/);
+  await assert.rejects(() => gw.isEmptyRepo('repo-multi-dot-409'), /HTTP 409/);
   await assert.rejects(() => gw.getRepo('repo-empty-body-409'), /HTTP 409/);
   await assert.rejects(() => gw.isEmptyRepo('repo-html-409'), /HTTP 409/);
   await assert.rejects(() => gw.getRepo('repo-cross-409'), /HTTP 409/);
@@ -2279,6 +2291,7 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
   await gw.deleteBranch('repo-empty-409', 'missing-422');
   await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'invalid-422'), /HTTP 422/);
   await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'extra-422'), /HTTP 422/);
+  await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'multi-dot-422'), /HTTP 422/);
   await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'empty-body-422'), /HTTP 422/);
   await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'html-422'), /HTTP 422/);
   await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'cross-422'), /HTTP 422/);
@@ -2433,4 +2446,305 @@ test('治理特殊仓 gov 与 .github 强制校验 Yantai governance required ch
     assert.ok(compliantCheck);
     assert.equal(compliantCheck.conclusion, 'action_required');
   }
+});
+
+test('/yantai sync 漂移恢复、conflict fail-closed 与 50 次 subrequest 预算守卫', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  fake.ensureRepo(BRAND.govRepo);
+
+  const baseline = {
+    ...desiredBaselineRuleset(),
+    id: 1,
+    source_type: 'Repository',
+    source: `${BRAND.orgName}/yantai-syncok`,
+  };
+  const govChecks = {
+    ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID),
+    id: 2,
+    source_type: 'Repository',
+    source: `${BRAND.orgName}/yantai-syncok`,
+  };
+
+  // 1. 仅删除 Yantai governance required checks（hasGovChecks: false）：
+  //    runDriftAuditCron 应幂等创建含 gov-checks-ruleset-missing 的告警 Issue；
+  //    /yantai sync（文件已最新）应选择性补回该 Ruleset、对齐设置与扩展/派生标签，复检合规且 hasGovChecks=true。
+  fake.ensureRepo('yantai-syncok');
+  fake.rulesets.set('yantai-syncok', [baseline]);
+  const hookFiles = loadHookFiles();
+  const extLabelsContent = JSON.stringify({ labels: [{ name: 'area:sync', description: '同步域' }] }, null, 2) + '\n';
+  const extTypesContent = JSON.stringify({ subtypes: [{ name: 'drift', extends: 'Bug', description: '配置漂移' }] }, null, 2) + '\n';
+  fake.files.set(
+    'yantai-syncok',
+    new Map([
+      ...Object.entries(managedFiles('yantai-syncok', hookFiles)),
+      ...Object.entries(partialManagedFiles()),
+      ...Object.entries(seedFiles('yantai-syncok')),
+      ['.github/gov-ext/labels.json', extLabelsContent],
+      ['.github/gov-ext/issue-types.json', extTypesContent],
+    ])
+  );
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, hookFiles };
+
+  const drift1 = await runDriftAuditCron(ctx);
+  const drift2 = await runDriftAuditCron(ctx);
+  assert.ok(drift1.includes('created:yantai-syncok'));
+  assert.ok(drift2.some((x) => x.startsWith('existing:yantai-syncok#')));
+  const driftIssue = (fake.issues.get(BRAND.govRepo) ?? []).find(
+    (i) => i.title === '[配置漂移] YantaiApp/yantai-syncok'
+  );
+  assert.ok(driftIssue);
+  assert.match(driftIssue.body, /`missing`/);
+  assert.match(driftIssue.body, /gov-checks-ruleset-missing/);
+
+  fake.actions.splice(0);
+  const syncOk = await runConsumerPatchSync(ctx, 'yantai-syncok', 'sync-ok-1');
+  assert.equal(syncOk.action, 'up-to-date');
+  assert.equal(syncOk.configReconciled, true);
+  assert.equal(syncOk.rulesetsRepaired, true);
+  assert.ok(fake.actions.includes('align:yantai-syncok'));
+  assert.ok(fake.actions.includes('labels:yantai-syncok:area:sync,subtype:drift'));
+  assert.deepEqual(
+    fake.actions.filter((a) => a.startsWith('ruleset:')),
+    [`ruleset:yantai-syncok:${BRAND.rulesetGovChecks}`]
+  );
+  const afterEval = evaluateRulesets(fake.rulesets.get('yantai-syncok') ?? [], 'yantai-syncok', {
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+  });
+  assert.equal(afterEval.status, 'compliant');
+  assert.equal(afterEval.hasGovChecks, true);
+
+  // 2. rulesets 为 conflict（存在未受管 main ruleset）或扩展区 JSON 畸形时：零写入返回 conflict。
+  fake.ensureRepo('yantai-conflict');
+  fake.rulesets.set('yantai-conflict', [
+    baseline,
+    govChecks,
+    {
+      name: 'Unmanaged Main Rule',
+      target: 'branch',
+      enforcement: 'active',
+      conditions: { ref_name: { include: ['refs/heads/main'], exclude: [] } },
+      rules: [],
+    },
+  ]);
+  fake.files.set(
+    'yantai-conflict',
+    new Map([
+      ...Object.entries(managedFiles('yantai-conflict', hookFiles)),
+      ...Object.entries(partialManagedFiles()),
+      ...Object.entries(seedFiles('yantai-conflict')),
+    ])
+  );
+  fake.actions.splice(0);
+  const rsConflict = await runConsumerPatchSync(ctx, 'yantai-conflict', 'sync-conflict-rs');
+  assert.equal(rsConflict.action, 'conflict');
+  assert.ok(rsConflict.conflicts?.some((c) => c.includes('unmanaged-main-ruleset')));
+  assert.equal(fake.actions.length, 0);
+
+  fake.ensureRepo('yantai-badext');
+  fake.rulesets.set('yantai-badext', [baseline]);
+  fake.files.set(
+    'yantai-badext',
+    new Map([
+      ...Object.entries(managedFiles('yantai-badext', hookFiles)),
+      ...Object.entries(partialManagedFiles()),
+      ...Object.entries(seedFiles('yantai-badext')),
+      ['.github/gov-ext/labels.json', '{not valid json'],
+    ])
+  );
+  fake.actions.splice(0);
+  const extConflict = await runConsumerPatchSync(ctx, 'yantai-badext', 'sync-conflict-ext');
+  assert.equal(extConflict.action, 'conflict');
+  assert.ok(extConflict.conflicts?.some((c) => c.includes('.github/gov-ext/labels.json')));
+  assert.equal(fake.actions.length, 0);
+
+  // 3. 治理特殊仓 gov：仅恢复配置/标签/Rulesets，不读取也不写入消费仓受管文件。
+  fake.rulesets.set(BRAND.govRepo, [{ ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${BRAND.govRepo}` }]);
+  fake.actions.splice(0);
+  const govSync = await runConsumerPatchSync(ctx, BRAND.govRepo, 'sync-gov-1');
+  assert.equal(govSync.action, 'up-to-date');
+  assert.equal(govSync.configReconciled, true);
+  assert.equal(govSync.rulesetsRepaired, true);
+  assert.ok(fake.actions.includes(`align:${BRAND.govRepo}`));
+  assert.ok(fake.actions.includes(`labels:${BRAND.govRepo}:`));
+  assert.ok(fake.actions.includes(`ruleset:${BRAND.govRepo}:${BRAND.rulesetGovChecks}`));
+  assert.equal(fake.prs.get(BRAND.govRepo)?.length ?? 0, 0);
+
+  // 4. 基于真实 createGitHubGateway 与计数 fetch 验证 subrequest 预算（<= 45 开 PR，<= 40 完整配置恢复）。
+  const pem = await generateEphemeralPkcs8Pem();
+  const creds: FourAppCredentials = {
+    admin: { appId: ADMIN_APP_ID, installationId: 1, privateKeyPem: pem },
+    writer: { appId: 103, installationId: 2, privateKeyPem: pem },
+    reviewer: { appId: REVIEWER_APP_ID, installationId: 3, privateKeyPem: pem },
+    merger: { appId: 104, installationId: 4, privateKeyPem: pem },
+  };
+
+  async function runBudgetScenario(mode: 'recover-all' | 'patch-pr-with-ruleset-drift'): Promise<{ fetchCount: number; action: string }> {
+    const repoName = mode === 'recover-all' ? 'yantai-budget-cfg' : 'yantai-budget-pr';
+    const baseBundle: Record<string, string> = {
+      ...managedFiles(repoName, hookFiles),
+      ...partialManagedFiles(),
+      ...seedFiles(repoName),
+    };
+    if (mode === 'patch-pr-with-ruleset-drift') {
+      // 模拟缺少 1 个扩展文件以触发真实新建 M0.1 PR 分支。
+      delete baseBundle['PROJECT.md'];
+    }
+    const rulesetList: Array<Record<string, unknown>> =
+      mode === 'recover-all'
+        ? []
+        : [];
+    let fetchCount = 0;
+    const budgetFetch: typeof fetch = async (input, init = {}) => {
+      fetchCount += 1;
+      const url = new URL(String(input));
+      const method = String(init.method ?? 'GET').toUpperCase();
+      if (method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(url.pathname)) {
+        return new Response(JSON.stringify({ token: `tok_${fetchCount}` }), { status: 201 });
+      }
+      if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}`) {
+        return new Response(
+          JSON.stringify({ id: 777, name: repoName, owner: { login: 'YantaiApp' }, default_branch: 'main', private: false, fork: false, archived: false }),
+          { status: 200 }
+        );
+      }
+      if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}/git/ref/heads/main`) {
+        return new Response(JSON.stringify({ object: { sha: 'a'.repeat(64) } }), { status: 200 });
+      }
+      if (method === 'GET' && url.pathname.startsWith(`/repos/YantaiApp/${repoName}/contents/`)) {
+        const rel = decodeURIComponent(url.pathname.slice(`/repos/YantaiApp/${repoName}/contents/`.length));
+        if (Object.hasOwn(baseBundle, rel)) {
+          const encoded = Buffer.from(baseBundle[rel], 'utf8').toString('base64');
+          return new Response(JSON.stringify({ type: 'file', encoding: 'base64', content: encoded }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+      }
+      if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}/rulesets`) {
+        return new Response(JSON.stringify(rulesetList), { status: 200 });
+      }
+      if (method === 'POST' && url.pathname === `/repos/YantaiApp/${repoName}/rulesets`) {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        const created = { ...body, id: rulesetList.length + 1, source_type: 'Repository', source: `YantaiApp/${repoName}` };
+        rulesetList.push(created);
+        return new Response(JSON.stringify(created), { status: 201 });
+      }
+      if (method === 'PATCH' && url.pathname === `/repos/YantaiApp/${repoName}`) {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      if (method === 'PUT' && (url.pathname.endsWith('/vulnerability-alerts') || url.pathname.endsWith('/automated-security-fixes'))) {
+        return new Response(null, { status: 204 });
+      }
+      if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}/labels`) {
+        return new Response(JSON.stringify([...COLLAB_DEFAULT_LABELS, ...MANAGED_GOV_LABELS]), { status: 200 });
+      }
+      if (method === 'POST' && url.pathname === `/repos/YantaiApp/${repoName}/labels`) {
+        return new Response(JSON.stringify({}), { status: 201 });
+      }
+      if (method === 'PATCH' && url.pathname.startsWith(`/repos/YantaiApp/${repoName}/labels/`)) {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}/milestones`) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (method === 'POST' && url.pathname === `/repos/YantaiApp/${repoName}/milestones`) {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        return new Response(JSON.stringify({ number: 1, title: body.title, description: body.description, state: 'open' }), { status: 201 });
+      }
+      if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}/issues`) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (method === 'POST' && url.pathname === `/repos/YantaiApp/${repoName}/issues`) {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        return new Response(JSON.stringify({ number: 2, title: body.title, body: body.body, state: 'open', milestone: { number: 1 } }), { status: 201 });
+      }
+      if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}/pulls`) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}/git/commits/${'a'.repeat(64)}`) {
+        return new Response(JSON.stringify({ tree: { sha: 't'.repeat(64) } }), { status: 200 });
+      }
+      if (method === 'POST' && url.pathname === `/repos/YantaiApp/${repoName}/git/trees`) {
+        return new Response(JSON.stringify({ sha: 'u'.repeat(64) }), { status: 201 });
+      }
+      if (method === 'POST' && url.pathname === `/repos/YantaiApp/${repoName}/git/commits`) {
+        return new Response(JSON.stringify({ sha: 'c'.repeat(64) }), { status: 201 });
+      }
+      if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}/git/ref/heads/chore/gov-sync-m0-1`) {
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+      }
+      if (method === 'POST' && url.pathname === `/repos/YantaiApp/${repoName}/git/refs`) {
+        return new Response(JSON.stringify({}), { status: 201 });
+      }
+      if (method === 'POST' && url.pathname === `/repos/YantaiApp/${repoName}/pulls`) {
+        return new Response(JSON.stringify({ number: 3, state: 'open', draft: false, title: 'sync', body: 'Closes #2', base: { ref: 'main', sha: 'a'.repeat(64) }, head: { ref: 'chore/gov-sync-m0-1', sha: 'c'.repeat(64) }, user: { login: 'yantai-writer[bot]' }, labels: [] }), { status: 201 });
+      }
+      return new Response(JSON.stringify({ message: `unexpected ${method} ${url.pathname}` }), { status: 500 });
+    };
+    const gw = createGitHubGateway(creds, { fetchImpl: budgetFetch });
+    const res = await runConsumerPatchSync(
+      { db, gh: gw, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, hookFiles },
+      repoName,
+      `budget-${mode}`
+    );
+    return { fetchCount, action: res.action };
+  }
+
+  const recoverBudget = await runBudgetScenario('recover-all');
+  assert.equal(recoverBudget.action, 'up-to-date');
+  assert.ok(recoverBudget.fetchCount <= 40, `完整配置恢复子请求应 <= 40，实际为 ${recoverBudget.fetchCount}`);
+
+  const patchBudget = await runBudgetScenario('patch-pr-with-ruleset-drift');
+  assert.equal(patchBudget.action, 'patch-pr-opened');
+  assert.ok(patchBudget.fetchCount <= 45, `开 M0.1 PR + 双 Ruleset 修复子请求应 <= 45，实际为 ${patchBudget.fetchCount}`);
+});
+
+test('DRIFT_AUDIT_CRON 可选变量覆盖默认 6 小时漂移巡检 Cron 且不影响 PR 补扫 Cron', async () => {
+  const { db, raw } = createSqliteD1();
+  await setAutomationControl(db, {
+    controlKey: 'cron_enabled',
+    enabled: true,
+    changedAt: '2026-12-26T00:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '验证 DRIFT_AUDIT_CRON',
+  });
+  await recordDelivery(db, {
+    deliveryId: 'old-custom-cron-done',
+    event: 'pull_request',
+    action: 'opened',
+    repository: 'yantai-core',
+    receivedAt: '2026-10-01T00:00:00Z',
+  });
+  raw.prepare(`UPDATE deliveries SET status='done', processed_at='2026-10-01T00:01:00Z' WHERE delivery_id='old-custom-cron-done'`).run();
+
+  const fake = makeFakeGitHub();
+  fake.ensureRepo(BRAND.govRepo);
+  fake.ensureRepo('yantai-cron-drift');
+  fake.rulesets.set('yantai-cron-drift', [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/yantai-cron-drift` },
+  ]);
+
+  const logs: string[] = [];
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now: () => '2026-12-26T02:05:00Z',
+    logger: (_level, msg) => logs.push(msg),
+  });
+  const env = { ...makeEnv(db, []), DRIFT_AUDIT_CRON: '*/5 * * * *' };
+
+  // */15 * * * * 仍执行 PR 补扫，不触发漂移巡检或清理过期投递。
+  await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: Date.parse('2026-12-26T02:05:00Z') }, env);
+  assert.ok(logs.some((m) => m.includes('PR 定时巡检完成')));
+  assert.equal((fake.issues.get(BRAND.govRepo) ?? []).length, 0);
+
+  // */5 * * * * 命中 DRIFT_AUDIT_CRON，执行漂移巡检与 30 天投递清理。
+  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: Date.parse('2026-12-26T02:05:00Z') }, env);
+  assert.ok(logs.some((m) => m.includes('配置漂移巡检完成') && m.includes('清理过期投递 1 条')));
+  assert.equal(
+    (fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === '[配置漂移] YantaiApp/yantai-cron-drift').length,
+    1
+  );
+  const remaining = raw.prepare(`SELECT delivery_id FROM deliveries WHERE delivery_id='old-custom-cron-done'`).all();
+  assert.equal(remaining.length, 0);
 });

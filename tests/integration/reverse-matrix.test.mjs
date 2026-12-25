@@ -17,6 +17,7 @@ import {
   buildM0PatchBlueprint,
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
+  evaluateRulesets,
   managedFiles,
   partialManagedFiles,
   seedFiles,
@@ -31,7 +32,7 @@ import {
 import { getLatestRevocationAt, setAutomationControl } from '../../services/db.ts';
 import { createGitHubGateway } from '../../services/github-client.ts';
 import { createGovernanceWorker } from '../../services/index.ts';
-import { runConsumerPatchSync, runEmptyRepoOnboarding } from '../../services/orchestrator.ts';
+import { runConsumerPatchSync, runDriftAuditCron, runEmptyRepoOnboarding } from '../../services/orchestrator.ts';
 import {
   SECURITY_HEADERS,
   computeHmacSha256Hex,
@@ -881,6 +882,34 @@ test('R-11 自动合并与 M0.x：熔断关闭或库异常零合并、M0.x 拒�
   assert.equal(patchPr.state, 'closed');
   assert.equal(patchIssue.state, 'closed');
   assert.equal(patchMs.state, 'closed');
+
+  // 5. 缺失 Yantai governance required checks 时，漂移巡检告警且 /yantai sync 选择性补回并复检合规。
+  mock.rulesets.set('yantai-merge', [
+    { ...desiredBaselineRuleset(), id: 1, source_type: 'Repository', source: `${BRAND.orgName}/yantai-merge` },
+  ]);
+  const fullBundle = {
+    ...managedFiles('yantai-merge'),
+    ...partialManagedFiles(),
+    ...seedFiles('yantai-merge'),
+  };
+  for (const [p, c] of Object.entries(fullBundle)) {
+    mock.setFile('yantai-merge', p, c, 'main');
+  }
+  if (!mock.repos.has(BRAND.govRepo)) {
+    setupCompliantRepo(mock, BRAND.govRepo);
+  }
+  const alerts1 = await runDriftAuditCron(ctx);
+  assert.ok(alerts1.includes('created:yantai-merge'));
+  const recoverRes = await runConsumerPatchSync(ctx, 'yantai-merge', 'r11-recover');
+  assert.equal(recoverRes.action, 'up-to-date');
+  assert.equal(recoverRes.configReconciled, true);
+  assert.equal(recoverRes.rulesetsRepaired, true);
+  const recheck = evaluateRulesets(mock.rulesets.get('yantai-merge') ?? [], 'yantai-merge', {
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+  });
+  assert.equal(recheck.status, 'compliant');
+  assert.equal(recheck.hasGovChecks, true);
 });
 
 test('R-12 本地跨平台钩子：全量拦截规则、局部受管块外放行与 LF 语义一致', () => {

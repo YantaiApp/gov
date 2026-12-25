@@ -11,12 +11,19 @@ import {
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
   evaluateRulesets,
+  EXT_ISSUE_TYPES_PATH,
+  EXT_LABELS_PATH,
+  isGovernanceSpecialRepo,
   managedFiles,
   mergeManagedFile,
+  parseExtIssueTypes,
+  parseExtLabels,
   partialManagedFiles,
   seedFiles,
+  subtypeLabelsFromDefs,
   validateConsumerRepoName,
   validateRepoName,
+  type LabelDef,
 } from '../packages/core/index.ts';
 import {
   buildSubmittedReviewResult,
@@ -58,6 +65,8 @@ export type OnboardingResult = Readonly<{
 
 export type PatchSyncResult = Readonly<{
   action: 'patch-pr-opened' | 'up-to-date' | 'conflict' | 'skipped' | 'lease-busy';
+  configReconciled?: boolean;
+  rulesetsRepaired?: boolean;
   milestoneTitle?: string;
   issueNumber?: number;
   prNumber?: number;
@@ -259,6 +268,35 @@ export async function runEmptyRepoOnboarding(
   }
 }
 
+async function repairMissingOrDriftedRulesets(
+  ctx: OrchestratorContext,
+  repoName: string,
+  currentRulesets: readonly unknown[],
+  evalResult: ReturnType<typeof evaluateRulesets>
+): Promise<boolean> {
+  const baselineNeedsRepair =
+    evalResult.status === 'missing' ||
+    evalResult.drift.includes('baseline-ruleset-missing') ||
+    evalResult.drift.includes('baseline-ruleset-drift');
+  const govChecksNeedsRepair =
+    !evalResult.hasGovChecks || evalResult.drift.includes('gov-checks-ruleset-drift');
+
+  if (!baselineNeedsRepair && !govChecksNeedsRepair) {
+    return false;
+  }
+  if (baselineNeedsRepair) {
+    await ctx.gh.ensureRuleset(repoName, desiredBaselineRuleset(), currentRulesets);
+  }
+  if (govChecksNeedsRepair) {
+    await ctx.gh.ensureRuleset(
+      repoName,
+      desiredGovChecksRuleset(ctx.adminAppId, ctx.reviewerAppId),
+      currentRulesets
+    );
+  }
+  return true;
+}
+
 export async function runConsumerPatchSync(
   ctx: OrchestratorContext,
   repoName: string,
@@ -267,7 +305,7 @@ export async function runConsumerPatchSync(
 ): Promise<PatchSyncResult> {
   const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
   const repo = await ctx.gh.getRepo(repoName);
-  const check = isCompliantPublicRepo(repo, false, true);
+  const check = isCompliantPublicRepo(repo, true, true);
   if (!check.ok) {
     return { action: 'skipped', reason: check.reason };
   }
@@ -278,12 +316,37 @@ export async function runConsumerPatchSync(
   }
 
   try {
+    // 治理特殊仓（gov 与 .github）仅恢复仓库设置、标签与治理 Rulesets，严禁进入消费仓受管文件读取或建 PR 分支。
+    if (isGovernanceSpecialRepo(repo.name)) {
+      const currentRulesets = await ctx.gh.getRulesets(repo.name);
+      const evalResult = evaluateRulesets(currentRulesets, repo.name, {
+        adminAppId: ctx.adminAppId,
+        reviewerAppId: ctx.reviewerAppId,
+      });
+      if (evalResult.status === 'conflict') {
+        return { action: 'conflict', conflicts: evalResult.drift.map((d) => `rulesets: ${d}`) };
+      }
+      await ctx.gh.alignRepoSettings(repo.name);
+      await ctx.gh.reconcileRepoLabels(repo.name, []);
+      const rulesetsRepaired = await repairMissingOrDriftedRulesets(
+        ctx,
+        repo.name,
+        currentRulesets,
+        evalResult
+      );
+      return { action: 'up-to-date', configReconciled: true, rulesetsRepaired };
+    }
+
     const desired = buildDesiredConsumerBundle(repo.name, ctx.hookFiles ?? {});
     const toWrite: Record<string, string> = {};
     const conflicts: string[] = [];
+    let extLabelsRaw: string | null = null;
+    let extIssueTypesRaw: string | null = null;
 
     for (const [path, desiredContent] of Object.entries(desired)) {
       const existing = await ctx.gh.getFileContent(repo.owner, repo.name, path, 'main');
+      if (path === EXT_LABELS_PATH) extLabelsRaw = existing;
+      if (path === EXT_ISSUE_TYPES_PATH) extIssueTypesRaw = existing;
       const merged = mergeManagedFile(path, existing, desiredContent, repo.name);
       if (merged.action === 'conflict') {
         conflicts.push(`${path}: ${merged.reason}`);
@@ -292,12 +355,57 @@ export async function runConsumerPatchSync(
       }
     }
 
+    const customLabels: LabelDef[] = [];
+    if (extLabelsRaw !== null) {
+      try {
+        customLabels.push(...parseExtLabels(extLabelsRaw));
+      } catch (err) {
+        conflicts.push(`${EXT_LABELS_PATH}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (extIssueTypesRaw !== null) {
+      try {
+        customLabels.push(...subtypeLabelsFromDefs(parseExtIssueTypes(extIssueTypesRaw)));
+      } catch (err) {
+        conflicts.push(`${EXT_ISSUE_TYPES_PATH}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
     if (conflicts.length > 0) {
       return { action: 'conflict', conflicts };
     }
-    if (Object.keys(toWrite).length === 0) {
-      return { action: 'up-to-date' };
+
+    const currentRulesets = await ctx.gh.getRulesets(repo.name);
+    const evalResult = evaluateRulesets(currentRulesets, repo.name, {
+      adminAppId: ctx.adminAppId,
+      reviewerAppId: ctx.reviewerAppId,
+    });
+    if (evalResult.status === 'conflict') {
+      return { action: 'conflict', conflicts: evalResult.drift.map((d) => `rulesets: ${d}`) };
     }
+
+    const hasFileUpdates = Object.keys(toWrite).length > 0;
+    if (!hasFileUpdates) {
+      // 无受管文件差异的常规恢复路径：完整对齐仓库设置、标签与选择性修复 Rulesets。
+      await ctx.gh.alignRepoSettings(repo.name);
+      await ctx.gh.reconcileRepoLabels(repo.name, customLabels);
+      const rulesetsRepaired = await repairMissingOrDriftedRulesets(
+        ctx,
+        repo.name,
+        currentRulesets,
+        evalResult
+      );
+      return { action: 'up-to-date', configReconciled: true, rulesetsRepaired };
+    }
+
+    // 需新建 M0.1 补丁 PR（约 13 次子请求）时仅选择性修复 Rulesets，避免触及 Cloudflare Workers 50 次 subrequest 上限；
+    // 设置与标签全量同步留待 PR 合入后或无差异轮次 /yantai sync 补齐。
+    const rulesetsRepaired = await repairMissingOrDriftedRulesets(
+      ctx,
+      repo.name,
+      currentRulesets,
+      evalResult
+    );
 
     const milestones = await ctx.gh.listMilestones(repo.name);
     const openPatchMilestone = milestones.find((m) => m.state === 'open' && M0_PATCH_RE.test(m.title));
@@ -348,6 +456,8 @@ export async function runConsumerPatchSync(
     // 安全硬约束：已有消费仓 M0.x 补丁 PR 严禁在此自动合并，一律交由流程 C 等待人工确认。
     return {
       action: 'patch-pr-opened',
+      configReconciled: false,
+      rulesetsRepaired,
       milestoneTitle: milestone.title,
       issueNumber: patchIssue.number,
       prNumber: pr.number,
@@ -787,7 +897,18 @@ export async function runDriftAuditCron(ctx: OrchestratorContext): Promise<reado
       adminAppId: ctx.adminAppId,
       reviewerAppId: ctx.reviewerAppId,
     });
-    if (evalResult.status === 'compliant') continue;
+    if (evalResult.status === 'compliant' && evalResult.hasGovChecks) continue;
+
+    const driftItems = [...evalResult.drift];
+    if (
+      !evalResult.hasGovChecks &&
+      evalResult.status !== 'conflict' &&
+      !driftItems.includes('gov-checks-ruleset-missing')
+    ) {
+      driftItems.push('gov-checks-ruleset-missing');
+    }
+    const reportedStatus =
+      evalResult.status === 'compliant' && !evalResult.hasGovChecks ? 'missing' : evalResult.status;
 
     const title = `[配置漂移] ${BRAND.orgName}/${repo.name}`;
     const existing = govIssues.find((i) => i.title === title);
@@ -797,7 +918,7 @@ export async function runDriftAuditCron(ctx: OrchestratorContext): Promise<reado
         body: [
           '### 实际行为',
           '',
-          `定时巡检发现仓库 \`${BRAND.orgName}/${repo.name}\` 的规则集状态为 \`${evalResult.status}\`，漂移项：\`${evalResult.drift.join(', ')}\`。`,
+          `定时巡检发现仓库 \`${BRAND.orgName}/${repo.name}\` 的规则集状态为 \`${reportedStatus}\`，漂移项：\`${driftItems.join(', ')}\`。`,
           '',
           '### 预期行为',
           '',
