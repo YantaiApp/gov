@@ -5,6 +5,8 @@ import {
   COLLAB_DEFAULT_LABELS,
   reconcileLabels,
   type LabelDef,
+  type ReconcileLabelsOptions,
+  type ReconcileLabelsResult,
 } from '../packages/core/index.ts';
 import type {
   BlockerEntry,
@@ -67,9 +69,17 @@ export type GitHubGateway = Readonly<{
   getRepo: (repo: string) => Promise<RepoDetails>;
   isEmptyRepo: (repo: string) => Promise<boolean>;
   alignRepoSettings: (repo: string) => Promise<void>;
-  reconcileRepoLabels: (repo: string, customLabels?: readonly LabelDef[]) => Promise<void>;
+  reconcileRepoLabels: (
+    repo: string,
+    customLabels?: readonly LabelDef[],
+    options?: ReconcileLabelsOptions
+  ) => Promise<ReconcileLabelsResult>;
   getRulesets: (repo: string) => Promise<unknown[]>;
-  ensureRuleset: (repo: string, desired: Record<string, unknown>) => Promise<void>;
+  ensureRuleset: (
+    repo: string,
+    desired: Record<string, unknown>,
+    existingRulesets?: readonly unknown[]
+  ) => Promise<void>;
   listMilestones: (repo: string) => Promise<readonly MilestoneSummary[]>;
   createMilestone: (repo: string, title: string, description: string) => Promise<MilestoneSummary>;
   closeMilestone: (repo: string, milestoneNumber: number) => Promise<void>;
@@ -233,7 +243,7 @@ function classifyObjectFormatFromSha(sha: string | null | undefined): string {
 }
 
 function normalizeGitHubErrorMessage(message: string): string {
-  return message.trim().toLowerCase().replace(/\.+$/, '');
+  return message.trim().toLowerCase().replace(/\.$/, '');
 }
 
 async function readGitHubErrorMessage(res: Response): Promise<string> {
@@ -405,21 +415,25 @@ export function createGitHubGateway(
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/vulnerability-alerts`, { method: 'PUT' });
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/automated-security-fixes`, { method: 'PUT' });
     },
-    reconcileRepoLabels: async (repo, customLabels = []) => {
+    reconcileRepoLabels: async (repo, customLabels = [], options) => {
       // reconcileLabels 内部已包含 MANAGED_GOV_LABELS，此处仅传入协作默认标签与消费仓扩展标签避免重复创建。
       const extras = [...COLLAB_DEFAULT_LABELS, ...customLabels].filter(
         (l, idx, arr) => arr.findIndex((x) => x.name.toLowerCase() === l.name.toLowerCase()) === idx
       );
-      await reconcileLabels(extras, {
-        list: () => request<unknown[]>('admin', repo, `/repos/${BRAND.orgName}/${repo}/labels?per_page=100`),
-        create: (label) =>
-          request('admin', repo, `/repos/${BRAND.orgName}/${repo}/labels`, { method: 'POST', body: label }),
-        update: (name, label) =>
-          request('admin', repo, `/repos/${BRAND.orgName}/${repo}/labels/${encodeURIComponent(name)}`, {
-            method: 'PATCH',
-            body: label,
-          }),
-      });
+      return reconcileLabels(
+        extras,
+        {
+          list: () => request<unknown[]>('admin', repo, `/repos/${BRAND.orgName}/${repo}/labels?per_page=100`),
+          create: (label) =>
+            request('admin', repo, `/repos/${BRAND.orgName}/${repo}/labels`, { method: 'POST', body: label }),
+          update: (name, label) =>
+            request('admin', repo, `/repos/${BRAND.orgName}/${repo}/labels/${encodeURIComponent(name)}`, {
+              method: 'PATCH',
+              body: label,
+            }),
+        },
+        options
+      );
     },
     getRulesets: async (repo) => {
       const summaries = await request<Array<Record<string, unknown>>>(
@@ -446,14 +460,16 @@ export function createGitHubGateway(
         })
       );
     },
-    ensureRuleset: async (repo, desired) => {
-      const existing = await request<Array<Record<string, unknown>>>(
-        'admin',
-        repo,
-        `/repos/${BRAND.orgName}/${repo}/rulesets?includes_parents=false`
-      );
-      const hit = existing.find((r) => r.name === desired.name);
-      if (hit && typeof hit.id === 'number') {
+    ensureRuleset: async (repo, desired, existingRulesets) => {
+      const existing = Array.isArray(existingRulesets)
+        ? (existingRulesets as Array<Record<string, unknown>>)
+        : await request<Array<Record<string, unknown>>>(
+            'admin',
+            repo,
+            `/repos/${BRAND.orgName}/${repo}/rulesets?includes_parents=false`
+          );
+      const hit = existing.find((r) => r && typeof r === 'object' && r.name === desired.name);
+      if (hit && typeof hit.id === 'number' && Number.isSafeInteger(hit.id) && hit.id > 0) {
         await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/rulesets/${hit.id}`, {
           method: 'PUT',
           body: desired,

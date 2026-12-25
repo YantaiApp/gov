@@ -126,4 +126,50 @@ test('reconcileLabels 支持幂等创建、更新、冲突保护与并发 422 �
   assert.deepEqual(second.created, []);
   assert.deepEqual(second.updated, []);
   assert.deepEqual(second.conflicts, []);
+  assert.deepEqual(second.pending, []);
+});
+
+test('reconcileLabels 支持 maxWrites 有界分批续跑并拒绝非法上限值', async () => {
+  const store = new Map<string, LabelDef>();
+  const custom: LabelDef[] = [
+    { name: 'area:a', color: '1d76db', description: '[Ext] 模块 A' },
+    { name: 'area:b', color: '1d76db', description: '[Ext] 模块 B' },
+    { name: 'area:c', color: '1d76db', description: '[Ext] 模块 C' },
+  ];
+  let writes = 0;
+  const io = {
+    async list() {
+      return [...store.values()];
+    },
+    async create(label: LabelDef) {
+      writes += 1;
+      store.set(label.name, label);
+      return label;
+    },
+    async update(name: string, label: LabelDef) {
+      writes += 1;
+      store.set(name, label);
+      return label;
+    },
+  };
+
+  await assert.rejects(() => reconcileLabels(custom, io, { maxWrites: -1 }), RangeError);
+  await assert.rejects(() => reconcileLabels(custom, io, { maxWrites: 1.5 }), RangeError);
+
+  const expectedTotal = MANAGED_GOV_LABELS.length + custom.length;
+  const batch1 = await reconcileLabels(custom, io, { maxWrites: 4 });
+  assert.equal(batch1.created.length, 4);
+  assert.equal(writes, 4);
+  assert.equal(batch1.pending.length, expectedTotal - 4);
+
+  const batch2 = await reconcileLabels(custom, io, { maxWrites: expectedTotal });
+  assert.equal(batch2.created.length, expectedTotal - 4);
+  assert.deepEqual(batch2.pending, []);
+  assert.deepEqual(batch2.conflicts, []);
+  assert.equal(store.size, expectedTotal);
+
+  const batch3 = await reconcileLabels(custom, io, { maxWrites: 4 });
+  assert.deepEqual(batch3.created, []);
+  assert.deepEqual(batch3.updated, []);
+  assert.deepEqual(batch3.pending, []);
 });

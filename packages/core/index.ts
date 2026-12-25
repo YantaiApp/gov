@@ -31,6 +31,8 @@ export {
   type ExtSubtypeDef,
   type LabelDef,
   type LabelIO,
+  type ReconcileLabelsOptions,
+  type ReconcileLabelsResult,
 } from './ext-schema.ts';
 export {
   isManagedPath,

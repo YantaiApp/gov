@@ -63,6 +63,7 @@ export type WorkerEnv = {
   MERGER_INSTALLATION_ID: string;
   MERGER_KEY: string;
   REVIEW_VERIFIER_PUBLIC_KEY?: string;
+  DRIFT_AUDIT_CRON?: string;
 };
 
 export type WorkerDeps = Readonly<{
@@ -357,7 +358,8 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
 
       const ctx = buildOrchestratorCtx(env);
       try {
-        if (controller.cron === '0 */6 * * *') {
+        const driftCron = env.DRIFT_AUDIT_CRON?.trim() || '0 */6 * * *';
+        if (controller.cron === driftCron) {
           const alerts = await runDriftAuditCron(ctx);
           const cutoffIso = new Date(Date.parse(now()) - 30 * 24 * 60 * 60 * 1000).toISOString();
           const pruned = await pruneExpiredDeliveries(env.DB, cutoffIso);
