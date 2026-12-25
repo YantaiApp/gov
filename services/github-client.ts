@@ -50,6 +50,12 @@ export type OpenIssueSummary = Readonly<{
   body: string;
 }>;
 
+export type ClosedIssueSummary = Readonly<{
+  number: number;
+  state: string;
+  milestone: Readonly<{ number: number; title: string; state: string }> | null;
+}>;
+
 export type PullRequestDetail = PullRequestSnapshot &
   Readonly<{
     headRef: string;
@@ -72,6 +78,7 @@ export type GitHubGateway = Readonly<{
     repo: string,
     input: { title: string; body: string; milestoneNumber?: number; labels?: readonly string[]; type?: string }
   ) => Promise<OpenIssueSummary>;
+  closeIssue: (repo: string, issueNumber: number) => Promise<ClosedIssueSummary>;
   createInitialRootCommit: (repo: string, files: Readonly<Record<string, string>>) => Promise<string>;
   upsertBranchWithFiles: (
     repo: string,
@@ -496,6 +503,30 @@ export function createGitHubGateway(
         state: String(item.state ?? 'open'),
         milestoneNumber: typeof milestone?.number === 'number' ? milestone.number : null,
         body: String(item.body ?? ''),
+      };
+    },
+    closeIssue: async (repo, issueNumber) => {
+      const item = await request<Record<string, unknown>>(
+        'admin',
+        repo,
+        `/repos/${BRAND.orgName}/${repo}/issues/${issueNumber}`,
+        {
+          method: 'PATCH',
+          body: { state: 'closed', state_reason: 'completed' },
+        }
+      );
+      const milestone = item.milestone as Record<string, unknown> | null | undefined;
+      return {
+        number: Number(item.number ?? issueNumber),
+        state: String(item.state ?? 'closed'),
+        milestone:
+          milestone && typeof milestone.number === 'number'
+            ? {
+                number: milestone.number,
+                title: String(milestone.title ?? ''),
+                state: String(milestone.state ?? 'open'),
+              }
+            : null,
       };
     },
     createInitialRootCommit: async (repo, files) => {

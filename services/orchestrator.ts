@@ -218,6 +218,9 @@ export async function runEmptyRepoOnboarding(
       `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`
     );
     await ctx.gh.deleteBranch(repo.name, branch);
+    if (m0Issue.state !== 'closed') {
+      await ctx.gh.closeIssue(repo.name, m0Issue.number);
+    }
 
     await ctx.gh.ensureRuleset(repo.name, desiredGovChecksRuleset(ctx.adminAppId, ctx.reviewerAppId));
     if (m0.state !== 'closed') {
@@ -493,6 +496,21 @@ export async function processPullRequest(
 
   const mergeSha = await ctx.gh.squashMergePullRequest(repoName, prNumber, evaluation.headSha, pr.title);
   await ctx.gh.deleteBranch(repoName, pr.headRef);
+  // yantai-merger 按四权分立不具备 issues:write，合并成功后由 yantai-admin 显式关闭 Closes 关联单与开放的 M0.x 补丁里程碑。
+  if (
+    evaluation.issueRef &&
+    evaluation.issueRef.closesIssue &&
+    evaluation.issueRef.repo.toLowerCase() === repoName.toLowerCase()
+  ) {
+    const closed = await ctx.gh.closeIssue(repoName, evaluation.issueRef.number);
+    if (
+      closed.milestone &&
+      closed.milestone.state !== 'closed' &&
+      M0_PATCH_RE.test(closed.milestone.title)
+    ) {
+      await ctx.gh.closeMilestone(repoName, closed.milestone.number);
+    }
+  }
   return { action: 'merged', evaluation, mergeSha };
 }
 

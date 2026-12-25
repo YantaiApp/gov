@@ -229,6 +229,23 @@ function makeFakeGitHub() {
       actions.push(`issue:create:${name}:${input.title}`);
       return item;
     },
+    closeIssue: async (name, issueNumber) => {
+      const arr = issues.get(name) ?? [];
+      const idx = arr.findIndex((i) => i.number === issueNumber);
+      let milestone: { number: number; title: string; state: string } | null = null;
+      if (idx >= 0) {
+        const cur = arr[idx];
+        arr[idx] = { ...cur, state: 'closed' };
+        if (cur.milestoneNumber !== null) {
+          const m = (milestones.get(name) ?? []).find((x) => x.number === cur.milestoneNumber);
+          if (m) milestone = { number: m.number, title: m.title, state: m.state };
+        }
+      }
+      const det = issueDetails.get(`${name}#${issueNumber}`);
+      if (det) issueDetails.set(`${name}#${issueNumber}`, { ...det, state: 'closed' });
+      actions.push(`issue:close:${name}#${issueNumber}`);
+      return { number: issueNumber, state: 'closed', milestone };
+    },
     createInitialRootCommit: async (name, map) => {
       emptyRepos.delete(name);
       const bucket = files.get(name) ?? new Map();
@@ -578,6 +595,7 @@ test('空仓 M0 全自动接入与重投幂等，同时跳过私有与非法名�
 
   const first = await runEmptyRepoOnboarding(ctx, 'yantai-new', 'h1');
   assert.equal(first.action, 'onboarded');
+  assert.ok(fake.actions.includes(`issue:close:yantai-new#${first.issueNumber}`));
   assert.equal(fake.milestones.get('yantai-new')?.[0].state, 'closed');
   assert.ok(fake.actions.includes(`ruleset:yantai-new:${BRAND.rulesetGovChecks}`));
 
@@ -776,6 +794,9 @@ test('PR 三阶段检查、非管理员 /yantai revoke 拦截、熔断保护与�
   await worker.queue({ messages: [{ body: evApprove2, ack: () => {}, retry: () => {} }] }, env);
   assert.deepEqual(fake.mergedShas, [`yantai-core#10@${HEAD_SHA}`]);
   assert.ok(fake.actions.includes('delete-branch:yantai-core:feat/1-core'));
+  // Refs #N 模式合并后严禁关闭关联 Issue。
+  assert.equal(fake.actions.includes(`issue:close:yantai-core#${issue.number}`), false);
+  assert.equal(fake.issueDetails.get(`yantai-core#${issue.number}`)?.state, 'open');
   void formatAutoReviewDigestMarker;
   void sha256Hex;
 });
@@ -1033,4 +1054,198 @@ test('createGitHubGateway 在单次调用内按 role:repo 缓存安装令牌并�
     { installationId: '13', repos: ['gov'] },
     { installationId: '11', repos: ['other'] },
   ]);
+});
+
+test('受控合并后 Closes 显式关单且仅关闭 M0.x 补丁里程碑，不关闭普通业务里程碑', async () => {
+  const { db } = createSqliteD1();
+  await setAutomationControl(db, {
+    controlKey: 'auto_merge_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T10:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '测试显式关单',
+  });
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-close-test');
+  fake.rulesets.set('yantai-close-test', [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/yantai-close-test` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/yantai-close-test` },
+  ]);
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeAiOkFetch(),
+    now: () => '2026-12-25T10:10:00Z',
+  });
+  const env = makeEnv(db, []);
+
+  // 1. M0.1 补丁单 Closes 后应同时关闭补丁单与 M0.1 里程碑。
+  const patchMs = await fake.gh.createMilestone('yantai-close-test', 'M0.1 治理能力同步：更新基线', '补丁');
+  const patchIssue = await fake.gh.createIssue('yantai-close-test', {
+    title: '同步 M0.1 治理基线',
+    body: '同步补丁。',
+    milestoneNumber: patchMs.number,
+    type: 'Task',
+    labels: ['governance'],
+  });
+  const patchAutoDigest = sha256Hex('patch-auto');
+  const patchHead = 'c'.repeat(64);
+  fake.checkRuns.set(`yantai-close-test@${patchHead}`, [
+    {
+      name: BRAND.checkAutoReview,
+      status: 'completed',
+      conclusion: 'success',
+      appId: REVIEWER_APP_ID,
+      completedAt: '2026-12-25T10:00:00Z',
+      outputSummary: formatAutoReviewDigestMarker(patchAutoDigest),
+      outputText: null,
+    },
+  ]);
+  const patchPr: PullRequestDetail = {
+    number: 20,
+    state: 'open',
+    draft: false,
+    title: 'chore(gov): 同步 M0.1',
+    body: `说明。\n\nCloses #${patchIssue.number}\n`,
+    baseRef: 'main',
+    baseSha: BASE_SHA,
+    headRef: 'chore/gov-sync-m0-1',
+    headSha: patchHead,
+    authorLogin: 'alice',
+    labels: [],
+  };
+  fake.prs.set('yantai-close-test', [patchPr]);
+  fake.prFiles.set('yantai-close-test#20', [{ filename: 'README.md', status: 'modified' }]);
+  fake.prCommits.set('yantai-close-test#20', [
+    { sha: '2'.repeat(40), message: 'chore(gov): 同步补丁', verified: true, authorLogin: 'alice' },
+  ]);
+  const patchIssueSnap = fake.issueDetails.get(`yantai-close-test#${patchIssue.number}`)!;
+  const patchDigest = computeAcceptanceDigest({
+    repositoryId: repo.id,
+    issueRepositoryId: patchIssueSnap.repositoryId,
+    issueNumber: patchIssue.number,
+    prNumber: 20,
+    baseSha: BASE_SHA,
+    headSha: patchHead,
+    issueDigest: computeIssueDigest({
+      title: patchIssueSnap.title,
+      body: patchIssueSnap.body,
+      state: 'open',
+      type: patchIssueSnap.type,
+      labels: patchIssueSnap.labels,
+    }),
+    autoReviewDigest: patchAutoDigest,
+    closesIssue: true,
+  });
+  fake.prComments.set('yantai-close-test#20', [
+    {
+      id: 201,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve-close ${patchDigest}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+  const evPatch = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-patch-close',
+    event: 'issue_comment',
+    action: 'created',
+    repository: 'yantai-close-test',
+    repositoryId: repo.id,
+    prNumber: 20,
+    commentId: 201,
+    commentBody: `/yantai approve-close ${patchDigest}`,
+    commentAuthor: 'janssenkm',
+    commentCreatedAt: '2026-12-25T10:05:00Z',
+    commentUpdatedAt: '2026-12-25T10:05:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T10:06:00Z',
+  });
+  await worker.queue({ messages: [{ body: evPatch, ack: () => {}, retry: () => {} }] }, env);
+  assert.ok(fake.actions.includes(`issue:close:yantai-close-test#${patchIssue.number}`));
+  assert.equal(fake.milestones.get('yantai-close-test')?.find((m) => m.number === patchMs.number)?.state, 'closed');
+
+  // 2. 普通业务里程碑 M1 的 Issue Closes 后，只关 Issue，不关业务里程碑 M1。
+  const bizMs = await fake.gh.createMilestone('yantai-close-test', 'M1 业务交付', '业务');
+  const bizIssue = await fake.gh.createIssue('yantai-close-test', {
+    title: '完成业务接口',
+    body: '业务需求。',
+    milestoneNumber: bizMs.number,
+    type: 'Feature',
+    labels: ['governance'],
+  });
+  const bizHead = 'd'.repeat(64);
+  fake.checkRuns.set(`yantai-close-test@${bizHead}`, [
+    {
+      name: BRAND.checkAutoReview,
+      status: 'completed',
+      conclusion: 'success',
+      appId: REVIEWER_APP_ID,
+      completedAt: '2026-12-25T10:00:00Z',
+      outputSummary: formatAutoReviewDigestMarker(patchAutoDigest),
+      outputText: null,
+    },
+  ]);
+  const bizPr: PullRequestDetail = {
+    number: 21,
+    state: 'open',
+    draft: false,
+    title: 'feat(api): 完成业务接口',
+    body: `说明。\n\nCloses #${bizIssue.number}\n`,
+    baseRef: 'main',
+    baseSha: BASE_SHA,
+    headRef: 'feat/2-biz',
+    headSha: bizHead,
+    authorLogin: 'alice',
+    labels: [],
+  };
+  fake.prs.set('yantai-close-test', [bizPr]);
+  fake.prFiles.set('yantai-close-test#21', [{ filename: 'src/biz.ts', status: 'added' }]);
+  fake.prCommits.set('yantai-close-test#21', [
+    { sha: '3'.repeat(40), message: 'feat(api): 完成业务接口', verified: true, authorLogin: 'alice' },
+  ]);
+  const bizIssueSnap = fake.issueDetails.get(`yantai-close-test#${bizIssue.number}`)!;
+  const bizDigest = computeAcceptanceDigest({
+    repositoryId: repo.id,
+    issueRepositoryId: bizIssueSnap.repositoryId,
+    issueNumber: bizIssue.number,
+    prNumber: 21,
+    baseSha: BASE_SHA,
+    headSha: bizHead,
+    issueDigest: computeIssueDigest({
+      title: bizIssueSnap.title,
+      body: bizIssueSnap.body,
+      state: 'open',
+      type: bizIssueSnap.type,
+      labels: bizIssueSnap.labels,
+    }),
+    autoReviewDigest: patchAutoDigest,
+    closesIssue: true,
+  });
+  fake.prComments.set('yantai-close-test#21', [
+    {
+      id: 202,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve-close ${bizDigest}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+  const evBiz = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'd-biz-close',
+    event: 'issue_comment',
+    action: 'created',
+    repository: 'yantai-close-test',
+    repositoryId: repo.id,
+    prNumber: 21,
+    commentId: 202,
+    commentBody: `/yantai approve-close ${bizDigest}`,
+    commentAuthor: 'janssenkm',
+    commentCreatedAt: '2026-12-25T10:05:00Z',
+    commentUpdatedAt: '2026-12-25T10:05:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T10:06:00Z',
+  });
+  await worker.queue({ messages: [{ body: evBiz, ack: () => {}, retry: () => {} }] }, env);
+  assert.ok(fake.actions.includes(`issue:close:yantai-close-test#${bizIssue.number}`));
+  assert.equal(fake.milestones.get('yantai-close-test')?.find((m) => m.number === bizMs.number)?.state, 'open');
 });

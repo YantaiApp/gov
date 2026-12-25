@@ -746,6 +746,66 @@ test('R-11 自动合并与 M0.x：熔断关闭或库异常零合并、M0.x 拒�
     receivedAt: '2026-12-25T10:06:00Z',
   });
   assert.equal(mPr.state, 'closed');
+  // Refs #50 合并后不得关闭关联 Issue #50。
+  assert.equal(issue.state, 'open');
+
+  // 4. M0.1 补丁 PR 经 /yantai approve-close 受控合并后，由 admin 显式关闭补丁单与 M0.1 里程碑。
+  const patchMs = (mock.milestones.get('yantai-merge') ?? [])[0];
+  const patchIssue = (mock.issues.get('yantai-merge') ?? []).find((i) => i.milestone?.number === patchMs?.number);
+  assert.ok(patchMs && patchIssue && patchPr);
+  mock.pullFiles.set(`yantai-merge#${patchPr.number}`, [{ filename: 'README.md', status: 'modified' }]);
+  mock.pullCommits.set(`yantai-merge#${patchPr.number}`, [
+    { sha: '4'.repeat(40), commit: { message: 'chore(gov): 同步 M0.1 补丁', verification: { verified: true } }, author: { login: 'yantai-writer[bot]' } },
+  ]);
+  const patchAutoDigest = sha256Hex('r11-patch-auto');
+  mock.checkRuns.set(`yantai-merge@${patchPr.head.sha}`, [
+    {
+      name: BRAND.checkAutoReview,
+      status: 'completed',
+      conclusion: 'success',
+      app: { id: REVIEWER_APP_ID },
+      completed_at: '2026-12-25T10:00:00Z',
+      output: { summary: formatAutoReviewDigestMarker(patchAutoDigest) },
+    },
+  ]);
+  const patchDigest = computeAcceptanceDigest({
+    repositoryId: repo.id,
+    issueRepositoryId: repo.id,
+    issueNumber: patchIssue.number,
+    prNumber: patchPr.number,
+    baseSha: patchPr.base.sha,
+    headSha: patchPr.head.sha,
+    issueDigest: computeIssueDigest({
+      title: patchIssue.title,
+      body: patchIssue.body,
+      state: 'open',
+      type: patchIssue.type?.name ?? null,
+      labels: patchIssue.labels.map((l) => l.name),
+    }),
+    autoReviewDigest: patchAutoDigest,
+    closesIssue: true,
+  });
+  mock.pullComments.set(`yantai-merge#${patchPr.number}`, [
+    { id: 2, user: { login: 'janssenkm' }, body: `/yantai approve-close ${patchDigest}`, created_at: '2026-12-25T10:07:00Z', updated_at: '2026-12-25T10:07:00Z' },
+  ]);
+  await runQueued(worker, env, {
+    deliveryId: 'r11-patch-close',
+    event: 'issue_comment',
+    action: 'created',
+    repository: 'yantai-merge',
+    repositoryId: repo.id,
+    prNumber: patchPr.number,
+    commentId: 2,
+    commentBody: `/yantai approve-close ${patchDigest}`,
+    commentAuthor: 'janssenkm',
+    commentCreatedAt: '2026-12-25T10:07:00Z',
+    commentUpdatedAt: '2026-12-25T10:07:00Z',
+    isPullRequestComment: true,
+    receivedAt: '2026-12-25T10:07:30Z',
+  });
+  assert.equal(patchPr.state, 'closed');
+  assert.equal(patchIssue.state, 'closed');
+  assert.equal(patchMs.state, 'closed');
 });
 
 test('R-12 本地跨平台钩子：全量拦截规则、局部受管块外放行与 LF 语义一致', () => {
@@ -819,6 +879,7 @@ test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且�
 
   const m0Issue = (mock.issues.get('yantai-blueprint') ?? []).find((i) => i.milestone?.number === ms[0].number);
   assert.ok(m0Issue);
+  assert.equal(m0Issue.state, 'closed');
   assert.equal(m0Issue.title, expectedM0.issue.title);
   assert.equal(m0Issue.type?.name, expectedM0.issue.type);
   assert.deepEqual(m0Issue.labels.map((l) => l.name), expectedM0.issue.labels);
