@@ -226,6 +226,32 @@ export function createStatefulGitHubMock() {
       Object.assign(repo, bodyObj ?? {});
       return jsonResp(repo);
     }
+    if (sub === '/branches' && method === 'GET') {
+      const repoRefs = refs.get(repoName) ?? new Map();
+      const list = [...repoRefs.entries()].map(([name, sha]) => ({
+        name,
+        commit: { sha },
+      }));
+      return jsonResp(paginate(list, url));
+    }
+    if (sub === '/commits' && method === 'GET') {
+      const shaParam = url.searchParams.get('sha') ?? 'main';
+      const repoRefs = refs.get(repoName) ?? new Map();
+      let cursor = repoRefs.get(shaParam) ?? shaParam;
+      const out = [];
+      const seen = new Set();
+      while (cursor && !seen.has(cursor) && commitsMeta.has(cursor)) {
+        seen.add(cursor);
+        const meta = commitsMeta.get(cursor);
+        out.push({
+          sha: cursor,
+          commit: { message: meta.message ?? '' },
+          author: meta.authorLogin ? { login: meta.authorLogin } : null,
+        });
+        cursor = meta.parentSha;
+      }
+      return jsonResp(paginate(out, url));
+    }
     if (sub === '/vulnerability-alerts' && method === 'PUT') return new Response(null, { status: 204 });
     if (sub === '/automated-security-fixes' && method === 'PUT') return new Response(null, { status: 204 });
     if (sub === '/automated-security-fixes' && method === 'GET') return jsonResp({ enabled: true, paused: false });
@@ -373,12 +399,23 @@ export function createStatefulGitHubMock() {
       const repoFiles = ensureMap(files, repoName, () => new Map());
       const bucket = ensureMap(repoFiles, branch, () => new Map());
       bucket.set(filePath, decoded);
-      const sha = String(nextCommitSeq++).padStart(40, '1');
+      const prevSha = (refs.get(repoName) ?? new Map()).get(branch) ?? null;
+      const sha = String(nextCommitSeq++).padStart(repo.object_format === 'sha1' ? 40 : 64, '1');
+      const auth = String(init.headers?.authorization ?? init.headers?.Authorization ?? '');
+      const tok = auth.replace(/^Bearer\s+/i, '');
+      const appId = tokenToAppId.get(tok);
+      const authorLogin = appId === 103 ? `${BRAND.appSlugs.writer}[bot]` : 'alice';
       ensureMap(refs, repoName, () => new Map()).set(branch, sha);
       repoFiles.set(sha, new Map(bucket));
-      commitsMeta.set(sha, { treeSha: sha, parentSha: null });
-      trees.set(sha, new Map(bucket));
-      return jsonResp({ commit: { sha } }, 201);
+      const treeSha = String(nextTreeSeq++).padStart(40, '2');
+      commitsMeta.set(sha, {
+        treeSha,
+        parentSha: prevSha,
+        message: String(bodyObj.message ?? ''),
+        authorLogin,
+      });
+      trees.set(treeSha, new Map(bucket));
+      return jsonResp({ commit: { sha, tree: { sha: treeSha } } }, 201);
     }
 
     // Git refs / commits / trees
@@ -404,8 +441,17 @@ export function createStatefulGitHubMock() {
       return jsonResp({ sha: treeSha }, 201);
     }
     if (sub === '/git/commits' && method === 'POST') {
-      const sha = String(nextCommitSeq++).padStart(40, '3');
-      commitsMeta.set(sha, { treeSha: bodyObj.tree, parentSha: bodyObj.parents?.[0] ?? null });
+      const sha = String(nextCommitSeq++).padStart(repo.object_format === 'sha1' ? 40 : 64, '3');
+      const auth = String(init.headers?.authorization ?? init.headers?.Authorization ?? '');
+      const tok = auth.replace(/^Bearer\s+/i, '');
+      const appId = tokenToAppId.get(tok);
+      const authorLogin = appId === 103 ? `${BRAND.appSlugs.writer}[bot]` : 'alice';
+      commitsMeta.set(sha, {
+        treeSha: bodyObj.tree,
+        parentSha: bodyObj.parents?.[0] ?? null,
+        message: String(bodyObj.message ?? ''),
+        authorLogin,
+      });
       const repoFiles = ensureMap(files, repoName, () => new Map());
       repoFiles.set(sha, new Map(trees.get(bodyObj.tree) ?? new Map()));
       return jsonResp({ sha }, 201);
@@ -470,8 +516,26 @@ export function createStatefulGitHubMock() {
       if (bodyObj?.sha && bodyObj.sha !== pr.head.sha) {
         return jsonResp({ message: 'head sha mismatch' }, 409);
       }
+      const mergeSha = String(nextCommitSeq++).padStart(repo.object_format === 'sha1' ? 40 : 64, 'f');
+      const prevMainSha = (refs.get(repoName) ?? new Map()).get(pr.base.ref) ?? null;
+      const repoFiles = ensureMap(files, repoName, () => new Map());
+      const mergedBucket = new Map(repoFiles.get(pr.head.sha) ?? repoFiles.get(pr.base.ref) ?? repoFiles.get('main') ?? []);
+      repoFiles.set(pr.base.ref, mergedBucket);
+      repoFiles.set('main', new Map(mergedBucket));
+      repoFiles.set(mergeSha, new Map(mergedBucket));
+      ensureMap(refs, repoName, () => new Map()).set(pr.base.ref, mergeSha);
+      const treeSha = String(nextTreeSeq++).padStart(40, '2');
+      trees.set(treeSha, new Map(mergedBucket));
+      commitsMeta.set(mergeSha, {
+        treeSha,
+        parentSha: prevMainSha,
+        message: String(bodyObj?.commit_title ?? pr.title),
+        authorLogin: `${BRAND.appSlugs.merger}[bot]`,
+      });
       pr.state = 'closed';
-      return jsonResp({ sha: 'f'.repeat(40), merged: true });
+      pr.merged_at = '2026-12-26T08:00:00Z';
+      pr.merge_commit_sha = mergeSha;
+      return jsonResp({ sha: mergeSha, merged: true });
     }
     const prDetailMatch = /^\/pulls\/(\d+)$/.exec(sub);
     if (prDetailMatch && method === 'GET') {
@@ -507,6 +571,24 @@ export function createStatefulGitHubMock() {
     return jsonResp({ message: `unmocked repo route ${method} ${sub}` }, 404);
   };
 
+  function pushBusinessCommit(repoName, branch, fileMap, message = 'feat: 业务提交', authorLogin = 'alice') {
+    const repo = repos.get(repoName);
+    if (!repo) throw new Error(`missing repo ${repoName}`);
+    const repoFiles = ensureMap(files, repoName, () => new Map());
+    const repoRefs = ensureMap(refs, repoName, () => new Map());
+    const parentSha = repoRefs.get(branch) ?? repoRefs.get('main') ?? null;
+    const baseBucket = new Map(repoFiles.get(branch) ?? repoFiles.get('main') ?? []);
+    for (const [k, v] of Object.entries(fileMap)) baseBucket.set(k, v);
+    const sha = String(nextCommitSeq++).padStart(repo.object_format === 'sha1' ? 40 : 64, 'e');
+    const treeSha = String(nextTreeSeq++).padStart(40, '2');
+    repoFiles.set(branch, baseBucket);
+    repoFiles.set(sha, new Map(baseBucket));
+    repoRefs.set(branch, sha);
+    trees.set(treeSha, new Map(baseBucket));
+    commitsMeta.set(sha, { treeSha, parentSha, message, authorLogin });
+    return sha;
+  }
+
   return {
     fetchImpl,
     repos,
@@ -532,6 +614,7 @@ export function createStatefulGitHubMock() {
     setBranchSha,
     addIssue,
     addPull,
+    pushBusinessCommit,
     resetWrites() {
       writeRequests.length = 0;
     },

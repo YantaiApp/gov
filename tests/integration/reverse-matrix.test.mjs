@@ -1036,3 +1036,27 @@ test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且�
   assert.equal(patchIssue.body.includes(WEBHOOK_SECRET), false);
   assert.equal(patchIssue.body.includes(QUEUE_SECRET), false);
 });
+
+test('R-13 补充：真实 GitHub 网关下新空仓 M0 全链路接入（含 AC-3 回读）subrequest <= 48', async () => {
+  const { db } = createOfflineD1();
+  await setAutomationControl(db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: '2026-12-26T08:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '预算校验',
+  });
+  const mock = createStatefulGitHubMock();
+  mock.addRepo('yantai-budget-m0', { object_format: 'empty' });
+  let fetchCount = 0;
+  const countedFetch = async (url, init) => {
+    fetchCount += 1;
+    return mock.fetchImpl(url, init);
+  };
+  const gh = createGitHubGateway(makeCredentials(), { fetchImpl: countedFetch });
+  const ctx = { db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+  const res = await runEmptyRepoOnboarding(ctx, 'yantai-budget-m0', 'budget-holder');
+  assert.equal(res.action, 'onboarded');
+  console.log(`[budget] fresh-m0-onboarding: ${fetchCount}`);
+  assert.ok(fetchCount <= 48, `新空仓完整 M0 接入（含 AC-3 回读）subrequest 应 <= 48，实际为 ${fetchCount}`);
+});

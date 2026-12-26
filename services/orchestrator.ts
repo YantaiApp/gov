@@ -15,6 +15,7 @@ import {
   EXT_LABELS_PATH,
   isGovernanceSpecialRepo,
   managedFiles,
+  MANIFEST_PATH,
   mergeManagedFile,
   parseExtIssueTypes,
   parseExtLabels,
@@ -30,6 +31,7 @@ import {
   buildSubmittedReviewResult,
   evaluateGovernance,
   formatCheckRunActionId,
+  isWriterBot,
   parseApprovalComment,
   type ButtonApprovalInput,
   type GovernanceEvaluation,
@@ -38,12 +40,14 @@ import {
 import {
   acquireRepoLease,
   getLatestRevocationAt,
+  getOnboardingRun,
   isAutomationEnabled,
   recordRevocation,
   releaseRepoLease,
+  upsertOnboardingRun,
   type D1Like,
 } from './db.ts';
-import type { GitHubGateway, RepoDetails } from './github-client.ts';
+import type { GitHubGateway, PullRequestDetail, RepoDetails } from './github-client.ts';
 import type { QueueEventPayload } from './security.ts';
 
 export type OrchestratorContext = Readonly<{
@@ -56,7 +60,7 @@ export type OrchestratorContext = Readonly<{
 }>;
 
 export type OnboardingResult = Readonly<{
-  action: 'onboarded' | 'skipped' | 'lease-busy' | 'disabled';
+  action: 'onboarded' | 'skipped' | 'lease-busy' | 'disabled' | 'manual-required';
   reason?: string;
   milestoneNumber?: number;
   issueNumber?: number;
@@ -181,7 +185,8 @@ export async function runEmptyRepoOnboarding(
   repoName: string,
   holder: string
 ): Promise<OnboardingResult> {
-  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
+  const nowFn = ctx.now ?? (() => new Date().toISOString());
+  const nowIso = nowFn();
   const repo = await ctx.gh.getRepo(repoName);
   const check = isCompliantPublicRepo(repo, false, true);
   if (!check.ok) {
@@ -199,43 +204,196 @@ export async function runEmptyRepoOnboarding(
   }
 
   try {
+    const existingRun = await getOnboardingRun(ctx.db, repo.id);
+    if (existingRun?.status === 'completed') {
+      return { action: 'skipped', reason: '该仓库（按 repository_id 核验）已完成 M0 初始化，请改走 M0.x 补丁同步流程' };
+    }
+    if (existingRun?.status === 'manual_required') {
+      return {
+        action: 'manual-required',
+        reason: existingRun.errorSummary ?? '该仓库 M0 接入处于待人工核验状态，已中止自动写入',
+      };
+    }
+
+    const markManualRequired = async (reason: string): Promise<OnboardingResult> => {
+      await upsertOnboardingRun(ctx.db, {
+        repositoryId: repo.id,
+        repositoryName: repo.name,
+        status: 'manual_required',
+        stage: 'manual_required',
+        nowIso: nowFn(),
+        errorSummary: reason,
+      });
+      return { action: 'manual-required', reason };
+    };
+
     const isEmpty =
       repo.objectFormat.toLowerCase() === 'empty' ? true : await ctx.gh.isEmptyRepo(repo.name);
     const milestones = await ctx.gh.listMilestones(repo.name);
     let m0 = milestones.find((m) => m.title === BRAND.m0Title);
+    const branch = 'chore/gov-sync-m0';
+    const expectedRootMessage = `chore(gov): 初始化仓库 README.md`;
+    const isInitialCommitMatch = (c: { sha: string; message: string; authorLogin: string | null }) =>
+      c.message.trim() === expectedRootMessage &&
+      (c.authorLogin === null || isWriterBot(c.authorLogin));
 
-    // 非空仓且没有未关闭 M0 里程碑时，不再执行空仓初始化，避免误覆盖已有消费仓。
-    if (!isEmpty && (!m0 || m0.state === 'closed')) {
-      return { action: 'skipped', reason: '仓库非空且已完成 M0 初始化，请改走 M0.x 补丁同步流程' };
+    let rootSha: string | null = existingRun?.rootCommitSha ?? null;
+    let openPr: PullRequestDetail | null = null;
+    let mergedPr: PullRequestDetail | null = null;
+    let freshRootCommitted = false;
+
+    if (!isEmpty) {
+      if (!existingRun) {
+        // 无本 repository_id 的 D1 归属记录：先区分已完成历史仓、缺少可信归属的历史半成品与普通已有消费仓。
+        if (m0?.state === 'closed') {
+          return { action: 'skipped', reason: '仓库非空且已完成 M0 初始化，请改走 M0.x 补丁同步流程' };
+        }
+        const relatedPrs = ctx.gh.findPullRequestsByHead
+          ? await ctx.gh.findPullRequestsByHead(repo.name, branch, 'all')
+          : [];
+        const fallbackOpenPr = ctx.gh.findPullRequestsByHead
+          ? null
+          : await ctx.gh.findPullRequestByHead(repo.name, branch);
+        const hasM0PrEvidence = relatedPrs.length > 0 || fallbackOpenPr !== null;
+        const commits = ctx.gh.listCommits ? await ctx.gh.listCommits(repo.name, 'main', 5) : [];
+        const hasInitialCommitOnly = commits.length === 1 && isInitialCommitMatch(commits[0]);
+        if (m0 || hasM0PrEvidence || hasInitialCommitOnly) {
+          return markManualRequired(
+            '检测到非空仓存在 M0 半成品痕迹但缺少可信 D1 归属记录，请人工核验后受控恢复'
+          );
+        }
+        return { action: 'skipped', reason: '仓库非空且无 M0 初始化归属证据，已跳过以保护已有业务仓' };
+      }
+
+      // 恢复路径前置只读安全检查：严禁覆盖其他分支、非 writer 提交或后续业务改动。
+      if (ctx.gh.listBranches) {
+        const branches = await ctx.gh.listBranches(repo.name);
+        const unexpectedBranches = branches.filter((b) => b.name !== 'main' && b.name !== branch);
+        if (unexpectedBranches.length > 0) {
+          return markManualRequired(
+            `中断恢复期间检测到非受管分支（${unexpectedBranches.map((b) => b.name).join('、')}），已停止自动覆盖`
+          );
+        }
+      }
+
+      const resolvedPrs = ctx.gh.findPullRequestsByHead
+        ? await ctx.gh.findPullRequestsByHead(repo.name, branch, 'all')
+        : await (async () => {
+            const found = await ctx.gh.findPullRequestByHead(repo.name, branch);
+            return found ? [found] : [];
+          })();
+
+      const foreignPr = resolvedPrs.find((p) => !isWriterBot(p.authorLogin));
+      if (foreignPr) {
+        return markManualRequired(
+          `分支 ${branch} 存在非 ${BRAND.appSlugs.writer}[bot] 创建的 PR #${foreignPr.number}，已停止自动接入`
+        );
+      }
+      mergedPr =
+        resolvedPrs.find(
+          (p) => p.state === 'closed' && (Boolean(p.mergedAt) || Boolean(p.mergeCommitSha))
+        ) ?? null;
+      openPr = resolvedPrs.find((p) => p.state === 'open') ?? null;
+
+      if (ctx.gh.listCommits) {
+        const commits = await ctx.gh.listCommits(repo.name, 'main', 5);
+        if (mergedPr) {
+          // 远端合并可能已成功但回包丢失；若合并后 main 未再产生非预期新提交，则直接进入收尾阶段。
+          if (mergedPr.mergeCommitSha && commits.length > 0 && commits[0].sha !== mergedPr.mergeCommitSha) {
+            return markManualRequired(
+              `M0 初始 PR #${mergedPr.number} 合并后 main 已出现新提交（${commits[0].sha}），请人工核验后受控收尾`
+            );
+          }
+        } else {
+          if (commits.length !== 1 || !isInitialCommitMatch(commits[0])) {
+            return markManualRequired(
+              'M0 尚未合并前 main 分支已出现多余提交或非受管业务改动，已停止自动覆盖'
+            );
+          }
+          if (rootSha && commits[0].sha !== rootSha) {
+            return markManualRequired(
+              `main 根提交与记录不一致（记录 ${rootSha}，当前 ${commits[0].sha}），已停止自动接入`
+            );
+          }
+          if (!rootSha) {
+            if (!/^[0-9a-f]{64}$/i.test(commits[0].sha)) {
+              return markManualRequired('检测到非 SHA-256 根提交，已停止自动接入');
+            }
+            const readme = await ctx.gh.getFileContent(repo.owner, repo.name, 'README.md', 'main');
+            if (readme !== `# ${repo.name}\n`) {
+              return markManualRequired('README.md 内容与预期初始化模板不一致，已停止自动接入');
+            }
+            rootSha = commits[0].sha;
+          }
+        }
+      }
     }
+
+    // 任何 GitHub 写入之前先持久化 in_progress 进度，确保首写失败或根提交回包丢失均可安全续跑。
+    await upsertOnboardingRun(ctx.db, {
+      repositoryId: repo.id,
+      repositoryName: repo.name,
+      status: 'in_progress',
+      stage: mergedPr ? 'pr_merged' : rootSha ? 'root_committed' : 'started',
+      rootCommitSha: rootSha,
+      milestoneNumber: m0?.number ?? existingRun?.milestoneNumber ?? null,
+      issueNumber: existingRun?.issueNumber ?? null,
+      prNumber: mergedPr?.number ?? openPr?.number ?? existingRun?.prNumber ?? null,
+      mergedPrSha: mergedPr?.mergeCommitSha ?? existingRun?.mergedPrSha ?? null,
+      nowIso: nowFn(),
+      errorSummary: null,
+    });
 
     await ctx.gh.alignRepoSettings(repo.name);
     await ctx.gh.reconcileRepoLabels(repo.name);
 
     if (isEmpty) {
-      const rootSha = await ctx.gh.createInitialRootCommit(repo.name, {
+      const committedSha = await ctx.gh.createInitialRootCommit(repo.name, {
         'README.md': `# ${repo.name}\n`,
       });
       // 空仓初始化前无法获知对象格式；若首个提交返回 SHA-1（非 64 位十六进制）立即中止后续全部治理写入。
-      if (repo.objectFormat.toLowerCase() === 'empty' && !/^[0-9a-f]{64}$/i.test(rootSha)) {
-        return { action: 'skipped', reason: '初始化根提交为 SHA-1，非 sha256 仓库，已中止后续治理写入' };
+      if (repo.objectFormat.toLowerCase() === 'empty' && !/^[0-9a-f]{64}$/i.test(committedSha)) {
+        return markManualRequired('初始化根提交为 SHA-1，非 sha256 仓库，已中止后续治理写入');
       }
+      rootSha = committedSha;
+      freshRootCommitted = true;
+      await upsertOnboardingRun(ctx.db, {
+        repositoryId: repo.id,
+        repositoryName: repo.name,
+        status: 'in_progress',
+        stage: 'root_committed',
+        rootCommitSha: rootSha,
+        nowIso: nowFn(),
+      });
     }
 
-    await ctx.gh.ensureRuleset(repo.name, desiredBaselineRuleset());
+    const currentRulesets = await ctx.gh.getRulesets(repo.name);
+    await ctx.gh.ensureRuleset(repo.name, desiredBaselineRuleset(), currentRulesets);
+    await upsertOnboardingRun(ctx.db, {
+      repositoryId: repo.id,
+      repositoryName: repo.name,
+      status: 'in_progress',
+      stage: 'baseline_applied',
+      rootCommitSha: rootSha,
+      nowIso: nowFn(),
+    });
 
     const m0Blueprint = buildM0OnboardingBlueprint(repo.name);
-
+    let createdNewMilestone = false;
     if (!m0) {
       m0 = await ctx.gh.createMilestone(
         repo.name,
         m0Blueprint.milestone.title,
         m0Blueprint.milestone.description
       );
+      createdNewMilestone = true;
     }
 
-    const issues = await ctx.gh.listIssues(repo.name, 'all');
-    let m0Issue = issues.find((i) => i.milestoneNumber === m0!.number && i.title.includes('初始化治理基线'));
+    let m0Issue: { number: number; state: string } | undefined;
+    if (!createdNewMilestone) {
+      const issues = await ctx.gh.listIssues(repo.name, 'all');
+      m0Issue = issues.find((i) => i.milestoneNumber === m0!.number && i.title.includes('初始化治理基线'));
+    }
     if (!m0Issue) {
       m0Issue = await ctx.gh.createIssue(repo.name, {
         title: m0Blueprint.issue.title,
@@ -245,43 +403,92 @@ export async function runEmptyRepoOnboarding(
         type: m0Blueprint.issue.type,
       });
     }
+    await upsertOnboardingRun(ctx.db, {
+      repositoryId: repo.id,
+      repositoryName: repo.name,
+      status: 'in_progress',
+      stage: mergedPr ? 'pr_merged' : 'issue_ready',
+      rootCommitSha: rootSha,
+      milestoneNumber: m0.number,
+      issueNumber: m0Issue.number,
+      prNumber: mergedPr?.number ?? openPr?.number ?? existingRun?.prNumber ?? null,
+      mergedPrSha: mergedPr?.mergeCommitSha ?? existingRun?.mergedPrSha ?? null,
+      nowIso: nowFn(),
+    });
 
     const bundle = buildDesiredConsumerBundle(repo.name, ctx.hookFiles ?? {});
-    const branch = 'chore/gov-sync-m0';
-    let pr = await ctx.gh.findPullRequestByHead(repo.name, branch);
-    let headSha: string;
-    if (!pr) {
-      headSha = await ctx.gh.upsertBranchWithFiles(
+    let targetPrNumber: number;
+    let mergedSha: string | null = mergedPr?.mergeCommitSha ?? existingRun?.mergedPrSha ?? null;
+
+    if (mergedPr) {
+      targetPrNumber = mergedPr.number;
+    } else {
+      let pr = openPr;
+      let headSha: string;
+      if (!pr) {
+        headSha = await ctx.gh.upsertBranchWithFiles(
+          repo.name,
+          branch,
+          'main',
+          bundle,
+          `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`,
+          freshRootCommitted && rootSha
+            ? { knownBaseSha: rootSha, assumeNewBranch: true }
+            : undefined
+        );
+        pr = await ctx.gh.createPullRequest(repo.name, {
+          title: `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`,
+          body: `本 PR 完成新消费仓首次全自动 M0 治理基线接入。\n\nCloses #${m0Issue.number}\n`,
+          head: branch,
+          base: 'main',
+        });
+      } else {
+        headSha = pr.headSha;
+      }
+      targetPrNumber = pr.number;
+      await upsertOnboardingRun(ctx.db, {
+        repositoryId: repo.id,
+        repositoryName: repo.name,
+        status: 'in_progress',
+        stage: 'pr_created',
+        rootCommitSha: rootSha,
+        milestoneNumber: m0.number,
+        issueNumber: m0Issue.number,
+        prNumber: targetPrNumber,
+        nowIso: nowFn(),
+      });
+
+      // 仅在全新空仓首次 M0 接入（或其可信断点恢复）流程内允许自动合并初始化 PR。
+      mergedSha = await ctx.gh.squashMergePullRequest(
         repo.name,
-        branch,
-        'main',
-        bundle,
+        pr.number,
+        headSha,
         `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`
       );
-      pr = await ctx.gh.createPullRequest(repo.name, {
-        title: `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`,
-        body: `本 PR 完成新消费仓首次全自动 M0 治理基线接入。\n\nCloses #${m0Issue.number}\n`,
-        head: branch,
-        base: 'main',
+      await upsertOnboardingRun(ctx.db, {
+        repositoryId: repo.id,
+        repositoryName: repo.name,
+        status: 'in_progress',
+        stage: 'pr_merged',
+        rootCommitSha: rootSha,
+        milestoneNumber: m0.number,
+        issueNumber: m0Issue.number,
+        prNumber: targetPrNumber,
+        mergedPrSha: mergedSha,
+        nowIso: nowFn(),
       });
-    } else {
-      headSha = pr.headSha;
+      try {
+        await ctx.gh.deleteBranch(repo.name, branch);
+      } catch {
+        // delete_branch_on_merge 已删分支或瞬时失败时不得阻断后续规则集下发与 M0 关单。
+      }
     }
 
-    // 仅在全新空仓首次 M0 接入流程内允许自动合并初始化 PR。
-    await ctx.gh.squashMergePullRequest(
+    await ctx.gh.ensureRuleset(
       repo.name,
-      pr.number,
-      headSha,
-      `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`
+      desiredGovChecksRuleset(ctx.adminAppId, ctx.reviewerAppId),
+      currentRulesets
     );
-    try {
-      await ctx.gh.deleteBranch(repo.name, branch);
-    } catch {
-      // delete_branch_on_merge 已删分支或瞬时失败时不得阻断后续规则集下发与 M0 关单。
-    }
-
-    await ctx.gh.ensureRuleset(repo.name, desiredGovChecksRuleset(ctx.adminAppId, ctx.reviewerAppId));
     if (m0Issue.state !== 'closed') {
       await ctx.gh.closeIssue(repo.name, m0Issue.number);
     }
@@ -289,11 +496,49 @@ export async function runEmptyRepoOnboarding(
       await ctx.gh.closeMilestone(repo.name, m0.number);
     }
 
+    // AC-3 终态回读确认：仅在受管 MANIFEST、仓库设置与两套必需 Ruleset 全部核验合规后才标记 completed。
+    const manifestContent = await ctx.gh.getFileContent(repo.owner, repo.name, MANIFEST_PATH, 'main');
+    if (manifestContent !== bundle[MANIFEST_PATH]) {
+      throw new Error(`M0 终态回读校验失败：${MANIFEST_PATH} 缺失或与预期基线不一致`);
+    }
+    if (ctx.gh.verifyRepoOnboardingSettings) {
+      const settingDrift = await ctx.gh.verifyRepoOnboardingSettings(repo.name);
+      if (settingDrift.length > 0) {
+        throw new Error(`M0 终态回读校验失败：仓库设置未对齐（${settingDrift.join('、')}）`);
+      }
+    }
+    const verifiedRulesets = await ctx.gh.getRulesets(repo.name);
+    const rulesetEval = evaluateRulesets(verifiedRulesets, repo.name, {
+      adminAppId: ctx.adminAppId,
+      reviewerAppId: ctx.reviewerAppId,
+    });
+    if (rulesetEval.status !== 'compliant' || !rulesetEval.hasGovChecks) {
+      throw new Error(
+        `M0 终态回读校验失败：规则集状态 ${rulesetEval.status}（${rulesetEval.drift.join('、') || 'missing-gov-checks'}）`
+      );
+    }
+
+    const doneIso = nowFn();
+    await upsertOnboardingRun(ctx.db, {
+      repositoryId: repo.id,
+      repositoryName: repo.name,
+      status: 'completed',
+      stage: 'verified',
+      rootCommitSha: rootSha,
+      milestoneNumber: m0.number,
+      issueNumber: m0Issue.number,
+      prNumber: targetPrNumber,
+      mergedPrSha: mergedSha,
+      nowIso: doneIso,
+      completedAt: doneIso,
+      errorSummary: null,
+    });
+
     return {
       action: 'onboarded',
       milestoneNumber: m0.number,
       issueNumber: m0Issue.number,
-      prNumber: pr.number,
+      prNumber: targetPrNumber,
     };
   } finally {
     await releaseRepoLease(ctx.db, repo.name, holder);

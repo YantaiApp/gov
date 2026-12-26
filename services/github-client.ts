@@ -57,7 +57,25 @@ export type PullRequestDetail = PullRequestSnapshot &
   Readonly<{
     headRef: string;
     labels: readonly string[];
+    mergedAt?: string | null;
+    mergeCommitSha?: string | null;
   }>;
+
+export type BranchSummary = Readonly<{
+  name: string;
+  sha: string;
+}>;
+
+export type CommitSummary = Readonly<{
+  sha: string;
+  message: string;
+  authorLogin: string | null;
+}>;
+
+export type UpsertBranchOptions = Readonly<{
+  knownBaseSha?: string;
+  assumeNewBranch?: boolean;
+}>;
 
 export type GitHubGateway = Readonly<{
   listOrgRepos: () => Promise<readonly RepoDetails[]>;
@@ -65,6 +83,7 @@ export type GitHubGateway = Readonly<{
   isEmptyRepo: (repo: string) => Promise<boolean>;
   alignRepoSettings: (repo: string) => Promise<void>;
   auditRepoSecuritySettings?: (repo: string) => Promise<readonly string[]>;
+  verifyRepoOnboardingSettings?: (repo: string) => Promise<readonly string[]>;
   reconcileRepoLabels: (
     repo: string,
     customLabels?: readonly LabelDef[],
@@ -91,10 +110,18 @@ export type GitHubGateway = Readonly<{
     branch: string,
     baseBranch: string,
     files: Readonly<Record<string, string>>,
-    commitMessage: string
+    commitMessage: string,
+    options?: UpsertBranchOptions
   ) => Promise<string>;
   listOpenPullRequests: (repo: string) => Promise<readonly PullRequestDetail[]>;
   findPullRequestByHead: (repo: string, headBranch: string) => Promise<PullRequestDetail | null>;
+  findPullRequestsByHead?: (
+    repo: string,
+    headBranch: string,
+    state?: 'open' | 'all'
+  ) => Promise<readonly PullRequestDetail[]>;
+  listBranches?: (repo: string) => Promise<readonly BranchSummary[]>;
+  listCommits?: (repo: string, sha?: string, perPage?: number) => Promise<readonly CommitSummary[]>;
   createPullRequest: (
     repo: string,
     input: { title: string; body: string; head: string; base: string }
@@ -291,6 +318,8 @@ function mapPrDetail(raw: Record<string, unknown>): PullRequestDetail {
     headSha: String(head?.sha ?? ''),
     authorLogin: String(user?.login ?? ''),
     labels,
+    mergedAt: typeof raw.merged_at === 'string' ? raw.merged_at : null,
+    mergeCommitSha: typeof raw.merge_commit_sha === 'string' ? raw.merge_commit_sha : null,
   };
 }
 
@@ -305,6 +334,8 @@ export function createGitHubGateway(
   const tokenCache = new Map<string, Promise<string>>();
   const repoIdCache = new Map<string, number>();
   const repoSecurityCache = new Map<string, Record<string, { status?: string } | undefined>>();
+  const repoSettingsCache = new Map<string, Record<string, unknown>>();
+  const commitTreeCache = new Map<string, string>();
   const CONFLICT_409 = Symbol('conflict409');
 
   function getRepoToken(role: AppRole, repoForToken: string): Promise<string> {
@@ -405,8 +436,10 @@ export function createGitHubGateway(
       return ref === null;
     },
     alignRepoSettings: async (repo) => {
-      repoSecurityCache.delete(repo.toLowerCase());
-      await request('admin', repo, `/repos/${BRAND.orgName}/${repo}`, {
+      const lowerRepo = repo.toLowerCase();
+      repoSecurityCache.delete(lowerRepo);
+      repoSettingsCache.delete(lowerRepo);
+      const patched = await request<Record<string, unknown> | null>('admin', repo, `/repos/${BRAND.orgName}/${repo}`, {
         method: 'PATCH',
         body: {
           has_wiki: false,
@@ -421,6 +454,15 @@ export function createGitHubGateway(
           },
         },
       });
+      if (patched && typeof patched === 'object') {
+        repoSettingsCache.set(lowerRepo, patched);
+        if (patched.security_and_analysis && typeof patched.security_and_analysis === 'object') {
+          repoSecurityCache.set(
+            lowerRepo,
+            patched.security_and_analysis as Record<string, { status?: string } | undefined>
+          );
+        }
+      }
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/vulnerability-alerts`, { method: 'PUT' });
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/automated-security-fixes`, { method: 'PUT' });
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/private-vulnerability-reporting`, { method: 'PUT' });
@@ -554,6 +596,49 @@ export function createGitHubGateway(
       }
       return drift;
     },
+    verifyRepoOnboardingSettings: async (repo) => {
+      const drift: string[] = [];
+      const lowerRepo = repo.toLowerCase();
+      let repoData = repoSettingsCache.get(lowerRepo);
+      if (!repoData) {
+        repoData = await request<Record<string, unknown>>('admin', repo, `/repos/${BRAND.orgName}/${repo}`);
+        repoSettingsCache.set(lowerRepo, repoData);
+      }
+      if (repoData.has_wiki !== false) drift.push('has-wiki-enabled');
+      if (repoData.allow_squash_merge !== true) drift.push('squash-merge-disabled');
+      if (repoData.allow_merge_commit !== false) drift.push('merge-commit-enabled');
+      if (repoData.allow_rebase_merge !== false) drift.push('rebase-merge-enabled');
+      if (repoData.allow_auto_merge !== false) drift.push('native-auto-merge-enabled');
+      if (repoData.delete_branch_on_merge !== true) drift.push('delete-branch-on-merge-disabled');
+
+      const saa = (repoData.security_and_analysis ?? {}) as Record<string, { status?: string } | undefined>;
+      if (saa.secret_scanning?.status !== 'enabled') drift.push('secret-scanning-disabled');
+      if (saa.secret_scanning_push_protection?.status !== 'enabled') {
+        drift.push('secret-scanning-push-protection-disabled');
+      }
+
+      const autoFixes = await request<{ enabled?: boolean; paused?: boolean } | null>(
+        'admin',
+        repo,
+        `/repos/${BRAND.orgName}/${repo}/automated-security-fixes`,
+        { allow404: true }
+      );
+      if (autoFixes?.enabled !== true) {
+        drift.push('dependabot-security-updates-disabled');
+      } else if (autoFixes.paused === true) {
+        drift.push('dependabot-security-updates-paused');
+      }
+
+      const pvr = await request<{ enabled?: boolean } | null>(
+        'admin',
+        repo,
+        `/repos/${BRAND.orgName}/${repo}/private-vulnerability-reporting`,
+        { allow404: true }
+      );
+      if (pvr?.enabled !== true) drift.push('private-vulnerability-reporting-disabled');
+
+      return drift;
+    },
     reconcileRepoLabels: async (repo, customLabels = [], options) => {
       // reconcileLabels 内部已包含 MANAGED_GOV_LABELS，此处仅传入协作默认标签与消费仓扩展标签避免重复创建。
       const extras = [...COLLAB_DEFAULT_LABELS, ...customLabels].filter(
@@ -646,10 +731,18 @@ export function createGitHubGateway(
       };
     },
     closeMilestone: async (repo, milestoneNumber) => {
-      await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/milestones/${milestoneNumber}`, {
-        method: 'PATCH',
-        body: { state: 'closed' },
-      });
+      const updated = await request<Record<string, unknown> | null>(
+        'admin',
+        repo,
+        `/repos/${BRAND.orgName}/${repo}/milestones/${milestoneNumber}`,
+        {
+          method: 'PATCH',
+          body: { state: 'closed' },
+        }
+      );
+      if (updated && typeof updated.state === 'string' && updated.state !== 'closed') {
+        throw new Error(`关闭里程碑 #${milestoneNumber} 失败，返回状态为 ${updated.state}`);
+      }
     },
     listIssues: async (repo, state) => {
       const rows = await request<Array<Record<string, unknown>>>(
@@ -717,7 +810,7 @@ export function createGitHubGateway(
     createInitialRootCommit: async (repo, files) => {
       let lastSha = '';
       for (const [path, content] of Object.entries(files)) {
-        const res = await request<{ commit?: { sha?: string } }>(
+        const res = await request<{ commit?: { sha?: string; tree?: { sha?: string } } }>(
           'writer',
           repo,
           `/repos/${BRAND.orgName}/${repo}/contents/${path}`,
@@ -731,24 +824,35 @@ export function createGitHubGateway(
           }
         );
         lastSha = String(res.commit?.sha ?? lastSha);
+        if (lastSha && typeof res.commit?.tree?.sha === 'string' && res.commit.tree.sha) {
+          commitTreeCache.set(lastSha, res.commit.tree.sha);
+        }
       }
       return lastSha;
     },
-    upsertBranchWithFiles: async (repo, branch, baseBranch, files, commitMessage) => {
-      const baseRef = await request<{ object: { sha: string } }>(
-        'writer',
-        repo,
-        `/repos/${BRAND.orgName}/${repo}/git/ref/heads/${baseBranch}`
-      );
-      const baseCommit = await request<{ tree: { sha: string } }>(
-        'writer',
-        repo,
-        `/repos/${BRAND.orgName}/${repo}/git/commits/${baseRef.object.sha}`
-      );
+    upsertBranchWithFiles: async (repo, branch, baseBranch, files, commitMessage, upsertOptions) => {
+      const baseSha =
+        upsertOptions?.knownBaseSha ??
+        (
+          await request<{ object: { sha: string } }>(
+            'writer',
+            repo,
+            `/repos/${BRAND.orgName}/${repo}/git/ref/heads/${baseBranch}`
+          )
+        ).object.sha;
+      const baseTreeSha =
+        commitTreeCache.get(baseSha) ??
+        (
+          await request<{ tree: { sha: string } }>(
+            'writer',
+            repo,
+            `/repos/${BRAND.orgName}/${repo}/git/commits/${baseSha}`
+          )
+        ).tree.sha;
       const tree = await request<{ sha: string }>('writer', repo, `/repos/${BRAND.orgName}/${repo}/git/trees`, {
         method: 'POST',
         body: {
-          base_tree: baseCommit.tree.sha,
+          base_tree: baseTreeSha,
           tree: Object.entries(files).map(([path, content]) => ({
             path,
             mode: EXECUTABLE_HOOK_PATHS.has(path) ? '100755' : '100644',
@@ -759,8 +863,16 @@ export function createGitHubGateway(
       });
       const commit = await request<{ sha: string }>('writer', repo, `/repos/${BRAND.orgName}/${repo}/git/commits`, {
         method: 'POST',
-        body: { message: commitMessage, tree: tree.sha, parents: [baseRef.object.sha] },
+        body: { message: commitMessage, tree: tree.sha, parents: [baseSha] },
       });
+      commitTreeCache.set(commit.sha, tree.sha);
+      if (upsertOptions?.assumeNewBranch) {
+        await request('writer', repo, `/repos/${BRAND.orgName}/${repo}/git/refs`, {
+          method: 'POST',
+          body: { ref: `refs/heads/${branch}`, sha: commit.sha },
+        });
+        return commit.sha;
+      }
       const existingRef = await request<Record<string, unknown> | null>(
         'writer',
         repo,
@@ -795,6 +907,46 @@ export function createGitHubGateway(
         `/repos/${BRAND.orgName}/${repo}/pulls?state=open&head=${encodeURIComponent(`${BRAND.orgName}:${headBranch}`)}`
       );
       return rows.length > 0 ? mapPrDetail(rows[0]) : null;
+    },
+    findPullRequestsByHead: async (repo, headBranch, state = 'all') => {
+      const rows = await request<Array<Record<string, unknown>>>(
+        'admin',
+        repo,
+        `/repos/${BRAND.orgName}/${repo}/pulls?state=${state}&head=${encodeURIComponent(`${BRAND.orgName}:${headBranch}`)}&per_page=100`
+      );
+      return rows.map(mapPrDetail);
+    },
+    listBranches: async (repo) => {
+      const rows = await request<Array<Record<string, unknown>>>(
+        'admin',
+        repo,
+        `/repos/${BRAND.orgName}/${repo}/branches?per_page=100`
+      );
+      return rows.map((b) => {
+        const commit = b.commit as Record<string, unknown> | undefined;
+        return {
+          name: String(b.name ?? ''),
+          sha: String(commit?.sha ?? ''),
+        };
+      });
+    },
+    listCommits: async (repo, sha, perPage = 5) => {
+      const params = new URLSearchParams({ per_page: String(perPage) });
+      if (sha) params.set('sha', sha);
+      const rows = await request<Array<Record<string, unknown>>>(
+        'admin',
+        repo,
+        `/repos/${BRAND.orgName}/${repo}/commits?${params.toString()}`
+      );
+      return rows.map((c) => {
+        const commit = c.commit as Record<string, unknown> | undefined;
+        const author = c.author as Record<string, unknown> | undefined;
+        return {
+          sha: String(c.sha ?? ''),
+          message: String(commit?.message ?? ''),
+          authorLogin: typeof author?.login === 'string' ? author.login : null,
+        };
+      });
     },
     createPullRequest: async (repo, input) => {
       const raw = await request<Record<string, unknown>>('writer', repo, `/repos/${BRAND.orgName}/${repo}/pulls`, {

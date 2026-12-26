@@ -24,6 +24,34 @@ export type DeliveryStatus = 'queued' | 'processing' | 'done' | 'failed';
 
 export type ControlKey = 'auto_merge_enabled' | 'onboarding_enabled' | 'cron_enabled';
 
+export type OnboardingRunStatus = 'in_progress' | 'completed' | 'manual_required';
+
+export type OnboardingStage =
+  | 'started'
+  | 'root_committed'
+  | 'baseline_applied'
+  | 'issue_ready'
+  | 'pr_created'
+  | 'pr_merged'
+  | 'verified'
+  | 'manual_required';
+
+export type OnboardingRunRecord = Readonly<{
+  repositoryId: number;
+  repositoryName: string;
+  status: OnboardingRunStatus;
+  stage: OnboardingStage;
+  rootCommitSha: string | null;
+  milestoneNumber: number | null;
+  issueNumber: number | null;
+  prNumber: number | null;
+  mergedPrSha: string | null;
+  startedAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  errorSummary: string | null;
+}>;
+
 export async function recordDelivery(
   db: D1Like,
   input: {
@@ -194,4 +222,107 @@ export async function setAutomationControl(
       )
       .bind(input.controlKey, previousEnabled, nextEnabled, input.changedAt, input.changedBy, input.reason),
   ]);
+}
+
+export async function getOnboardingRun(
+  db: D1Like,
+  repositoryId: number
+): Promise<OnboardingRunRecord | null> {
+  const row = await db
+    .prepare(
+      `SELECT repository_id, repository_name, status, stage, root_commit_sha,
+              milestone_number, issue_number, pr_number, merged_pr_sha,
+              started_at, updated_at, completed_at, error_summary
+       FROM onboarding_runs
+       WHERE repository_id = ?`
+    )
+    .bind(repositoryId)
+    .first<{
+      repository_id?: number;
+      repository_name?: string;
+      status?: string;
+      stage?: string;
+      root_commit_sha?: string | null;
+      milestone_number?: number | null;
+      issue_number?: number | null;
+      pr_number?: number | null;
+      merged_pr_sha?: string | null;
+      started_at?: string;
+      updated_at?: string;
+      completed_at?: string | null;
+      error_summary?: string | null;
+    }>();
+  if (!row || typeof row.repository_id !== 'number') return null;
+  return Object.freeze({
+    repositoryId: row.repository_id,
+    repositoryName: String(row.repository_name ?? ''),
+    status: row.status as OnboardingRunStatus,
+    stage: row.stage as OnboardingStage,
+    rootCommitSha: typeof row.root_commit_sha === 'string' ? row.root_commit_sha : null,
+    milestoneNumber: typeof row.milestone_number === 'number' ? row.milestone_number : null,
+    issueNumber: typeof row.issue_number === 'number' ? row.issue_number : null,
+    prNumber: typeof row.pr_number === 'number' ? row.pr_number : null,
+    mergedPrSha: typeof row.merged_pr_sha === 'string' ? row.merged_pr_sha : null,
+    startedAt: String(row.started_at ?? ''),
+    updatedAt: String(row.updated_at ?? ''),
+    completedAt: typeof row.completed_at === 'string' ? row.completed_at : null,
+    errorSummary: typeof row.error_summary === 'string' ? row.error_summary : null,
+  });
+}
+
+export async function upsertOnboardingRun(
+  db: D1Like,
+  input: {
+    repositoryId: number;
+    repositoryName: string;
+    status: OnboardingRunStatus;
+    stage: OnboardingStage;
+    rootCommitSha?: string | null;
+    milestoneNumber?: number | null;
+    issueNumber?: number | null;
+    prNumber?: number | null;
+    mergedPrSha?: string | null;
+    nowIso: string;
+    completedAt?: string | null;
+    errorSummary?: string | null;
+  }
+): Promise<void> {
+  // 按不可变数字 repository_id 幂等推进，保留首次 started_at，防止同名仓删除重建互相覆盖。
+  await db
+    .prepare(
+      `INSERT INTO onboarding_runs (
+         repository_id, repository_name, status, stage, root_commit_sha,
+         milestone_number, issue_number, pr_number, merged_pr_sha,
+         started_at, updated_at, completed_at, error_summary
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(repository_id) DO UPDATE SET
+         repository_name = excluded.repository_name,
+         status = excluded.status,
+         stage = excluded.stage,
+         root_commit_sha = COALESCE(excluded.root_commit_sha, onboarding_runs.root_commit_sha),
+         milestone_number = COALESCE(excluded.milestone_number, onboarding_runs.milestone_number),
+         issue_number = COALESCE(excluded.issue_number, onboarding_runs.issue_number),
+         pr_number = COALESCE(excluded.pr_number, onboarding_runs.pr_number),
+         merged_pr_sha = COALESCE(excluded.merged_pr_sha, onboarding_runs.merged_pr_sha),
+         updated_at = excluded.updated_at,
+         completed_at = COALESCE(excluded.completed_at, onboarding_runs.completed_at),
+         error_summary = excluded.error_summary`
+    )
+    .bind(
+      input.repositoryId,
+      input.repositoryName,
+      input.status,
+      input.stage,
+      input.rootCommitSha ?? null,
+      input.milestoneNumber ?? null,
+      input.issueNumber ?? null,
+      input.prNumber ?? null,
+      input.mergedPrSha ?? null,
+      input.nowIso,
+      input.nowIso,
+      input.completedAt ?? null,
+      input.errorSummary ?? null
+    )
+    .run();
 }

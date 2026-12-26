@@ -50,3 +50,22 @@ CREATE TABLE IF NOT EXISTS automation_control_audit (
 
 CREATE INDEX IF NOT EXISTS idx_automation_control_audit_key
   ON automation_control_audit (control_key, changed_at);
+
+CREATE TABLE IF NOT EXISTS onboarding_runs (
+  repository_id INTEGER PRIMARY KEY,
+  repository_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('in_progress', 'completed', 'manual_required')),
+  stage TEXT NOT NULL,
+  root_commit_sha TEXT,
+  milestone_number INTEGER,
+  issue_number INTEGER,
+  pr_number INTEGER,
+  merged_pr_sha TEXT,
+  started_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  error_summary TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_onboarding_runs_status
+  ON onboarding_runs (status, updated_at);

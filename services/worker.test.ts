@@ -29,12 +29,14 @@ import {
 import {
   acquireRepoLease,
   getLatestRevocationAt,
+  getOnboardingRun,
   isAutomationEnabled,
   pruneExpiredDeliveries,
   recordDelivery,
   recordRevocation,
   releaseRepoLease,
   setAutomationControl,
+  upsertOnboardingRun,
   type D1Like,
   type D1PreparedStatementLike,
 } from './db.ts';
@@ -289,6 +291,15 @@ function makeFakeGitHub() {
     listOpenPullRequests: async (name) => (prs.get(name) ?? []).filter((p) => p.state === 'open'),
     findPullRequestByHead: async (name, head) =>
       (prs.get(name) ?? []).find((p) => p.state === 'open' && p.headRef === head) ?? null,
+    findPullRequestsByHead: async (name, head, state = 'all') =>
+      (prs.get(name) ?? []).filter((p) => (state === 'all' || p.state === state) && p.headRef === head),
+    listBranches: async (name) =>
+      emptyRepos.has(name) ? [] : [{ name: 'main', sha: BASE_SHA }],
+    listCommits: async (name) =>
+      emptyRepos.has(name)
+        ? []
+        : [{ sha: BASE_SHA, message: 'chore(gov): 初始化仓库 README.md', authorLogin: `${BRAND.appSlugs.writer}[bot]` }],
+    verifyRepoOnboardingSettings: async () => [],
     createPullRequest: async (name, input) => {
       const pr: PullRequestDetail = {
         number: nextPrNo++,
@@ -358,7 +369,14 @@ function makeFakeGitHub() {
       actions.push(`merge:${name}#${num}`);
       const arr = prs.get(name) ?? [];
       const idx = arr.findIndex((p) => p.number === num);
-      if (idx >= 0) arr[idx] = { ...arr[idx], state: 'closed' };
+      if (idx >= 0) {
+        arr[idx] = {
+          ...arr[idx],
+          state: 'closed',
+          mergedAt: '2026-12-26T08:00:00Z',
+          mergeCommitSha: 'f'.repeat(40),
+        };
+      }
       return 'f'.repeat(40);
     },
     deleteBranch: async (name, branch) => { actions.push(`delete-branch:${name}:${branch}`); },
@@ -982,7 +1000,9 @@ test('生产部署就绪：内置钩子包与源码逐字节一致、Shell 权�
     'yantai-sha1-empty',
     'h1'
   );
-  assert.equal(aborted.action, 'skipped');
+  assert.equal(aborted.action, 'manual-required');
+  const sha1Run = await getOnboardingRun(db, fake.repos.get('yantai-sha1-empty')!.id);
+  assert.equal(sha1Run?.status, 'manual_required');
   assert.equal(fake.actions.some((a) => a.startsWith('ruleset:')), false);
   assert.equal(fake.actions.some((a) => a.startsWith('milestone:create:')), false);
   assert.equal(fake.actions.some((a) => a.startsWith('pr:create:')), false);
@@ -3287,4 +3307,293 @@ test('alignRepoSettings 安全与 Actions 先读后写对齐（避免组织锁�
 
   const secondAlerts = await runDriftAuditCron({ db, gh: cronGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID });
   assert.deepEqual(secondAlerts, ['existing:yantai-sec-cron#1']);
+});
+
+test('M0 接入断点恢复、历史半成品隔离、repository_id 区分与 AC-3 终态回读校验', async () => {
+  // 1. 首个写入前失败 -> 重试完整成功。
+  {
+    const { db } = createSqliteD1();
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled',
+      enabled: true,
+      changedAt: '2026-12-26T08:00:00Z',
+      changedBy: 'janssenkm',
+      reason: '测试断点恢复',
+    });
+    const fake = makeFakeGitHub();
+    const repo = fake.ensureRepo('yantai-fail-first');
+    fake.emptyRepos.add(repo.name);
+    let failAlign = true;
+    const gh: GitHubGateway = {
+      ...fake.gh,
+      alignRepoSettings: async (name) => {
+        if (failAlign) {
+          failAlign = false;
+          throw new Error('模拟首个写入前瞬时失败');
+        }
+        return fake.gh.alignRepoSettings(name);
+      },
+    };
+    const ctx = { db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+    await assert.rejects(() => runEmptyRepoOnboarding(ctx, repo.name, 'h1'), /首个写入前/);
+    const afterFail = await getOnboardingRun(db, repo.id);
+    assert.equal(afterFail?.status, 'in_progress');
+    assert.equal(afterFail?.stage, 'started');
+
+    const recovered = await runEmptyRepoOnboarding(ctx, repo.name, 'h2');
+    assert.equal(recovered.action, 'onboarded');
+    const afterOk = await getOnboardingRun(db, repo.id);
+    assert.equal(afterOk?.status, 'completed');
+    assert.equal(afterOk?.stage, 'verified');
+    assert.equal(fake.milestones.get(repo.name)?.length, 1);
+    assert.equal(fake.issues.get(repo.name)?.length, 1);
+    assert.equal(fake.prs.get(repo.name)?.length, 1);
+  }
+
+  // 2. README 根提交后（规则集失败）与回包丢失场景 -> 重试识别 README 继续且不重复建单。
+  {
+    const { db } = createSqliteD1();
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled',
+      enabled: true,
+      changedAt: '2026-12-26T08:00:00Z',
+      changedBy: 'janssenkm',
+      reason: '测试 README 后中断恢复',
+    });
+    const fake = makeFakeGitHub();
+    const repo = fake.ensureRepo('yantai-fail-root', { objectFormat: 'empty' });
+    fake.emptyRepos.add(repo.name);
+    const rootSha64 = '1'.repeat(64);
+    let lostRootResp = true;
+    const gh: GitHubGateway = {
+      ...fake.gh,
+      createInitialRootCommit: async (name, map) => {
+        await fake.gh.createInitialRootCommit(name, map);
+        fake.repos.set(name, { ...repo, objectFormat: 'sha256' });
+        if (lostRootResp) {
+          lostRootResp = false;
+          throw new Error('模拟根提交成功但回包丢失');
+        }
+        return rootSha64;
+      },
+      listCommits: async (name) =>
+        fake.emptyRepos.has(name)
+          ? []
+          : [{ sha: rootSha64, message: 'chore(gov): 初始化仓库 README.md', authorLogin: `${BRAND.appSlugs.writer}[bot]` }],
+    };
+    const ctx = { db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+    await assert.rejects(() => runEmptyRepoOnboarding(ctx, repo.name, 'h1'), /回包丢失/);
+    assert.equal((await getOnboardingRun(db, repo.id))?.rootCommitSha, null);
+
+    const recovered = await runEmptyRepoOnboarding(ctx, repo.name, 'h2');
+    assert.equal(recovered.action, 'onboarded');
+    assert.equal((await getOnboardingRun(db, repo.id))?.rootCommitSha, rootSha64);
+    assert.equal(fake.milestones.get(repo.name)?.length, 1);
+    assert.equal(fake.prs.get(repo.name)?.length, 1);
+  }
+
+  // 3. PR 已合并但回包丢失 + govChecks 规则集失败 + 关闭 M0 失败 -> 最终从实际状态收尾且无重复 PR。
+  {
+    const { db } = createSqliteD1();
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled',
+      enabled: true,
+      changedAt: '2026-12-26T08:00:00Z',
+      changedBy: 'janssenkm',
+      reason: '测试合并后与关单失败恢复',
+    });
+    const fake = makeFakeGitHub();
+    const repo = fake.ensureRepo('yantai-fail-merge');
+    fake.emptyRepos.add(repo.name);
+    const mergeSha = 'f'.repeat(64);
+    let lostMerge = true;
+    let failGovRuleset = true;
+    let failCloseMs = true;
+    let hasMerged = false;
+    const gh: GitHubGateway = {
+      ...fake.gh,
+      createInitialRootCommit: async (name, map) => {
+        await fake.gh.createInitialRootCommit(name, map);
+        return '2'.repeat(64);
+      },
+      listCommits: async (name) => {
+        if (fake.emptyRepos.has(name)) return [];
+        if (hasMerged) return [{ sha: mergeSha, message: 'chore(gov): 初始化', authorLogin: `${BRAND.appSlugs.merger}[bot]` }];
+        return [{ sha: '2'.repeat(64), message: 'chore(gov): 初始化仓库 README.md', authorLogin: `${BRAND.appSlugs.writer}[bot]` }];
+      },
+      squashMergePullRequest: async (name, num, headSha, title) => {
+        await fake.gh.squashMergePullRequest(name, num, headSha, title);
+        const pr = (fake.prs.get(name) ?? []).find((p) => p.number === num);
+        if (pr) {
+          const updated = { ...pr, mergeCommitSha: mergeSha, mergedAt: '2026-12-26T08:05:00Z' };
+          fake.prs.set(
+            name,
+            (fake.prs.get(name) ?? []).map((p) => (p.number === num ? updated : p))
+          );
+        }
+        hasMerged = true;
+        if (lostMerge) {
+          lostMerge = false;
+          throw new Error('模拟合并成功但回包丢失');
+        }
+        return mergeSha;
+      },
+      ensureRuleset: async (name, desired, existing) => {
+        if (desired.name === BRAND.rulesetGovChecks && failGovRuleset) {
+          failGovRuleset = false;
+          throw new Error('模拟 govChecks Ruleset 下发失败');
+        }
+        return fake.gh.ensureRuleset(name, desired, existing);
+      },
+      closeMilestone: async (name, num) => {
+        if (failCloseMs) {
+          failCloseMs = false;
+          throw new Error('模拟关闭里程碑失败');
+        }
+        return fake.gh.closeMilestone(name, num);
+      },
+    };
+    const ctx = { db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+    await assert.rejects(() => runEmptyRepoOnboarding(ctx, repo.name, 'h1'), /回包丢失/);
+    await assert.rejects(() => runEmptyRepoOnboarding(ctx, repo.name, 'h2'), /govChecks Ruleset/);
+    await assert.rejects(() => runEmptyRepoOnboarding(ctx, repo.name, 'h3'), /关闭里程碑/);
+    const done = await runEmptyRepoOnboarding(ctx, repo.name, 'h4');
+    assert.equal(done.action, 'onboarded');
+    assert.equal(fake.mergedShas.length, 1);
+    assert.equal(fake.milestones.get(repo.name)?.length, 1);
+    assert.equal(fake.issues.get(repo.name)?.length, 1);
+    assert.equal(fake.prs.get(repo.name)?.length, 1);
+    assert.equal((await getOnboardingRun(db, repo.id))?.status, 'completed');
+  }
+
+  // 4. 中断期间出现业务改动或额外分支 -> 标记 manual_required 零覆盖；同名仓删除重建（新 repository_id）正常接入。
+  {
+    const { db } = createSqliteD1();
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled',
+      enabled: true,
+      changedAt: '2026-12-26T08:00:00Z',
+      changedBy: 'janssenkm',
+      reason: '测试业务改动与重建仓隔离',
+    });
+    const fake = makeFakeGitHub();
+    const oldRepo = fake.ensureRepo('yantai-recreate', { id: 9001 });
+    await upsertOnboardingRun(db, {
+      repositoryId: oldRepo.id,
+      repositoryName: oldRepo.name,
+      status: 'in_progress',
+      stage: 'root_committed',
+      rootCommitSha: '3'.repeat(64),
+      nowIso: '2026-12-26T08:00:00Z',
+    });
+    const dirtyGh: GitHubGateway = {
+      ...fake.gh,
+      listBranches: async () => [
+        { name: 'main', sha: '3'.repeat(64) },
+        { name: 'feat/1-biz', sha: '4'.repeat(64) },
+      ],
+    };
+    const stopped = await runEmptyRepoOnboarding(
+      { db, gh: dirtyGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      oldRepo.name,
+      'h1'
+    );
+    assert.equal(stopped.action, 'manual-required');
+    assert.equal(fake.actions.length, 0);
+    assert.equal((await getOnboardingRun(db, oldRepo.id))?.status, 'manual_required');
+
+    // 同名仓删除重建为新数字 ID -> 不受旧 ID 状态影响，正常执行 M0 接入。
+    fake.repos.set('yantai-recreate', { ...oldRepo, id: 9002 });
+    fake.emptyRepos.add('yantai-recreate');
+    const rebuilt = await runEmptyRepoOnboarding(
+      { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      'yantai-recreate',
+      'h2'
+    );
+    assert.equal(rebuilt.action, 'onboarded');
+    assert.equal((await getOnboardingRun(db, 9001))?.status, 'manual_required');
+    assert.equal((await getOnboardingRun(db, 9002))?.status, 'completed');
+  }
+
+  // 5. 普通非空已有仓 skipped；无 D1 归属历史半成品 manual_required 零写入，人工核验重置后受控恢复。
+  {
+    const { db } = createSqliteD1();
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled',
+      enabled: true,
+      changedAt: '2026-12-26T08:00:00Z',
+      changedBy: 'janssenkm',
+      reason: '测试历史半成品边界',
+    });
+    const fake = makeFakeGitHub();
+    fake.ensureRepo('yantai-existing-biz', { id: 9101 });
+    const bizGh: GitHubGateway = {
+      ...fake.gh,
+      listCommits: async () => [{ sha: '5'.repeat(64), message: 'feat: 已有业务提交', authorLogin: 'alice' }],
+    };
+    const skipBiz = await runEmptyRepoOnboarding(
+      { db, gh: bizGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      'yantai-existing-biz',
+      'h1'
+    );
+    assert.equal(skipBiz.action, 'skipped');
+    assert.equal(fake.actions.length, 0);
+
+    const legacy = fake.ensureRepo('yantai-legacy-half', { id: 9102 });
+    const legacyGh: GitHubGateway = {
+      ...fake.gh,
+      listCommits: async () => [
+        { sha: '6'.repeat(64), message: 'chore(gov): 初始化仓库 README.md', authorLogin: `${BRAND.appSlugs.writer}[bot]` },
+      ],
+    };
+    const flagged = await runEmptyRepoOnboarding(
+      { db, gh: legacyGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      legacy.name,
+      'h2'
+    );
+    assert.equal(flagged.action, 'manual-required');
+    assert.equal(fake.actions.length, 0);
+    assert.equal((await getOnboardingRun(db, legacy.id))?.status, 'manual_required');
+
+    // 模拟人工核验后将 D1 状态重置为 in_progress 并填写核验过的 root_commit_sha。
+    await upsertOnboardingRun(db, {
+      repositoryId: legacy.id,
+      repositoryName: legacy.name,
+      status: 'in_progress',
+      stage: 'root_committed',
+      rootCommitSha: '6'.repeat(64),
+      nowIso: '2026-12-26T08:10:00Z',
+    });
+    const resumed = await runEmptyRepoOnboarding(
+      { db, gh: legacyGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      legacy.name,
+      'h3'
+    );
+    assert.equal(resumed.action, 'onboarded');
+    assert.equal((await getOnboardingRun(db, legacy.id))?.status, 'completed');
+  }
+
+  // 6. AC-3 终态回读校验失败（设置未对齐或 MANIFEST 缺失）严禁标记 completed。
+  {
+    const { db } = createSqliteD1();
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled',
+      enabled: true,
+      changedAt: '2026-12-26T08:00:00Z',
+      changedBy: 'janssenkm',
+      reason: '测试终态回读失败拦截',
+    });
+    const fake = makeFakeGitHub();
+    const repo = fake.ensureRepo('yantai-bad-verify', { id: 9201 });
+    fake.emptyRepos.add(repo.name);
+    const badVerifyGh: GitHubGateway = {
+      ...fake.gh,
+      verifyRepoOnboardingSettings: async () => ['secret-scanning-disabled'],
+    };
+    await assert.rejects(
+      () => runEmptyRepoOnboarding({ db, gh: badVerifyGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID }, repo.name, 'h1'),
+      /终态回读校验失败/
+    );
+    assert.notEqual((await getOnboardingRun(db, repo.id))?.status, 'completed');
+  }
 });
