@@ -104,6 +104,33 @@ export async function releaseRepoLease(db: D1Like, repository: string, holder: s
     .run();
 }
 
+export type OnboardingProgress = {
+  root_sha: string | null;
+  branch_sha: string | null;
+  pr_number: number | null;
+  completed: number;
+};
+
+export async function getOnboardingProgress(db: D1Like, id: number): Promise<OnboardingProgress | null> {
+  return db.prepare(
+    'SELECT root_sha, branch_sha, pr_number, completed FROM repository_onboarding WHERE repository_id = ?'
+  ).bind(id).first<OnboardingProgress>();
+}
+
+export async function saveOnboardingProgress(
+  db: D1Like,
+  id: number,
+  progress: OnboardingProgress
+): Promise<void> {
+  await db.prepare(
+    `INSERT INTO repository_onboarding (repository_id, root_sha, branch_sha, pr_number, completed)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(repository_id) DO UPDATE SET
+       root_sha = excluded.root_sha, branch_sha = excluded.branch_sha,
+       pr_number = excluded.pr_number, completed = excluded.completed`
+  ).bind(id, progress.root_sha, progress.branch_sha, progress.pr_number, progress.completed).run();
+}
+
 export async function recordRevocation(
   db: D1Like,
   input: {

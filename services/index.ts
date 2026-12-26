@@ -343,6 +343,11 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         await markDeliveryStatus(env.DB, verified.deliveryId, 'processing', now(), null);
         try {
           const outcome = await handleQueueEvent(ctx, verified);
+          if (outcome === 'onboarding:finalizing') {
+            await markDeliveryStatus(env.DB, verified.deliveryId, 'queued', now(), outcome);
+            message.retry();
+            continue;
+          }
           await markDeliveryStatus(env.DB, verified.deliveryId, 'done', now(), outcome);
           message.ack();
         } catch (error) {

@@ -96,6 +96,8 @@ gh pr comment <pr号> -R YantaiApp/<repo> --body "/yantai revoke"
 ## 6. 故障排查与漂移恢复
 
 - **Webhook 丢事件或限流**：核对 GitHub App 投递记录与 Cloudflare 队列积压/死信队列；必要时重投原事件或在 Issue 评论 `/yantai sync`，或等待下一轮定时巡检。
+- **首次 M0 接入中断**：部署支持续跑的 Worker 前先向目标 D1 应用 `services/schema.sql`，确认新增 `repository_onboarding` 表可用。按仓库数字 ID 核对接入记录和对应投递。第一轮合并后若账本显示 `onboarding:finalizing`，队列会继续下一轮回读文件树、仓库设置、规则集、接入单和里程碑。最后以 `onboarding:onboarded` 与已关闭的 M0 接入记录作验收。
+- **存量 M0 中断或身份不匹配**：`onboarding:manual-required` 表示需要人工核验。先对照原始 `repository.created` 投递中的仓库 ID、当前仓库 ID、`main` 的实际提交、Writer 生成的初始化 PR、M0 接入单、里程碑及两套规则集。把脱敏证据记录到治理 Issue，交独立复核后确定恢复步骤。没有可信接入记录的历史半成品由管理员按复核结论逐仓处理。仓名、README 和里程碑标题不足以证明初始接入归属，禁止据此补造账本、重置分支或强制合并。
 - **本地审查提交返回 `401`/`409`**：核对本机私钥与 Worker `REVIEW_VERIFIER_PUBLIC_KEY` 是否匹配、系统时钟是否准确、`headSha` 是否已因新提交过期、是否触发撤销需重新签发，或 `nonce` 是否重复使用。严禁移除 `yantai/auto-review` 或 `yantai/governance` 必需检查强行放行。
 - **配置漂移**：定时巡检检出非受管漂移时会输出脱敏日志并幂等维护唯一告警 Issue；核实原因后通过 `/yantai sync` 或审批后的回退 PR 恢复。
 - **存量仓非受管 `staging/README.md` 同步冲突**：若旧消费仓此前已自建无 `yantai:managed-file` 自校验头的 `staging/README.md`，`/yantai sync` 会按 fail-closed 返回 `conflict` 且零写入中止。迁移不得弱化受管保护门禁：**上线前**先将自定义说明备份至 `PROJECT.md` 或 `docs/`，趁该路径尚未纳入受管集合时通过常规 PR 删除旧文件，待新版 Worker 部署后评论 `/yantai sync` 接入受管版本；**上线后**常规 PR 删除会被 `yantai/governance`（`managed-file-unauthorized`）阻断，须先在 `YantaiApp/gov` 按治理例外建单登记或走受控 `yantai-writer[bot]` 授权迁移流程。

@@ -21,6 +21,14 @@ CREATE TABLE IF NOT EXISTS repository_leases (
   expires_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS repository_onboarding (
+  repository_id INTEGER PRIMARY KEY,
+  root_sha TEXT,
+  branch_sha TEXT,
+  pr_number INTEGER,
+  completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1))
+);
+
 CREATE TABLE IF NOT EXISTS revocations (
   repository_id INTEGER NOT NULL,
   pr_number INTEGER NOT NULL,

@@ -144,6 +144,8 @@ async function generateEphemeralPkcs8Pem(): Promise<string> {
 function makeFakeGitHub() {
   const repos = new Map<string, RepoDetails>();
   const emptyRepos = new Set<string>();
+  const branchHeads = new Map<string, string>();
+  const rootMessages = new Map<string, string>();
   const rulesets = new Map<string, unknown[]>();
   const milestones = new Map<string, MilestoneSummary[]>();
   const issues = new Map<string, OpenIssueSummary[]>();
@@ -192,6 +194,23 @@ function makeFakeGitHub() {
       return r;
     },
     isEmptyRepo: async (name) => emptyRepos.has(name),
+    getBranchHead: async (name, branch) => branchHeads.get(`${name}:${branch}`) ??
+      (branch === 'main' && !emptyRepos.has(name) ? BASE_SHA : null),
+    recoverOnboardingRoot: async (name, message, content) =>
+      rootMessages.get(name) === message && files.get(name)?.get('README.md') === content
+        ? branchHeads.get(`${name}:main`) ?? null : null,
+    getCommitTree: async () => 'tree-sha',
+    createBranch: async (name, branch, sha) => {
+      assert.equal(branchHeads.has(`${name}:${branch}`), false);
+      branchHeads.set(`${name}:${branch}`, sha);
+      actions.push(`branch:${name}:${branch}`);
+    },
+    createCommitWithFiles: async (name, _base, map) => {
+      const bucket = files.get(name) ?? new Map();
+      for (const [p, c] of Object.entries(map)) bucket.set(p, c);
+      files.set(name, bucket);
+      return HEAD_SHA;
+    },
     alignRepoSettings: async (name) => { actions.push(`align:${name}`); },
     reconcileRepoLabels: async (name, customLabels = []) => {
       actions.push(`labels:${name}:${customLabels.map((l) => l.name).join(',')}`);
@@ -271,13 +290,15 @@ function makeFakeGitHub() {
       actions.push(`issue:close:${name}#${issueNumber}`);
       return { number: issueNumber, state: 'closed', milestone };
     },
-    createInitialRootCommit: async (name, map) => {
+    createInitialRootCommit: async (name, map, message) => {
+      rootMessages.set(name, message ?? '');
+      branchHeads.set(`${name}:main`, 'a'.repeat(64));
       emptyRepos.delete(name);
       const bucket = files.get(name) ?? new Map();
       for (const [p, c] of Object.entries(map)) bucket.set(p, c);
       files.set(name, bucket);
       actions.push(`root-commit:${name}`);
-      return BASE_SHA;
+      return 'a'.repeat(64);
     },
     upsertBranchWithFiles: async (name, branch, _base, map) => {
       const bucket = files.get(name) ?? new Map();
@@ -287,8 +308,8 @@ function makeFakeGitHub() {
       return HEAD_SHA;
     },
     listOpenPullRequests: async (name) => (prs.get(name) ?? []).filter((p) => p.state === 'open'),
-    findPullRequestByHead: async (name, head) =>
-      (prs.get(name) ?? []).find((p) => p.state === 'open' && p.headRef === head) ?? null,
+    findPullRequestByHead: async (name, head, state = 'open') =>
+      (prs.get(name) ?? []).find((p) => (state === 'all' || p.state === 'open') && p.headRef === head) ?? null,
     createPullRequest: async (name, input) => {
       const pr: PullRequestDetail = {
         number: nextPrNo++,
@@ -358,10 +379,16 @@ function makeFakeGitHub() {
       actions.push(`merge:${name}#${num}`);
       const arr = prs.get(name) ?? [];
       const idx = arr.findIndex((p) => p.number === num);
-      if (idx >= 0) arr[idx] = { ...arr[idx], state: 'closed' };
-      return 'f'.repeat(40);
+      if (idx >= 0) {
+        arr[idx] = { ...arr[idx], state: 'closed', mergeSha: 'f'.repeat(64) };
+        branchHeads.set(`${name}:main`, 'f'.repeat(64));
+      }
+      return 'f'.repeat(64);
     },
-    deleteBranch: async (name, branch) => { actions.push(`delete-branch:${name}:${branch}`); },
+    deleteBranch: async (name, branch) => {
+      branchHeads.delete(`${name}:${branch}`);
+      actions.push(`delete-branch:${name}:${branch}`);
+    },
     isActiveOrgAdmin: async (login) => admins.has(login),
   };
 
@@ -369,6 +396,7 @@ function makeFakeGitHub() {
     gh,
     repos,
     emptyRepos,
+    branchHeads,
     rulesets,
     milestones,
     issues,
@@ -617,6 +645,7 @@ test('空仓 M0 全自动接入与重投幂等，同时跳过私有与非法名�
   assert.equal((await runEmptyRepoOnboarding(ctx, 'private-repo', 'h1')).action, 'skipped');
   assert.equal((await runEmptyRepoOnboarding(ctx, 'Yantai-BadName', 'h1')).action, 'skipped');
 
+  assert.equal((await runEmptyRepoOnboarding(ctx, 'yantai-new', 'h1')).action, 'finalizing');
   const first = await runEmptyRepoOnboarding(ctx, 'yantai-new', 'h1');
   assert.equal(first.action, 'onboarded');
   assert.ok(fake.actions.includes(`issue:close:yantai-new#${first.issueNumber}`));
@@ -982,7 +1011,7 @@ test('生产部署就绪：内置钩子包与源码逐字节一致、Shell 权�
     'yantai-sha1-empty',
     'h1'
   );
-  assert.equal(aborted.action, 'skipped');
+  assert.equal(aborted.action, 'manual-required');
   assert.equal(fake.actions.some((a) => a.startsWith('ruleset:')), false);
   assert.equal(fake.actions.some((a) => a.startsWith('milestone:create:')), false);
   assert.equal(fake.actions.some((a) => a.startsWith('pr:create:')), false);
@@ -2205,7 +2234,7 @@ test('POST /gov/governance/review-submit Ed25519 验签正反例、防重放、�
   assert.ok(cronLogs.some((m) => m.includes('清理过期投递 1 条')));
 });
 
-test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接入跳过冗余探测与删分支容错', async () => {
+test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接入依赖原生自动删分支', async () => {
   const pem = await generateEphemeralPkcs8Pem();
   const creds: FourAppCredentials = {
     admin: { appId: ADMIN_APP_ID, installationId: 1, privateKeyPem: pem },
@@ -2311,7 +2340,7 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
   await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'html-422'), /HTTP 422/);
   await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'cross-422'), /HTTP 422/);
 
-  // 3. runEmptyRepoOnboarding：objectFormat=empty 时跳过冗余 isEmptyRepo，且 deleteBranch 抛错不阻断后续收尾。
+  // 3. runEmptyRepoOnboarding：objectFormat=empty 时跳过冗余 isEmptyRepo，并由 GitHub 原生自动删分支。
   const { db } = createSqliteD1();
   await setAutomationControl(db, {
     controlKey: 'onboarding_enabled',
@@ -2322,6 +2351,7 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
   });
   const fake = makeFakeGitHub();
   fake.ensureRepo('yantai-onboard-opt', { objectFormat: 'empty' });
+  fake.emptyRepos.add('yantai-onboard-opt');
   let isEmptyCalls = 0;
   let deleteCalls = 0;
   const wrappedGh: GitHubGateway = {
@@ -2330,20 +2360,17 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
       isEmptyCalls += 1;
       return fake.gh.isEmptyRepo(repo);
     },
-    createInitialRootCommit: async () => 'a'.repeat(64),
     deleteBranch: async () => {
       deleteCalls += 1;
       throw new Error('模拟删分支瞬时失败');
     },
   };
-  const onboarded = await runEmptyRepoOnboarding(
-    { db, gh: wrappedGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
-    'yantai-onboard-opt',
-    'holder-opt'
-  );
+  const ctx = { db, gh: wrappedGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+  assert.equal((await runEmptyRepoOnboarding(ctx, 'yantai-onboard-opt', 'holder-opt')).action, 'finalizing');
+  const onboarded = await runEmptyRepoOnboarding(ctx, 'yantai-onboard-opt', 'holder-opt');
   assert.equal(onboarded.action, 'onboarded');
   assert.equal(isEmptyCalls, 0);
-  assert.equal(deleteCalls, 1);
+  assert.equal(deleteCalls, 0);
 
   const rulesetNames = (fake.rulesets.get('yantai-onboard-opt') ?? []).map(
     (r) => String((r as Record<string, unknown>).name ?? '')

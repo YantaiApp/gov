@@ -248,6 +248,10 @@ export function createStatefulGitHubMock() {
       return jsonResp(created, 201);
     }
     const rsIdMatch = /^\/rulesets\/(\d+)$/.exec(sub);
+    if (rsIdMatch && method === 'GET') {
+      const rule = rulesets.get(repoName)?.find((item) => item.id === Number(rsIdMatch[1]));
+      return rule ? jsonResp(rule) : jsonResp({ message: 'not found' }, 404);
+    }
     if (rsIdMatch && method === 'PUT') {
       const id = Number(rsIdMatch[1]);
       const list = ensureMap(rulesets, repoName, () => []);
@@ -373,20 +377,33 @@ export function createStatefulGitHubMock() {
       const repoFiles = ensureMap(files, repoName, () => new Map());
       const bucket = ensureMap(repoFiles, branch, () => new Map());
       bucket.set(filePath, decoded);
-      const sha = String(nextCommitSeq++).padStart(40, '1');
+      const parentSha = refs.get(repoName)?.get(branch) ?? null;
+      const sha = String(nextCommitSeq++).padStart(repo.object_format === 'sha256' ? 64 : 40, '1');
       ensureMap(refs, repoName, () => new Map()).set(branch, sha);
       repoFiles.set(sha, new Map(bucket));
-      commitsMeta.set(sha, { treeSha: sha, parentSha: null });
+      commitsMeta.set(sha, { treeSha: sha, parentSha, message: bodyObj.message });
       trees.set(sha, new Map(bucket));
-      return jsonResp({ commit: { sha } }, 201);
+      return jsonResp({ commit: { sha, parents: parentSha ? [{ sha: parentSha }] : [] } }, 201);
     }
 
     // Git refs / commits / trees
     const gitRefGetMatch = /^\/git\/ref\/heads\/(.+)$/.exec(sub);
     if (gitRefGetMatch && method === 'GET') {
-      const sha = (refs.get(repoName) ?? new Map()).get(gitRefGetMatch[1]);
+      const sha = (refs.get(repoName) ?? new Map()).get(decodeURIComponent(gitRefGetMatch[1]));
       if (!sha) return jsonResp({ message: 'not found' }, 404);
       return jsonResp({ ref: `refs/heads/${gitRefGetMatch[1]}`, object: { sha } });
+    }
+    if (sub === '/commits/main' && method === 'GET') {
+      const sha = refs.get(repoName)?.get('main');
+      const meta = commitsMeta.get(sha);
+      if (!meta) return jsonResp({ message: 'not found' }, 404);
+      return jsonResp({
+        sha,
+        author: { login: `${BRAND.appSlugs.writer}[bot]` },
+        commit: { message: meta.message, verification: { verified: true } },
+        parents: meta.parentSha ? [{ sha: meta.parentSha }] : [],
+        files: [...getFileBucket(repoName, sha).keys()].map((filename) => ({ filename, status: 'added' })),
+      });
     }
     const gitCommitGetMatch = /^\/git\/commits\/([^/]+)$/.exec(sub);
     if (gitCommitGetMatch && method === 'GET') {
@@ -471,7 +488,17 @@ export function createStatefulGitHubMock() {
         return jsonResp({ message: 'head sha mismatch' }, 409);
       }
       pr.state = 'closed';
-      return jsonResp({ sha: 'f'.repeat(40), merged: true });
+      pr.merged = true;
+      const mergeSha = String(nextCommitSeq++).padStart(repo.object_format === 'sha256' ? 64 : 40, '4');
+      pr.merge_commit_sha = mergeSha;
+      const metadata = commitsMeta.get(pr.head.sha);
+      if (metadata) commitsMeta.set(mergeSha, { ...metadata, parentSha: pr.base.sha });
+      const repoFiles = ensureMap(files, repoName, () => new Map());
+      const merged = new Map(getFileBucket(repoName, pr.head.sha));
+      repoFiles.set(mergeSha, merged);
+      repoFiles.set(pr.base.ref, merged);
+      ensureMap(refs, repoName, () => new Map()).set(pr.base.ref, mergeSha);
+      return jsonResp({ sha: mergeSha, merged: true });
     }
     const prDetailMatch = /^\/pulls\/(\d+)$/.exec(sub);
     if (prDetailMatch && method === 'GET') {
