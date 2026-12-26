@@ -27,7 +27,6 @@ max_retries = 5
 dead_letter_queue = "yantai-governance-dlq"
 
 [vars]
-ORG_NAME = "YantaiApp"
 ADMIN_APP_ID = "6390628"
 ADMIN_INSTALLATION_ID = "197308740"
 WRITER_APP_ID = "6390664"

@@ -198,36 +198,7 @@ export type SignedQueueEnvelope = Readonly<{
   signature: string;
 }>;
 
-const V2_ONLY_QUEUE_FIELDS = [
-  'actionIdentifier',
-  'actionActor',
-  'checkRunHeadSha',
-  'checkRunCompletedAt',
-  'checkRunName',
-  'checkRunAppId',
-] as const;
-
-function canonicalQueueBytesV1(payload: QueueEventPayload): Uint8Array<ArrayBuffer> {
-  const canonical = JSON.stringify({
-    deliveryId: payload.deliveryId,
-    event: payload.event,
-    action: payload.action,
-    repository: payload.repository,
-    repositoryId: payload.repositoryId,
-    prNumber: payload.prNumber ?? null,
-    issueNumber: payload.issueNumber ?? null,
-    commentId: payload.commentId ?? null,
-    commentBody: payload.commentBody ?? null,
-    commentAuthor: payload.commentAuthor ?? null,
-    commentCreatedAt: payload.commentCreatedAt ?? null,
-    commentUpdatedAt: payload.commentUpdatedAt ?? null,
-    isPullRequestComment: payload.isPullRequestComment ?? false,
-    receivedAt: payload.receivedAt,
-  });
-  return new TextEncoder().encode(canonical);
-}
-
-function canonicalQueueBytesV2(payload: QueueEventPayload): Uint8Array<ArrayBuffer> {
+function canonicalQueueBytes(payload: QueueEventPayload): Uint8Array<ArrayBuffer> {
   const canonical = JSON.stringify({
     deliveryId: payload.deliveryId,
     event: payload.event,
@@ -258,7 +229,7 @@ export async function signQueueEnvelope(
   payload: QueueEventPayload
 ): Promise<SignedQueueEnvelope> {
   if (!secret) throw new Error('缺少 QUEUE_SECRET');
-  const signature = await computeHmacSha256Hex(secret, canonicalQueueBytesV2(payload));
+  const signature = await computeHmacSha256Hex(secret, canonicalQueueBytes(payload));
   return Object.freeze({ payload: Object.freeze({ ...payload }), signature });
 }
 
@@ -286,19 +257,9 @@ export async function verifyQueueEnvelope(
   if (!provided) return null;
   const typed = p as QueueEventPayload;
 
-  const expectedV2Hex = await computeHmacSha256Hex(secret, canonicalQueueBytesV2(typed));
-  const expectedV2 = hexToBytes(expectedV2Hex);
-  if (expectedV2 && timingSafeEqualBytes(provided, expectedV2)) {
-    return Object.freeze({ ...typed });
-  }
-
-  // 升级兼容：仅在不含任何新增按钮审批字段时回退校验旧版 v1 规范签名，防止夹带未签名审批字段。
-  if (V2_ONLY_QUEUE_FIELDS.some((field) => Object.hasOwn(p, field))) {
-    return null;
-  }
-  const expectedV1Hex = await computeHmacSha256Hex(secret, canonicalQueueBytesV1(typed));
-  const expectedV1 = hexToBytes(expectedV1Hex);
-  if (!expectedV1 || !timingSafeEqualBytes(provided, expectedV1)) return null;
+  const expectedHex = await computeHmacSha256Hex(secret, canonicalQueueBytes(typed));
+  const expected = hexToBytes(expectedHex);
+  if (!expected || !timingSafeEqualBytes(provided, expected)) return null;
   return Object.freeze({ ...typed });
 }
 

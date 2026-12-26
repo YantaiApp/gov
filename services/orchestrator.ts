@@ -52,7 +52,6 @@ export type OrchestratorContext = Readonly<{
   adminAppId: number;
   reviewerAppId: number;
   hookFiles?: Readonly<Record<string, string>>;
-  fetchImpl?: typeof fetch;
   now?: () => string;
 }>;
 
@@ -550,14 +549,10 @@ export async function submitExternalReview(
       }
     }
 
-    const diffFiles = await ctx.gh.listPullDiffFiles(repo.name, submission.prNumber);
     const rendered = buildSubmittedReviewResult({
-      repository: `${BRAND.orgName}/${repo.name}`,
-      prNumber: submission.prNumber,
       headSha: pr.headSha,
       reviewer: submission.reviewer,
       model: submission.model,
-      files: diffFiles,
       review: submission.review,
     });
 

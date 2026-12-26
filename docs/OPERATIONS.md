@@ -9,7 +9,7 @@
 
 | App 名称（Slug） | App ID | Installation ID | 最小权限 | Webhook 订阅 |
 | --- | --- | --- | --- | --- |
-| `Yantai Admin`（`yantai-admin`） | `6390628` | `197308740` | 写：`administration`、`checks`、`issues`、`pull_requests`；读：`contents`、`members`、`metadata` | `check_run`、`issues`、`issue_comment`、`issue_dependencies`、`pull_request`、`repository` |
+| `Yantai Admin`（`yantai-admin`） | `6390628` | `197308740` | 写：`administration`、`checks`、`issues`、`pull_requests`；读：`contents`、`members`、`metadata` | `check_run`、`issue_comment`、`pull_request`、`repository`（入口已对 `issues`、`issue_dependencies` 等非白名单事件硬过滤零写入；建议同步在 GitHub App 设置页取消勾选） |
 | `Yantai Writer`（`yantai-writer`） | `6390664` | `197309576` | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
 | `Yantai Reviewer`（`yantai-reviewer`） | `6390669` | `197309869` | 写：`checks`、`pull_requests`；读：`contents`、`issues`、`metadata` | 关闭 |
 | `Yantai Merger`（`yantai-merger`） | `6390679` | `197310196` | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |

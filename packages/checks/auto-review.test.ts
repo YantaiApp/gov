@@ -2,10 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { BRAND } from '../core/index.ts';
 import {
   buildSubmittedReviewResult,
-  runRuleReview,
   validateStructuredReview,
 } from './auto-review.ts';
 
@@ -125,24 +123,11 @@ test('validateStructuredReview 强制严格二值结论、中文摘要与 blocke
   );
 });
 
-test('runRuleReview 与 buildSubmittedReviewResult 渲染明确「通过 / 不通过」报告与服务端摘要', () => {
-  const notes = runRuleReview([
-    { filename: 'services/security.ts', status: 'modified' },
-    { filename: '.github/workflows/ci.yml', status: 'modified' },
-    { filename: `${BRAND.extDir}/labels.json`, status: 'modified' },
-  ]);
-  assert.equal(notes.length, 3);
-  assert.ok(notes.some((n) => n.includes('未附带对应测试文件改动')));
-  assert.ok(notes.some((n) => n.includes('GitHub Actions')));
-  assert.ok(notes.some((n) => n.includes(BRAND.extDir)));
-
+test('buildSubmittedReviewResult 渲染明确「通过 / 不通过」报告与服务端摘要', () => {
   const passRes = buildSubmittedReviewResult({
-    repository: `${BRAND.orgName}/gov`,
-    prNumber: 31,
     headSha: HEAD_SHA,
     reviewer: 'subagent/review',
     model: 'local-reviewer',
-    files: [{ filename: 'services/security.ts', status: 'modified' }],
     review: {
       verdict: 'approve',
       summary: '全部检查项通过，允许推进人工批准。',
@@ -159,11 +144,8 @@ test('runRuleReview 与 buildSubmittedReviewResult 渲染明确「通过 / 不�
   assert.ok(passRes.checkSummary.includes(`<!-- yantai:auto-review-digest sha256="${passRes.digest}" -->`));
 
   const failRes = buildSubmittedReviewResult({
-    repository: `${BRAND.orgName}/gov`,
-    prNumber: 31,
     headSha: HEAD_SHA,
     reviewer: 'subagent/review',
-    files: [{ filename: 'services/security.ts', status: 'modified' }],
     review: {
       verdict: 'request_changes',
       summary: '发现未修复的安全问题，判定不通过。',

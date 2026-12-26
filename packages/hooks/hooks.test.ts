@@ -58,11 +58,6 @@ function initConsumerFixture(): { root: string; remote: string; cleanup: () => v
   assert.equal(run('git', ['config', '--local', 'commit.gpgsign', 'true'], root).status, 0);
   assert.equal(run('git', ['config', '--local', 'core.hooksPath', BRAND.hooksPath], root).status, 0);
 
-  // 通过独立脚本覆盖 git 的 gpg 签名调用仅限于测试夹具的 commit-msg / pre-commit 校验阶段。
-  const fakeSigner = join(base, 'fake-ssh-keygen');
-  writeFileSync(fakeSigner, '#!/usr/bin/env sh\nexit 0\n', 'utf8');
-  chmodSync(fakeSigner, 0o755);
-
   return {
     root,
     remote,

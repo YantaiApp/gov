@@ -166,6 +166,13 @@ function buildMinimalProjection(
   };
 }
 
+const ALLOWED_WEBHOOK_ACTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['repository', new Set(['created'])],
+  ['pull_request', new Set(['opened', 'reopened', 'synchronize', 'ready_for_review', 'edited'])],
+  ['issue_comment', new Set(['created'])],
+  ['check_run', new Set(['requested_action'])],
+]);
+
 export function createGovernanceWorker(deps: WorkerDeps = {}) {
   const now = deps.now ?? (() => new Date().toISOString());
   const log = deps.logger ?? ((level, msg) => console[level](msg));
@@ -181,7 +188,6 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
       adminAppId: credentials.admin.appId,
       reviewerAppId: credentials.reviewer.appId,
       hookFiles: deps.hookFiles ?? DEFAULT_HOOK_FILES,
-      fetchImpl: deps.fetchImpl,
       now,
     };
   }
@@ -293,8 +299,9 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         return jsonResponse({ error: 'invalid_payload' }, 400);
       }
 
-      // 边缘硬过滤：仅放行 Check Run 原生操作按钮点击事件（requested_action），其余 check_run 事件零入队、零 D1 写入。
-      if (event === 'check_run' && rawPayload.action !== 'requested_action') {
+      // 边缘硬过滤：按事件与动作白名单过滤无关事件（如 issues、issue_dependencies、非按钮 check_run），零入队、零 D1 写入。
+      const rawAction = typeof rawPayload.action === 'string' ? rawPayload.action : '';
+      if (!ALLOWED_WEBHOOK_ACTIONS.get(event)?.has(rawAction)) {
         return jsonResponse({ ok: true, ignored: true }, 200);
       }
 
