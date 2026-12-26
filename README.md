@@ -1,6 +1,6 @@
 # YantaiApp 治理仓（gov）
 
-本仓是 `YantaiApp` 组织唯一的治理规范源、自动化源码仓、云端部署配置仓以及全部治理类 Issue 的唯一入口（无论组织名如何替换，治理仓远端名均固定为 `gov`，本地目录为 `gov.git`）。当前已完成 **M1 离线闭环与 M2 云端部署实测**，四个私有 GitHub App、Cloudflare Worker/D1/Queues 与双治理仓必需检查均已上线生效（实测参数见 [docs/OPERATIONS.md](docs/OPERATIONS.md)）。
+本仓是 `YantaiApp` 组织唯一的治理规范源、自动化源码仓、云端部署配置仓以及全部治理类 Issue 的唯一入口（无论组织名如何替换，治理仓远端名均固定为 `gov`，本地目录为 `gov.git`）。当前已完成 **M1 离线闭环、M2 云端部署实测与 M3 补丁同步及配置漂移恢复演练**，四个私有 GitHub App、Cloudflare Worker/D1/Queues 与双治理仓必需检查均已上线生效（实测参数见 [docs/OPERATIONS.md](docs/OPERATIONS.md)）。
 
 ## 技术栈与运行约束
 

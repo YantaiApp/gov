@@ -1,6 +1,6 @@
 # 接入、部署、热切换与故障恢复手册
 
-> 当前状态：本文为 **M2 云端实测收官版操作手册**。四个私有 GitHub App、Cloudflare Worker/D1/Queues、Ed25519 本地审查门禁、`YantaiApp/yantai-test` 端到端演练（含删仓 HTTP `404` 核验）以及双治理仓 `Yantai governance required checks` 规则集均已完成部署与实测验证。
+> 当前状态：本文为 **M3 演练收官与生产运维操作手册**。四个私有 GitHub App、Cloudflare Worker/D1/Queues、Ed25519 本地审查门禁、双治理仓 `Yantai governance required checks` 规则集，以及临时仓 `YantaiApp/yantai-test` 的端到端接入、`M0.1` 补丁同步和配置漂移恢复演练（含删仓 HTTP `404` 核验）均已完成部署与实测验证。
 
 ## 1. 整体架构概览
 
@@ -24,7 +24,7 @@
   - 非密环境变量 `REVIEW_VERIFIER_PUBLIC_KEY`（Ed25519 SPKI 公钥）：`MCowBQYDK2VwAyEA7QOoHgfeLutZ3esFrcRm967N2Jj6WptMnDUHqZriJg4=`。
 - **本地独立审查**：Worker 不再调用任何远程大模型 API；`chatgpt-codex-connector` 仅作非阻塞辅助参考，正式 `yantai/auto-review` 由本地独立只读审查 Sub-Agent 通过 `scripts/submit-review.ts` 使用 Ed25519 私钥签名提交明确「通过 / 不通过」结论，Worker 仅存公钥 `REVIEW_VERIFIER_PUBLIC_KEY`。
 
-## 2. M2 云端部署与实测终态（已完成）
+## 2. 云端部署与演练实测终态（M2 与 M3 已完成）
 
 1. 已在 GitHub 组织 `YantaiApp`（数字 ID `373424930`）中创建四个私有 App，按 [REQUIREMENTS.md](REQUIREMENTS.md) 第 2.2 节授予最小权限；仅 `yantai-admin` 开启 Webhook（指向 `https://cfworker-yantaiapp.ipzz.net/gov/governance/github`，`application/json`，开启 SSL 验证与密钥验签）。
 2. 已在 Cloudflare 创建主队列 `yantai-governance-events`、死信队列 `yantai-governance-dlq` 与 D1 数据库 `yantai-governance` 并执行 `services/schema.sql`。
@@ -34,7 +34,14 @@
    - `YantaiApp/gov`：`Yantai governance required checks`（Ruleset ID `30509787`，`enforcement: active`，`bypass_actors: []`，`refs/heads/main`，严格状态检查，绑定 `yantai/governance` -> `6390628` 与 `yantai/auto-review` -> `6390669`）。
    - `YantaiApp/.github`：`Yantai governance required checks`（Ruleset ID `30509790`，配置同上）。
    - 双仓 `awaiting-approval` 标签均已对齐为 `#5319e7` / `[Yantai] 前置自动化与本地独立审查已通过，待管理员批准合并`。
-6. **隔离临时演练仓 `YantaiApp/yantai-test` 验收与清理已完成**：已完成 `repository.created` 全自动 `M0` 接入、本地 `doctor.ts` 诊断与 4 项反向拦截、Ed25519 本地审查正反例（`request_changes` 阻断 / `approve` 推进 `awaiting-approval`）、管理员授权 `/yantai approve-close` 自动 Squash 合并与显式关单，完整脱敏记录见 [Issue #20 归档评论](https://github.com/YantaiApp/gov/issues/20#issuecomment-8072621199)。验收后已删除远端 `YantaiApp/yantai-test` 并核验 `GET /repos/YantaiApp/yantai-test` 返回 HTTP `404`，本地 `/tmp/yantai-test-drill` 已清理。`M0.1` 补丁同步与 6 小时配置漂移巡检告警演练归入 M3 推进。
+6. **隔离临时演练仓 `YantaiApp/yantai-test` 验收与清理已完成**：已完成 `repository.created` 全自动 `M0` 接入、本地 `doctor.ts` 诊断与 4 项反向拦截、Ed25519 本地审查正反例（`request_changes` 阻断 / `approve` 推进 `awaiting-approval`）、管理员授权 `/yantai approve-close` 自动 Squash 合并与显式关单，完整脱敏记录见 [Issue #20 归档评论](https://github.com/YantaiApp/gov/issues/20#issuecomment-8072621199)。验收后已删除远端 `YantaiApp/yantai-test` 并核验 `GET /repos/YantaiApp/yantai-test` 返回 HTTP `404`，本地 `/tmp/yantai-test-drill` 已清理。`M0.1` 补丁同步与配置漂移巡检告警演练已在 M3 完成（见下节）。
+
+### 2.1 M3 补丁同步与配置漂移演练终态（已完成）
+
+- **代码收敛与生产复位**：`PR #38`（`Issue #36`，合并提交 `53250a2d9400cc52807d801d32cee9f27caacb40af4f6cb462db39196811ac93`，`npm run typecheck` 与 `npm test` `75/75` 全通过）补齐 `/yantai sync` 对仓库设置、标签与治理 Rulesets 的恢复能力、`50` 次 subrequest 预算守卫与可选 `DRIFT_AUDIT_CRON`。演练收官后已从干净的 `services/wrangler.toml` 重新部署生产 Worker（当前 Version ID `4606da70-7d15-4e03-bc96-4db86b1f8d66`，Cron 恢复为 `*/15 * * * *` 与 `0 */6 * * *`，`GET /gov/governance/health` 返回 HTTP `200` / `{"ok":true,"org":"YantaiApp"}`），并已删除临时 `staging/` 目录。
+- **`M0.1` 补丁同步实测**：先在旧版生产 Worker（`db916c4f-444e-46b9-ad5e-4b0ed7d80656`）下重建公开 SHA-256 临时仓 `YantaiApp/yantai-test`（ID `1511690891`，以与 M2 演练仓区分）并完成全自动 `M0` 接入；部署新版 Worker（`2d82463b-1dbb-4b62-b81e-5cc9b5307dd0`）后，管理员在 `yantai-test#3` 评论 `/yantai sync`（ID `8073563508`）生成 `M0.1` Milestone `#2`、补丁 Issue `#4` 与 PR `#5`（`chore/gov-sync-m0-1`）且未跳过人工确认自动合并；经 Ed25519 本地独立审查（`review-submit:a7280f51715febfc0c88d51085ffa3f4`，`yantai/auto-review` 检查 `160237310603` `success`）及管理员授权 `/yantai approve-close ce67a251233c`（ID `8073771128`，delivery `514b197c-0093-11f2-842d-cd068c45ebd7`）完成 Squash 合并（`bf031195b6947e80ac62aa569bd318e61bfbe7f2c90a6b474d6c5fa7e377b4b6`，`yantai/governance` 检查 `160240632603` `success`），`yantai-admin[bot]` 自动关闭 Issue `#4` 与 Milestone `#2`；二次 `/yantai sync`（ID `8073783018`，delivery `6796f502-0093-11f2-813f-2411275e4f52`）返回 `sync:up-to-date`，幂等无新增 PR。
+- **配置漂移巡检告警与恢复实测**：人为删除 `yantai-test` 上的 `Yantai governance required checks`（保留 `Yantai main baseline` ID `30512259`），并以非提交临时配置 `DRIFT_AUDIT_CRON = "*/5 * * * *"` 部署演练版 Worker（`f0ff4718-aa10-44f4-a21d-ea12c62e8827`）；首轮巡检在 `YantaiApp/gov` 创建单一告警单 `#39`（`status: missing` / `gov-checks-ruleset-missing`），连续运行超 10 小时严守幂等无重复建单；随后在 `yantai-test#3` 评论 `/yantai sync`（ID `8085561210`，delivery `48b3daec-00ed-11f2-9457-9e1a9ce262c5`）恢复 `Yantai governance required checks`（ID `30542315`，`enforcement: active`、`bypass_actors: []`、绑定 `6390628`/`6390669`）并复检合规，人工关闭告警单 `#39`。
+- **清理与正式仓接入边界**：演练完成后已执行 `DELETE /repos/YantaiApp/yantai-test` 并双重核验返回 HTTP `404`，完整脱敏时间线见 [Issue #37 归档评论](https://github.com/YantaiApp/gov/issues/37#issuecomment-8085585585)。经所有者确认，正式业务消费仓随实际业务项目启动按 `M0` 全自动流程接入，不阻塞 `M3` 里程碑收官。
 
 ## 3. 本地独立审查与 Ed25519 签名提交
 

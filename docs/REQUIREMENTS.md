@@ -1,6 +1,6 @@
 # YantaiApp 组织与仓库治理需求规格说明书（v1.0）
 
-> 状态说明：本文为 `YantaiApp` 治理需求规格说明书。M0 规范底座、M1 核心代码与离线反向测试、M2 云端四 App 部署与 `yantai-test` 端到端实测均已落地验证；线上真实资源 ID 与实测终态以 [OPERATIONS.md](OPERATIONS.md) 为准。
+> 状态说明：本文为 `YantaiApp` 治理需求规格说明书。M0 规范底座、M1 核心代码与离线反向测试、M2 云端四 App 部署与 `yantai-test` 端到端实测、M3 补丁同步与配置漂移恢复演练均已落地验证；线上真实资源 ID 与实测终态以 [OPERATIONS.md](OPERATIONS.md) 为准。
 
 ## 1. 建设目标与命名约定
 
@@ -146,5 +146,5 @@
 | **M0 · 底座与规范** | 完成工作区规整、两个 SHA-256 仓库初始化、组织默认仓全套社区文件与六份无编号 YAML 表单，以及治理仓全套 `docs/`、根配置、`brand.ts` 与扩展区示例。 | 文档口径一致、命名集中定义、无电报体与自造词、无 CRLF、全部语法与内部链接校验通过。 |
 | **M1 · 核心代码与离线闭环** | 实现 `packages/core`、`packages/checks`、`packages/hooks`、`services/`（早期规划含远端模型适配层，M2 已按架构调整移除）与反向测试矩阵；**在测试收口前完成消费仓 `M0` 里程碑、接入 Issue 与 `M0.x` 补丁 Issue 蓝图规划并固化测试**。 | `npm run typecheck` 与 `npm test` 全部通过，反向矩阵与蓝图校验全覆盖。 |
 | **M2 · 云端部署与新仓实测** | 创建 GitHub 组织与四个私有 App，部署 Cloudflare Worker、D1、Queues 与 `REVIEW_VERIFIER_PUBLIC_KEY`（Ed25519 本地独立审查验签公钥），使用隔离临时公开 SHA-256 空仓 `YantaiApp/yantai-test`（本地 `yantai-test.git`，零例外遵守消费仓命名规则）实测全自动 M0 接入与三阶段 PR 流程。 | 新仓 `repository.created` 全自动完成 M0 并关闭；真实业务 PR 跑通前置审查 → 人工确认 → 自动 Squash 合并；验收后删除 `yantai-test` 并核验 API 返回 `404`。 |
-| **M3 · 消费仓接入与补丁演练** | 先在临时演练仓 `YantaiApp/yantai-test` 验证 `M0.1` 补丁同步与漂移巡检告警修复（测完即删并核验 `404`），再接入正式消费仓并固化运维实测快照。 | 多设备克隆启用钩子正常，`M0.1` 经人工确认后自动合并并闭环。 |
+| **M3 · 消费仓接入与补丁演练** | 在临时演练仓 `YantaiApp/yantai-test` 验证 `M0.1` 补丁同步与漂移巡检告警修复（测完即删并核验 `404`），并固化运维实测终态；经所有者确认，正式业务消费仓接入随实际业务项目启动按 `M0` 全自动触发，不阻塞 M3 收官。 | `M0.1` 经人工确认后受控合并并自动关单/关补丁里程碑，漂移巡检幂等告警且 `/yantai sync` 恢复合规，临时仓已删除并核验 `404`，实测终态已回填至运维手册。 |
 | **二期（预留）** | 按需引入离线发布契约校验（JCS、`manifest`、`lock`、`release-record` 签名验证等）。 | 不阻塞一期上线。 |
