@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -52,6 +52,10 @@ function initConsumerFixture(): { root: string; remote: string; cleanup: () => v
   writeFiles(root, seedFiles('yantai-core'));
 
   assert.equal(run('git', ['add', '-A'], root).status, 0);
+  // 显式在 Git 索引中锁定受管钩子入口 100755 可执行位（与 Worker 树模式一致），确保新克隆测试无需手动 chmod。
+  for (const hook of ['pre-commit', 'commit-msg', 'pre-push']) {
+    assert.equal(run('git', ['update-index', '--chmod=+x', `${BRAND.hooksPath}/${hook}`], root).status, 0);
+  }
   assert.equal(run('git', ['commit', '-m', 'chore: 初始化消费仓夹具'], root).status, 0);
   assert.equal(run('git', ['push', '-u', 'origin', 'main'], root).status, 0);
 
@@ -331,6 +335,485 @@ test('doctor.ts 只读检测 core.hooksPath 缺失与就绪状态', () => {
     const hooksItem = missJson.checks.find((c) => c.id === 'core-hooks-path');
     assert.equal(hooksItem?.ok, false);
     assert.match(hooksItem?.suggestion ?? '', /core\.hooksPath \.github\/gov\/hooks/);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('AC-1：两个独立新克隆均检测到未启用钩子，确认后仅改目标仓本地配置且重复执行幂等', () => {
+  const fx = initConsumerFixture();
+  const base = dirname(fx.root);
+  const globalCfg = join(base, 'global.gitconfig');
+  writeFileSync(globalCfg, '[user]\n\tname = Global User\n\temail = global@example.com\n', 'utf8');
+  const isoEnv = {
+    GIT_CONFIG_GLOBAL: globalCfg,
+    GIT_CONFIG_NOSYSTEM: '1',
+    HOME: base,
+    XDG_CONFIG_HOME: join(base, 'xdg'),
+  };
+
+  try {
+    const cloneA = join(base, 'clone-a');
+    const cloneB = join(base, 'clone-b');
+    assert.equal(run('git', ['clone', fx.remote, cloneA], base, isoEnv).status, 0);
+    assert.equal(run('git', ['clone', fx.remote, cloneB], base, isoEnv).status, 0);
+    const globalBefore = readFileSync(globalCfg, 'utf8');
+
+    const doctorA = join(cloneA, BRAND.hooksPath, 'doctor.ts');
+    const doctorB = join(cloneB, BRAND.hooksPath, 'doctor.ts');
+
+    // 1. 默认只读检测：两个独立克隆均发现 core.hooksPath 未启用且不修改任何配置。
+    const checkA = JSON.parse(run(process.execPath, [doctorA, '--json'], cloneA, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    const checkB = JSON.parse(run(process.execPath, [doctorB, '--json'], cloneB, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    assert.equal(checkA.checks.find((c) => c.id === 'core-hooks-path')?.ok, false);
+    assert.equal(checkB.checks.find((c) => c.id === 'core-hooks-path')?.ok, false);
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], cloneA, isoEnv).stdout.trim(), '');
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], cloneB, isoEnv).stdout.trim(), '');
+    assert.equal(readFileSync(globalCfg, 'utf8'), globalBefore);
+
+    // 2. 在 cloneA 从子目录执行 --init：仅设置 cloneA 本地 core.hooksPath，不影响 cloneB 与全局配置。
+    const subA = join(cloneA, 'src');
+    mkdirSync(subA, { recursive: true });
+    const initA1 = JSON.parse(run(process.execPath, [doctorA, '--init', '--json'], subA, isoEnv).stdout) as {
+      mode: string;
+      init: { status: string; ok: boolean; scope: string; previousHooksPath: string | null; hooksPath: string | null };
+      checks: Array<{ id: string; ok: boolean }>;
+    };
+    assert.equal(initA1.mode, 'init');
+    assert.equal(initA1.init.ok, true);
+    assert.equal(initA1.init.status, 'enabled');
+    assert.equal(initA1.init.scope, 'local');
+    assert.equal(initA1.init.previousHooksPath, null);
+    assert.equal(initA1.init.hooksPath, BRAND.hooksPath);
+    assert.equal(initA1.checks.find((c) => c.id === 'core-hooks-path')?.ok, true);
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], cloneA, isoEnv).stdout.trim(), BRAND.hooksPath);
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], cloneB, isoEnv).stdout.trim(), '');
+    assert.equal(readFileSync(globalCfg, 'utf8'), globalBefore);
+
+    // 3. 重复执行 --init 结果幂等稳定（unchanged）。
+    const initA2 = JSON.parse(run(process.execPath, [doctorA, '--init', '--json'], cloneA, isoEnv).stdout) as {
+      init: { status: string; ok: boolean; previousHooksPath: string | null; hooksPath: string | null };
+    };
+    assert.equal(initA2.init.ok, true);
+    assert.equal(initA2.init.status, 'unchanged');
+    assert.equal(initA2.init.previousHooksPath, BRAND.hooksPath);
+    assert.equal(initA2.init.hooksPath, BRAND.hooksPath);
+
+    // 4. 在全局存在其他 core.hooksPath 时，cloneB 只读检测提示继承路径，--enable-hooks 仅在本地覆盖且不改全局配置。
+    const globalHooksDir = join(base, 'global-hooks');
+    mkdirSync(globalHooksDir, { recursive: true });
+    assert.equal(run('git', ['config', '--global', 'core.hooksPath', globalHooksDir], cloneB, isoEnv).status, 0);
+    const globalWithHooks = readFileSync(globalCfg, 'utf8');
+    const inheritedCheck = JSON.parse(run(process.execPath, [doctorB, '--json'], cloneB, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string; suggestion?: string }>;
+    };
+    const inheritedItem = inheritedCheck.checks.find((c) => c.id === 'core-hooks-path');
+    assert.equal(inheritedItem?.ok, false);
+    assert.match(inheritedItem?.detail ?? '', /继承/);
+    assert.match(inheritedItem?.suggestion ?? '', /不会修改全局 Git 配置/);
+
+    const initB = JSON.parse(run(process.execPath, [doctorB, '--enable-hooks', '--json'], cloneB, isoEnv).stdout) as {
+      init: { status: string; ok: boolean; message: string };
+      checks: Array<{ id: string; ok: boolean }>;
+    };
+    assert.equal(initB.init.ok, true);
+    assert.equal(initB.init.status, 'enabled');
+    assert.match(initB.init.message, /未被修改/);
+    assert.equal(initB.checks.find((c) => c.id === 'core-hooks-path')?.ok, true);
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], cloneB, isoEnv).stdout.trim(), BRAND.hooksPath);
+    assert.equal(readFileSync(globalCfg, 'utf8'), globalWithHooks);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('AC-2：校验 Node/Git/SHA-256/SSH 签名及自定义非受管钩子路径提示且不静默覆盖', () => {
+  const fx = initConsumerFixture();
+  const base = dirname(fx.root);
+  const globalCfg = join(base, 'global.gitconfig');
+  writeFileSync(globalCfg, '', 'utf8');
+  const isoEnv = {
+    GIT_CONFIG_GLOBAL: globalCfg,
+    GIT_CONFIG_NOSYSTEM: '1',
+    HOME: base,
+    XDG_CONFIG_HOME: join(base, 'xdg'),
+  };
+
+  try {
+    const doctor = join(fx.root, BRAND.hooksPath, 'doctor.ts');
+
+    // 1. 生成临时 SSH 公私钥文件，验证 SSH 签名配置校验（未配置 / 公钥不存在 / 公钥文件存在 / 内联公钥）。
+    const missingKeyRes = JSON.parse(run(process.execPath, [doctor, '--json'], fx.root, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    assert.equal(missingKeyRes.checks.find((c) => c.id === 'node-version')?.ok, true);
+    assert.equal(missingKeyRes.checks.find((c) => c.id === 'git-version')?.ok, true);
+    assert.equal(missingKeyRes.checks.find((c) => c.id === 'repo-sha256')?.ok, true);
+    assert.equal(missingKeyRes.checks.find((c) => c.id === 'git-ssh-signing')?.ok, false);
+
+    assert.equal(run('git', ['config', '--local', 'gpg.format', 'ssh'], fx.root, isoEnv).status, 0);
+    assert.equal(run('git', ['config', '--local', 'user.signingkey', join(base, 'missing.pub')], fx.root, isoEnv).status, 0);
+    const badKeyPath = JSON.parse(run(process.execPath, [doctor, '--json'], fx.root, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    assert.equal(badKeyPath.checks.find((c) => c.id === 'git-ssh-signing')?.ok, false);
+    assert.match(badKeyPath.checks.find((c) => c.id === 'git-ssh-signing')?.detail ?? '', /不存在/);
+
+    const pubFile = join(base, 'dummy_ed25519.pub');
+    writeFileSync(pubFile, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockPublicKeyOnly test@example.com\n', 'utf8');
+    assert.equal(run('git', ['config', '--local', 'user.signingkey', pubFile], fx.root, isoEnv).status, 0);
+    const okKeyFile = JSON.parse(run(process.execPath, [doctor, '--json'], fx.root, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean }>;
+    };
+    assert.equal(okKeyFile.checks.find((c) => c.id === 'git-ssh-signing')?.ok, true);
+
+    assert.equal(
+      run('git', ['config', '--local', 'user.signingkey', 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockInlineKey test@example.com'], fx.root, isoEnv).status,
+      0
+    );
+    const okInlineKey = JSON.parse(run(process.execPath, [doctor, '--json'], fx.root, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    assert.equal(okInlineKey.checks.find((c) => c.id === 'git-ssh-signing')?.ok, true);
+    assert.match(okInlineKey.checks.find((c) => c.id === 'git-ssh-signing')?.detail ?? '', /内联/);
+
+    // 2. 自定义非受管 core.hooksPath：只读告警、--init 拒绝静默覆盖、--force 单独使用被拒、--init --force 显式覆盖。
+    const customPath = '.custom-hooks';
+    assert.equal(run('git', ['config', '--local', 'core.hooksPath', customPath], fx.root, isoEnv).status, 0);
+
+    const roCustomRes = run(process.execPath, [doctor, '--json'], fx.root, isoEnv);
+    assert.notEqual(roCustomRes.status, 0);
+    const roCustomJson = JSON.parse(roCustomRes.stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string; suggestion?: string }>;
+    };
+    const roHooks = roCustomJson.checks.find((c) => c.id === 'core-hooks-path');
+    assert.equal(roHooks?.ok, false);
+    assert.match(roHooks?.detail ?? '', /自定义非受管/);
+    assert.match(roHooks?.detail ?? '', /\.custom-hooks/);
+    assert.match(roHooks?.suggestion ?? '', /--init --force/);
+    assert.match(roHooks?.suggestion ?? '', /\.github\/gov-ext\/hooks\//);
+
+    const conflictRes = run(process.execPath, [doctor, '--init', '--json'], fx.root, isoEnv);
+    assert.equal(conflictRes.status, 1);
+    const conflictJson = JSON.parse(conflictRes.stdout) as {
+      ok: boolean;
+      init: { status: string; ok: boolean; previousHooksPath: string; hooksPath: string; message: string };
+    };
+    assert.equal(conflictJson.ok, false);
+    assert.equal(conflictJson.init.ok, false);
+    assert.equal(conflictJson.init.status, 'conflict');
+    assert.equal(conflictJson.init.previousHooksPath, customPath);
+    assert.equal(conflictJson.init.hooksPath, customPath);
+    assert.match(conflictJson.init.message, /拒绝静默覆盖/);
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], fx.root, isoEnv).stdout.trim(), customPath);
+
+    const forceOnlyRes = run(process.execPath, [doctor, '--force'], fx.root, isoEnv);
+    assert.equal(forceOnlyRes.status, 2);
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], fx.root, isoEnv).stdout.trim(), customPath);
+
+    const badFlagRes = run(process.execPath, [doctor, '--unknown-flag'], fx.root, isoEnv);
+    assert.equal(badFlagRes.status, 2);
+
+    const overwriteRes = run(process.execPath, [doctor, '--init', '--force', '--json'], fx.root, isoEnv);
+    const overwriteJson = JSON.parse(overwriteRes.stdout) as {
+      init: { status: string; ok: boolean; previousHooksPath: string; hooksPath: string };
+    };
+    assert.equal(overwriteJson.init.ok, true);
+    assert.equal(overwriteJson.init.status, 'overwritten');
+    assert.equal(overwriteJson.init.previousHooksPath, customPath);
+    assert.equal(overwriteJson.init.hooksPath, BRAND.hooksPath);
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], fx.root, isoEnv).stdout.trim(), BRAND.hooksPath);
+
+    // 3. SHA-1 仓库与非 Git 目录均应准确报告缺失/阻断。
+    const sha1Repo = join(base, 'sha1-repo');
+    mkdirSync(sha1Repo, { recursive: true });
+    assert.equal(run('git', ['init', '--object-format=sha1', '-b', 'main'], sha1Repo, isoEnv).status, 0);
+    const sha1Check = JSON.parse(run(process.execPath, [doctor, '--json'], sha1Repo, isoEnv).stdout) as {
+      ok: boolean;
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    assert.equal(sha1Check.ok, false);
+    assert.equal(sha1Check.checks.find((c) => c.id === 'repo-sha256')?.ok, false);
+    assert.equal(sha1Check.checks.find((c) => c.id === 'repo-sha256')?.detail, 'sha1');
+    const noHooksInit = JSON.parse(run(process.execPath, [doctor, '--init', '--json'], sha1Repo, isoEnv).stdout) as {
+      ok: boolean;
+      init: { status: string };
+    };
+    assert.equal(noHooksInit.ok, false);
+    assert.equal(noHooksInit.init.status, 'no-hooks-dir');
+
+    const plainDir = join(base, 'plain-dir');
+    mkdirSync(plainDir, { recursive: true });
+    const notRepoRes = run(process.execPath, [doctor, '--init', '--json'], plainDir, isoEnv);
+    assert.equal(notRepoRes.status, 1);
+    const notRepoJson = JSON.parse(notRepoRes.stdout) as {
+      init: { status: string };
+      checks: Array<{ id: string; ok: boolean }>;
+    };
+    assert.equal(notRepoJson.init.status, 'not-repo');
+    assert.equal(notRepoJson.checks.find((c) => c.id === 'repo-sha256')?.ok, false);
+
+    // 4. 模拟过旧 Git 版本（2.39.0），验证 git-version 校验拦截（仅非 Windows 平台运行 Shell 桩）。
+    if (process.platform !== 'win32') {
+      const fakeBin = join(base, 'fake-bin');
+      mkdirSync(fakeBin, { recursive: true });
+      const fakeGit = join(fakeBin, 'git');
+      writeFileSync(fakeGit, '#!/usr/bin/env sh\nif [ "$1" = "--version" ]; then echo "git version 2.39.0"; exit 0; fi\nexit 1\n', 'utf8');
+      chmodSync(fakeGit, 0o755);
+      const oldGitRes = run(process.execPath, [doctor, '--json'], fx.root, { ...isoEnv, PATH: `${fakeBin}:${process.env.PATH ?? ''}` });
+      assert.equal(oldGitRes.status, 1);
+      const oldGitJson = JSON.parse(oldGitRes.stdout) as { checks: Array<{ id: string; ok: boolean; detail: string }> };
+      assert.equal(oldGitJson.checks.find((c) => c.id === 'git-version')?.ok, false);
+      assert.equal(oldGitJson.checks.find((c) => c.id === 'git-version')?.detail, 'git version 2.39.0');
+    }
+
+    // 5. 帮助信息可用且退出码为 0。
+    const helpRes = run(process.execPath, [doctor, '--help'], fx.root, isoEnv);
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /--init/);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('AC-3：离线临时仓开启钩子后真实 SSH 签名合规提交通过、不合规提交被拒绝', () => {
+  const fx = initConsumerFixture();
+  const base = dirname(fx.root);
+  const globalCfg = join(base, 'global.gitconfig');
+  writeFileSync(globalCfg, '', 'utf8');
+  const isoEnv = {
+    GIT_CONFIG_GLOBAL: globalCfg,
+    GIT_CONFIG_NOSYSTEM: '1',
+    HOME: base,
+    XDG_CONFIG_HOME: join(base, 'xdg'),
+  };
+
+  try {
+    const keyPath = join(base, 'ephemeral_ed25519');
+    const kg = run('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'test@example.com', '-f', keyPath], base, isoEnv);
+    assert.equal(kg.status, 0, kg.stderr);
+    const pubKey = readFileSync(`${keyPath}.pub`, 'utf8').trim();
+    const allowedSigners = join(base, 'allowed_signers');
+    writeFileSync(allowedSigners, `test@example.com ${pubKey}\n`, 'utf8');
+
+    const clone = join(base, 'offline-clone');
+    assert.equal(run('git', ['clone', fx.remote, clone], base, isoEnv).status, 0);
+
+    assert.equal(run('git', ['config', '--local', 'user.name', 'Test User'], clone, isoEnv).status, 0);
+    assert.equal(run('git', ['config', '--local', 'user.email', 'test@example.com'], clone, isoEnv).status, 0);
+    assert.equal(run('git', ['config', '--local', 'gpg.format', 'ssh'], clone, isoEnv).status, 0);
+    assert.equal(run('git', ['config', '--local', 'commit.gpgsign', 'true'], clone, isoEnv).status, 0);
+    assert.equal(run('git', ['config', '--local', 'user.signingkey', `${keyPath}.pub`], clone, isoEnv).status, 0);
+    assert.equal(run('git', ['config', '--local', 'gpg.ssh.allowedSignersFile', allowedSigners], clone, isoEnv).status, 0);
+
+    // 通过 doctor.ts --init 显式开启当前离线仓本地钩子。
+    const doctor = join(clone, BRAND.hooksPath, 'doctor.ts');
+    const initRes = JSON.parse(run(process.execPath, [doctor, '--init', '--json'], clone, isoEnv).stdout) as {
+      init: { ok: boolean; status: string };
+      checks: Array<{ id: string; ok: boolean }>;
+    };
+    assert.equal(initRes.init.ok, true);
+    assert.equal(initRes.init.status, 'enabled');
+    assert.equal(initRes.checks.find((c) => c.id === 'git-ssh-signing')?.ok, true);
+    assert.equal(initRes.checks.find((c) => c.id === 'core-hooks-path')?.ok, true);
+
+    // 不合规 1：在 main 分支直接提交被 pre-commit 拒绝。
+    writeFileSync(join(clone, 'demo.txt'), 'hello\n', 'utf8');
+    assert.equal(run('git', ['add', 'demo.txt'], clone, isoEnv).status, 0);
+    const badMain = run('git', ['commit', '-m', 'feat(app): 在主分支直提'], clone, isoEnv);
+    assert.notEqual(badMain.status, 0);
+    assert.match(badMain.stderr, /禁止在 main 分支直接提交/);
+
+    // 切到合规短期分支。
+    assert.equal(run('git', ['checkout', '-b', 'feat/60-offline-demo'], clone, isoEnv).status, 0);
+
+    // 不合规 2：纯英文摘要被 commit-msg 拒绝。
+    const badEnglish = run('git', ['commit', '-m', 'feat(app): english summary only'], clone, isoEnv);
+    assert.notEqual(badEnglish.status, 0);
+    assert.match(badEnglish.stderr, /中文/);
+
+    // 不合规 3：夹带 Closes #60 被 commit-msg 拒绝。
+    const badCloses = run('git', ['commit', '-m', 'feat(app): 演示提交\n\nCloses #60'], clone, isoEnv);
+    assert.notEqual(badCloses.status, 0);
+    assert.match(badCloses.stderr, /Closes\/Fixes\/Resolves/);
+
+    // 不合规 4：夹带 AI 署名被 commit-msg 拒绝。
+    const badAi = run('git', ['commit', '-m', 'feat(app): 演示提交\n\nCo-authored-by: Claude <noreply@anthropic.com>'], clone, isoEnv);
+    assert.notEqual(badAi.status, 0);
+    assert.match(badAi.stderr, /AI/);
+
+    // 合规提交：短期分支 + 中文摘要 + 真实临时 SSH 签名通过并可验签。
+    const okCommit = run('git', ['commit', '-m', 'feat(app): 离线仓演示合规提交通过'], clone, isoEnv);
+    assert.equal(okCommit.status, 0, okCommit.stderr);
+    const verify = run('git', ['verify-commit', 'HEAD'], clone, isoEnv);
+    assert.equal(verify.status, 0, verify.stderr);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('worktree 配置覆盖与命令行覆盖时不得误报启用，受管钩子缺文件或不可执行时拒绝启用', () => {
+  const fx = initConsumerFixture();
+  const base = dirname(fx.root);
+  const globalCfg = join(base, 'global.gitconfig');
+  writeFileSync(globalCfg, '', 'utf8');
+  const isoEnv = {
+    GIT_CONFIG_GLOBAL: globalCfg,
+    GIT_CONFIG_NOSYSTEM: '1',
+    HOME: base,
+    XDG_CONFIG_HOME: join(base, 'xdg'),
+  };
+
+  try {
+    // 1. 真实 linked worktree + extensions.worktreeConfig=true 覆盖 core.hooksPath。
+    const mainClone = join(base, 'main-clone');
+    const linkedWt = join(base, 'linked-wt');
+    assert.equal(run('git', ['clone', fx.remote, mainClone], base, isoEnv).status, 0);
+    assert.equal(run('git', ['config', '--local', 'extensions.worktreeConfig', 'true'], mainClone, isoEnv).status, 0);
+    assert.equal(run('git', ['worktree', 'add', '-b', 'feat/60-wt', linkedWt], mainClone, isoEnv).status, 0);
+    assert.equal(run('git', ['config', '--worktree', 'core.hooksPath', '.custom-wt-hooks'], linkedWt, isoEnv).status, 0);
+
+    const wtDoctor = join(linkedWt, BRAND.hooksPath, 'doctor.ts');
+
+    // 1a. local 未设置但 worktree 覆盖为自定义路径：只读失败且 --init 返回 conflict，不写 local 也不改 worktree。
+    const wtCheck1 = JSON.parse(run(process.execPath, [wtDoctor, '--json'], linkedWt, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string; suggestion?: string }>;
+    };
+    const wtHooks1 = wtCheck1.checks.find((c) => c.id === 'core-hooks-path');
+    assert.equal(wtHooks1?.ok, false);
+    assert.match(wtHooks1?.detail ?? '', /worktree/);
+    assert.match(wtHooks1?.detail ?? '', /\.custom-wt-hooks/);
+    assert.match(wtHooks1?.suggestion ?? '', /--worktree/);
+
+    const wtInit1 = run(process.execPath, [wtDoctor, '--init', '--json'], linkedWt, isoEnv);
+    assert.equal(wtInit1.status, 1);
+    const wtInit1Json = JSON.parse(wtInit1.stdout) as {
+      ok: boolean;
+      init: { status: string; ok: boolean; effectiveHooksPath: string; effectiveScope: string };
+    };
+    assert.equal(wtInit1Json.ok, false);
+    assert.equal(wtInit1Json.init.ok, false);
+    assert.equal(wtInit1Json.init.status, 'conflict');
+    assert.equal(wtInit1Json.init.effectiveHooksPath, '.custom-wt-hooks');
+    assert.equal(wtInit1Json.init.effectiveScope, 'worktree');
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], linkedWt, isoEnv).stdout.trim(), '');
+    assert.equal(run('git', ['config', '--worktree', '--get', 'core.hooksPath'], linkedWt, isoEnv).stdout.trim(), '.custom-wt-hooks');
+
+    // 1b. 即使 local 已设为受管路径，被 worktree 覆盖时仍不得误报 unchanged 或自检通过。
+    assert.equal(run('git', ['config', '--local', 'core.hooksPath', BRAND.hooksPath], linkedWt, isoEnv).status, 0);
+    const wtCheck2 = JSON.parse(run(process.execPath, [wtDoctor, '--json'], linkedWt, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    assert.equal(wtCheck2.checks.find((c) => c.id === 'core-hooks-path')?.ok, false);
+    assert.match(wtCheck2.checks.find((c) => c.id === 'core-hooks-path')?.detail ?? '', /worktree/);
+
+    const wtInit2 = run(process.execPath, [wtDoctor, '--init', '--force', '--json'], linkedWt, isoEnv);
+    assert.equal(wtInit2.status, 1);
+    const wtInit2Json = JSON.parse(wtInit2.stdout) as { init: { status: string; ok: boolean } };
+    assert.equal(wtInit2Json.init.ok, false);
+    assert.equal(wtInit2Json.init.status, 'conflict');
+    assert.equal(run('git', ['config', '--worktree', '--get', 'core.hooksPath'], linkedWt, isoEnv).stdout.trim(), '.custom-wt-hooks');
+
+    // 1c. worktree 级配置指向受管路径时，识别为实际生效且 --init 幂等。
+    assert.equal(run('git', ['config', '--worktree', 'core.hooksPath', BRAND.hooksPath], linkedWt, isoEnv).status, 0);
+    const wtCheck3 = JSON.parse(run(process.execPath, [wtDoctor, '--json'], linkedWt, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    assert.equal(wtCheck3.checks.find((c) => c.id === 'core-hooks-path')?.ok, true);
+    assert.match(wtCheck3.checks.find((c) => c.id === 'core-hooks-path')?.detail ?? '', /worktree/);
+    const wtInit3 = JSON.parse(run(process.execPath, [wtDoctor, '--init', '--json'], linkedWt, isoEnv).stdout) as {
+      init: { status: string; ok: boolean; effectiveScope: string };
+    };
+    assert.equal(wtInit3.init.ok, true);
+    assert.equal(wtInit3.init.status, 'unchanged');
+    assert.equal(wtInit3.init.effectiveScope, 'worktree');
+
+    // 1d. 命令行临时覆盖（GIT_CONFIG_COUNT）也必须阻止误报启用。
+    const cmdEnv = {
+      ...isoEnv,
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: '.cmd-override-hooks',
+    };
+    const cmdInit = run(process.execPath, [wtDoctor, '--init', '--json'], linkedWt, cmdEnv);
+    assert.equal(cmdInit.status, 1);
+    const cmdInitJson = JSON.parse(cmdInit.stdout) as {
+      init: { status: string; ok: boolean; effectiveScope: string };
+      checks: Array<{ id: string; ok: boolean }>;
+    };
+    assert.equal(cmdInitJson.init.ok, false);
+    assert.equal(cmdInitJson.init.status, 'conflict');
+    assert.equal(cmdInitJson.init.effectiveScope, 'command');
+    assert.equal(cmdInitJson.checks.find((c) => c.id === 'core-hooks-path')?.ok, false);
+
+    // 2. 受管钩子文件缺失或不可执行时，自检报告缺失且 --init 拒绝写入 core.hooksPath。
+    const brokenClone = join(base, 'broken-clone');
+    assert.equal(run('git', ['clone', fx.remote, brokenClone], base, isoEnv).status, 0);
+    const brokenDoctor = join(brokenClone, BRAND.hooksPath, 'doctor.ts');
+
+    // 2a. 缺失 hook-runner.ts
+    const runnerPath = join(brokenClone, BRAND.hooksPath, 'hook-runner.ts');
+    const runnerBackup = readFileSync(runnerPath, 'utf8');
+    rmSync(runnerPath);
+    const missRunnerRes = run(process.execPath, [brokenDoctor, '--init', '--json'], brokenClone, isoEnv);
+    assert.equal(missRunnerRes.status, 1);
+    const missRunnerJson = JSON.parse(missRunnerRes.stdout) as {
+      init: { status: string; ok: boolean; message: string };
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    assert.equal(missRunnerJson.init.ok, false);
+    assert.equal(missRunnerJson.init.status, 'incomplete-hooks');
+    assert.match(missRunnerJson.init.message, /hook-runner\.ts/);
+    assert.equal(missRunnerJson.checks.find((c) => c.id === 'managed-hooks-files')?.ok, false);
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], brokenClone, isoEnv).stdout.trim(), '');
+    writeFileSync(runnerPath, runnerBackup, 'utf8');
+
+    // 2b. 缺失入口 pre-commit
+    const preCommitPath = join(brokenClone, BRAND.hooksPath, 'pre-commit');
+    const preCommitBackup = readFileSync(preCommitPath, 'utf8');
+    rmSync(preCommitPath);
+    const missEntryRes = run(process.execPath, [brokenDoctor, '--init', '--json'], brokenClone, isoEnv);
+    assert.equal(missEntryRes.status, 1);
+    const missEntryJson = JSON.parse(missEntryRes.stdout) as {
+      init: { status: string; ok: boolean; message: string };
+      checks: Array<{ id: string; ok: boolean }>;
+    };
+    assert.equal(missEntryJson.init.status, 'incomplete-hooks');
+    assert.match(missEntryJson.init.message, /pre-commit/);
+    assert.equal(missEntryJson.checks.find((c) => c.id === 'managed-hooks-files')?.ok, false);
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], brokenClone, isoEnv).stdout.trim(), '');
+    writeFileSync(preCommitPath, preCommitBackup, 'utf8');
+    chmodSync(preCommitPath, 0o755);
+
+    // 2c. 非 Windows 平台入口缺少可执行权限（0644）
+    if (process.platform !== 'win32') {
+      const commitMsgPath = join(brokenClone, BRAND.hooksPath, 'commit-msg');
+      chmodSync(commitMsgPath, 0o644);
+      const nonExecRes = run(process.execPath, [brokenDoctor, '--init', '--json'], brokenClone, isoEnv);
+      assert.equal(nonExecRes.status, 1);
+      const nonExecJson = JSON.parse(nonExecRes.stdout) as {
+        init: { status: string; ok: boolean; message: string };
+        checks: Array<{ id: string; ok: boolean; detail: string }>;
+      };
+      assert.equal(nonExecJson.init.status, 'incomplete-hooks');
+      assert.match(nonExecJson.init.message, /commit-msg/);
+      assert.equal(nonExecJson.checks.find((c) => c.id === 'managed-hooks-files')?.ok, false);
+      assert.match(nonExecJson.checks.find((c) => c.id === 'managed-hooks-files')?.detail ?? '', /可执行权限/);
+      assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], brokenClone, isoEnv).stdout.trim(), '');
+
+      chmodSync(commitMsgPath, 0o755);
+      const fixedRes = JSON.parse(run(process.execPath, [brokenDoctor, '--init', '--json'], brokenClone, isoEnv).stdout) as {
+        init: { status: string; ok: boolean };
+        checks: Array<{ id: string; ok: boolean }>;
+      };
+      assert.equal(fixedRes.init.ok, true);
+      assert.equal(fixedRes.init.status, 'enabled');
+      assert.equal(fixedRes.checks.find((c) => c.id === 'managed-hooks-files')?.ok, true);
+    }
   } finally {
     fx.cleanup();
   }

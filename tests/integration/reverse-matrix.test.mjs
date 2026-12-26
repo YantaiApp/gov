@@ -1384,10 +1384,10 @@ test('RT-2 Webhook 入队失败补偿、账本失步去重、并发补偿、旧�
   );
 });
 
-test('RT-3 仓库租约冲突可重试：M0、/yantai sync 与 PR 并发遇忙延迟重试并在过期后幂等收敛', async () => {
+test('RT-4 仓库租约冲突可重试：M0、/yantai sync 与 PR 并发遇忙延迟重试并在过期后幂等收敛', async () => {
   const d1 = createOfflineD1();
   const mock = createStatefulGitHubMock();
-  const repo = setupCompliantRepo(mock, 'yantai-rt3');
+  const repo = setupCompliantRepo(mock, 'yantai-rt4');
   mock.addIssue(repo.name, { number: 1, title: '主任务', body: '验证租约重试。', type: 'Task' });
   mock.addPull(repo.name, { number: 3, title: '租约测试', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
   mock.pullFiles.set(`${repo.name}#3`, [{ filename: 'src/index.ts', status: 'modified' }]);
@@ -1401,15 +1401,15 @@ test('RT-3 仓库租约冲突可重试：M0、/yantai sync 与 PR 并发遇忙�
     enabled: true,
     changedAt: now(),
     changedBy: 'test',
-    reason: 'RT-3 租约重试核验',
+    reason: 'RT-4 租约重试核验',
   });
-  assert.equal(await acquireRepoLease(d1.db, repo.name, 'rt3-holder', now()), true);
+  assert.equal(await acquireRepoLease(d1.db, repo.name, 'rt4-holder', now()), true);
 
   const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now, logger: () => {} });
   const env = makeWorkerEnv(d1.db, []);
   const envelopes = await Promise.all([
     signQueueEnvelope(QUEUE_SECRET, {
-      deliveryId: 'rt3-m0',
+      deliveryId: 'rt4-m0',
       event: 'repository',
       action: 'created',
       repository: repo.name,
@@ -1417,7 +1417,7 @@ test('RT-3 仓库租约冲突可重试：M0、/yantai sync 与 PR 并发遇忙�
       receivedAt: now(),
     }),
     signQueueEnvelope(QUEUE_SECRET, {
-      deliveryId: 'rt3-sync',
+      deliveryId: 'rt4-sync',
       event: 'issue_comment',
       action: 'created',
       repository: repo.name,
@@ -1430,7 +1430,7 @@ test('RT-3 仓库租约冲突可重试：M0、/yantai sync 与 PR 并发遇忙�
       receivedAt: now(),
     }),
     signQueueEnvelope(QUEUE_SECRET, {
-      deliveryId: 'rt3-pr',
+      deliveryId: 'rt4-pr',
       event: 'pull_request',
       action: 'synchronize',
       repository: repo.name,
@@ -1461,7 +1461,7 @@ test('RT-3 仓库租约冲突可重试：M0、/yantai sync 与 PR 并发遇忙�
   const prDone = await deliverQueueEnvelope(worker, env, envelopes[2]);
   assert.deepEqual(prDone, { acked: true, retried: false });
   assert.deepEqual(
-    { ...d1.raw.prepare("SELECT status, error_summary FROM deliveries WHERE delivery_id = 'rt3-pr'").get() },
+    { ...d1.raw.prepare("SELECT status, error_summary FROM deliveries WHERE delivery_id = 'rt4-pr'").get() },
     { status: 'done', error_summary: 'pr:blocked' }
   );
   const writesAfterDone = mock.writeRequests.length;
@@ -1471,5 +1471,5 @@ test('RT-3 仓库租约冲突可重试：M0、/yantai sync 与 PR 并发遇忙�
   // 管理员同步同样在租约释放/过期后继续执行并收敛至 done（无需手动补跑）。
   const syncDone = await deliverQueueEnvelope(worker, env, envelopes[1]);
   assert.deepEqual(syncDone, { acked: true, retried: false });
-  assert.equal(d1.raw.prepare("SELECT status FROM deliveries WHERE delivery_id = 'rt3-sync'").get().status, 'done');
+  assert.equal(d1.raw.prepare("SELECT status FROM deliveries WHERE delivery_id = 'rt4-sync'").get().status, 'done');
 });
