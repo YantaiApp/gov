@@ -215,6 +215,7 @@ function parseStoredQueuePayload(row: RetryableOutboxEntry): QueueEventPayload |
     typeof p.action !== 'string' ||
     typeof p.repository !== 'string' ||
     typeof p.repositoryId !== 'number' ||
+    !Number.isSafeInteger(p.repositoryId) ||
     p.repositoryId <= 0 ||
     typeof p.receivedAt !== 'string'
   ) {
@@ -228,7 +229,28 @@ function parseStoredQueuePayload(row: RetryableOutboxEntry): QueueEventPayload |
   ) {
     return null;
   }
-  return p as QueueEventPayload;
+  return {
+    deliveryId: p.deliveryId,
+    event: p.event,
+    action: p.action,
+    repository: p.repository,
+    repositoryId: p.repositoryId,
+    ...(typeof p.prNumber === 'number' ? { prNumber: p.prNumber } : {}),
+    ...(typeof p.issueNumber === 'number' ? { issueNumber: p.issueNumber } : {}),
+    ...(typeof p.commentId === 'number' ? { commentId: p.commentId } : {}),
+    ...(typeof p.commentBody === 'string' ? { commentBody: p.commentBody } : {}),
+    ...(typeof p.commentAuthor === 'string' ? { commentAuthor: p.commentAuthor } : {}),
+    ...(typeof p.commentCreatedAt === 'string' ? { commentCreatedAt: p.commentCreatedAt } : {}),
+    ...(typeof p.commentUpdatedAt === 'string' ? { commentUpdatedAt: p.commentUpdatedAt } : {}),
+    ...(p.isPullRequestComment === true ? { isPullRequestComment: true } : {}),
+    ...(typeof p.actionIdentifier === 'string' ? { actionIdentifier: p.actionIdentifier } : {}),
+    ...(typeof p.actionActor === 'string' ? { actionActor: p.actionActor } : {}),
+    ...(typeof p.checkRunHeadSha === 'string' ? { checkRunHeadSha: p.checkRunHeadSha } : {}),
+    ...(typeof p.checkRunCompletedAt === 'string' ? { checkRunCompletedAt: p.checkRunCompletedAt } : {}),
+    ...(typeof p.checkRunName === 'string' ? { checkRunName: p.checkRunName } : {}),
+    ...(typeof p.checkRunAppId === 'number' ? { checkRunAppId: p.checkRunAppId } : {}),
+    receivedAt: p.receivedAt,
+  };
 }
 
 export type DeliveryCompensationSummary = Readonly<{
@@ -308,9 +330,16 @@ export async function runDeliveryCompensationCron(
       continue;
     }
 
-    enqueued += 1;
     try {
-      await markOutboxEnqueued(env.DB, row.deliveryId, claimToken, nowIso);
+      const updated = await markOutboxEnqueued(env.DB, row.deliveryId, claimToken, nowIso);
+      if (updated) {
+        enqueued += 1;
+      } else {
+        log(
+          'error',
+          `[yantai-worker] delivery_enqueued_fenced_out source=cron delivery_id=${row.deliveryId} repo=${row.repository} event=${row.event}:${row.action}`
+        );
+      }
     } catch (error) {
       ledgerSyncFailed += 1;
       const rawMsg = error instanceof Error ? error.message : String(error);
@@ -587,7 +616,14 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
 
       let ledgerPending = false;
       try {
-        await markOutboxEnqueued(env.DB, deliveryId, prep.claimToken, now());
+        const updated = await markOutboxEnqueued(env.DB, deliveryId, prep.claimToken, now());
+        if (!updated) {
+          ledgerPending = true;
+          log(
+            'error',
+            `[yantai-worker] delivery_enqueued_fenced_out source=fetch delivery_id=${deliveryId} repo=${projection.repository} event=${event}:${projection.action}`
+          );
+        }
       } catch (error) {
         ledgerPending = true;
         const rawMsg = error instanceof Error ? error.message : String(error);

@@ -28,8 +28,11 @@ import {
 } from '../packages/checks/index.ts';
 import {
   acquireRepoLease,
+  completeDeliveryProcessing,
   getLatestRevocationAt,
   isAutomationEnabled,
+  markOutboxEnqueueFailed,
+  prepareWebhookDeliveryForEnqueue,
   pruneExpiredDeliveries,
   recordDelivery,
   recordRevocation,
@@ -3903,4 +3906,152 @@ test('AC-3：处理超时与不可恢复升级告警幂等、最小化脱敏边�
   assert.equal(raw.prepare(`SELECT 1 FROM delivery_outbox WHERE delivery_id = 'ac3-old-done'`).get(), undefined);
   assert.ok(raw.prepare(`SELECT 1 FROM deliveries WHERE delivery_id = 'ac3-outbox-stuck'`).get());
   assert.ok(await getLatestRevocationAt(db, repo.id, 13));
+});
+
+test('AC-1/AC-2/AC-3 审查回归：第 5 次入队与 M0 重试不被误杀、fence_token 同毫秒防覆盖、上限与孤儿行守卫', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  fake.ensureRepo(BRAND.govRepo);
+  const repo = seedReadyPr(fake, 'yantai-reg', 14);
+  const nowIso = '2026-12-26T12:00:00.000Z';
+  const now = () => nowIso;
+  const queued: unknown[] = [];
+  const env = makeEnv(db, queued);
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const worker = createGovernanceWorker({ ghFactory: () => fake.gh, fetchImpl: makeNoopFetch(), now, logger: () => {} });
+
+  // 1. 第 5 次（最后一次允许尝试）补偿入队成功：同轮 escalate 不得误杀，随后消费者正常推进到 done。
+  await recordDelivery(db, {
+    deliveryId: 'reg-5th-ok',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: '2026-12-26T11:00:00.000Z',
+  });
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, next_retry_at, updated_at)
+     VALUES ('reg-5th-ok', 'pending', ?, 4, '2026-12-26T11:50:00.000Z', '2026-12-26T11:50:00.000Z')`
+  ).run(JSON.stringify({
+    deliveryId: 'reg-5th-ok',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    repositoryId: repo.id,
+    prNumber: 14,
+    receivedAt: '2026-12-26T11:00:00.000Z',
+  }));
+  const comp5 = await runDeliveryCompensationCron(ctx, env, { now, logger: () => {} });
+  assert.equal(comp5.enqueued, 1);
+  assert.equal(comp5.escalated.some((e) => e.deliveryId === 'reg-5th-ok'), false, '第 5 次刚成功入队不得被同轮误升级');
+  assert.equal(queued.length, 1);
+  await worker.queue({ messages: [{ body: queued.shift(), ack: () => {}, retry: () => {} }] }, env);
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT state, payload_json FROM delivery_outbox WHERE delivery_id = 'reg-5th-ok'`).get() as object) },
+    { state: 'done', payload_json: null }
+  );
+
+  // 2. attempt_count=5 且处于 onboarding:finalizing / onboarding:lease-busy 延迟窗口内不得被误升级。
+  await recordDelivery(db, {
+    deliveryId: 'reg-m0-5',
+    event: 'repository',
+    action: 'created',
+    repository: repo.name,
+    receivedAt: '2026-12-26T11:00:00.000Z',
+  });
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, next_retry_at, updated_at, last_error)
+     VALUES ('reg-m0-5', 'enqueued', '{"k":"v"}', 5, '2026-12-26T12:20:00.000Z', '2026-12-26T12:00:00.000Z', 'onboarding:lease-busy')`
+  ).run();
+  const compM0 = await runDeliveryCompensationCron(ctx, env, { now, logger: () => {} });
+  assert.equal(compM0.escalated.some((e) => e.deliveryId === 'reg-m0-5'), false);
+
+  // 3. pending 分支已达 MAX_ENQUEUE_ATTEMPTS (5) 时不得再递增至 6。
+  await recordDelivery(db, {
+    deliveryId: 'reg-pending-cap',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: '2026-12-26T11:00:00.000Z',
+  });
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, next_retry_at, updated_at)
+     VALUES ('reg-pending-cap', 'pending', '{"k":"v"}', 5, '2026-12-26T11:50:00.000Z', '2026-12-26T11:50:00.000Z')`
+  ).run();
+  const capRes = await prepareWebhookDeliveryForEnqueue(db, {
+    deliveryId: 'reg-pending-cap',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: nowIso,
+    serializePayload: (eff) => JSON.stringify({ receivedAt: eff }),
+    nowIso,
+    claimToken: 'new-claim',
+  });
+  assert.deepEqual(capRes, { action: 'duplicate' });
+  assert.equal(
+    (raw.prepare(`SELECT attempt_count FROM delivery_outbox WHERE delivery_id = 'reg-pending-cap'`).get() as { attempt_count: number }).attempt_count,
+    5
+  );
+
+  // 4. markOutboxEnqueueFailed 遇到已被推进到 processing/done 的失步 claim_token 时返回 updated:false、exhausted:false。
+  await recordDelivery(db, {
+    deliveryId: 'reg-lost-claim',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: nowIso,
+  });
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, claim_token, claim_expires_at, updated_at)
+     VALUES ('reg-lost-claim', 'processing', '{"k":"v"}', 5, 'old-tok', '2026-12-26T12:05:00.000Z', ?)`
+  ).run(nowIso);
+  const lostFail = await markOutboxEnqueueFailed(db, 'reg-lost-claim', 'old-tok', nowIso, 'stale error');
+  assert.deepEqual(lostFail, { updated: false, exhausted: false });
+  assert.equal(
+    (raw.prepare(`SELECT state FROM delivery_outbox WHERE delivery_id = 'reg-lost-claim'`).get() as { state: string }).state,
+    'processing'
+  );
+
+  // 5. 同毫秒 fence_token 守卫：过期消费者在同一 nowIso 调用 completeDeliveryProcessing 不得覆盖胜出者。
+  await recordDelivery(db, {
+    deliveryId: 'reg-fence',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: nowIso,
+  });
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, claim_token, claim_expires_at, fence_token, updated_at)
+     VALUES ('reg-fence', 'processing', '{"k":"v"}', 1, 'winner-tok', '2026-12-26T12:05:00.000Z', 'winner-fence', ?)`
+  ).run(nowIso);
+  raw.prepare(`UPDATE deliveries SET status = 'processing', error_summary = 'winner-state' WHERE delivery_id = 'reg-fence'`).run();
+  const staleComplete = await completeDeliveryProcessing(db, {
+    deliveryId: 'reg-fence',
+    claimToken: 'stale-tok',
+    nowIso,
+    outcome: 'stale-outcome',
+  });
+  assert.equal(staleComplete, false);
+  assert.equal(
+    (raw.prepare(`SELECT error_summary FROM deliveries WHERE delivery_id = 'reg-fence'`).get() as { error_summary: string }).error_summary,
+    'winner-state'
+  );
+
+  // 6. pruneExpiredDeliveries 保留 received_at < cutoffIso 但 delivery_outbox.updated_at >= cutoffIso 的记录，杜绝孤儿行。
+  await recordDelivery(db, {
+    deliveryId: 'reg-no-orphan',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: '2026-10-01T00:00:00.000Z',
+  });
+  raw.prepare(`UPDATE deliveries SET status = 'failed' WHERE delivery_id = 'reg-no-orphan'`).run();
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, updated_at)
+     VALUES ('reg-no-orphan', 'failed', '{"k":"v"}', 1, '2026-12-26T11:55:00.000Z')`
+  ).run();
+  const prunedCount = await pruneExpiredDeliveries(db, '2026-11-26T12:00:00.000Z');
+  assert.equal(prunedCount, 0);
+  assert.ok(raw.prepare(`SELECT 1 FROM deliveries WHERE delivery_id = 'reg-no-orphan'`).get());
+  assert.ok(raw.prepare(`SELECT 1 FROM delivery_outbox WHERE delivery_id = 'reg-no-orphan'`).get());
 });

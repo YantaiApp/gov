@@ -68,7 +68,7 @@ export const PROCESSING_TIMEOUT_SECONDS = 300;
 export const FAILED_ESCALATION_SECONDS = 1800;
 export const LEGACY_QUEUED_GRACE_SECONDS = 1800;
 export const DELIVERY_COMPENSATION_BATCH_LIMIT = 20;
-export const DELIVERY_ALERT_MAX_ISSUES_PER_RUN = 3;
+export const DELIVERY_ALERT_MAX_ISSUES_PER_RUN = 2;
 
 function addSecondsIso(iso: string, seconds: number): string {
   const ms = Date.parse(iso);
@@ -327,6 +327,7 @@ export async function prepareWebhookDeliveryForEnqueue(
     }
     const payloadJson =
       effectiveReceivedAt === input.receivedAt ? initialPayloadJson : input.serializePayload(effectiveReceivedAt);
+    const fenceToken = crypto.randomUUID();
     const reopenBatch = await db.batch([
       db
         .prepare(
@@ -336,6 +337,7 @@ export async function prepareWebhookDeliveryForEnqueue(
                attempt_count = 1,
                claim_token = ?,
                claim_expires_at = ?,
+               fence_token = ?,
                next_retry_at = ?,
                enqueued_at = NULL,
                last_error = NULL,
@@ -353,6 +355,7 @@ export async function prepareWebhookDeliveryForEnqueue(
           payloadJson,
           input.claimToken,
           claimExpiresAt,
+          fenceToken,
           input.nowIso,
           input.nowIso,
           input.deliveryId,
@@ -369,10 +372,10 @@ export async function prepareWebhookDeliveryForEnqueue(
              AND status != 'done'
              AND EXISTS (
                SELECT 1 FROM delivery_outbox
-               WHERE delivery_id = ? AND state = 'pending' AND claim_token = ?
+               WHERE delivery_id = ? AND fence_token = ?
              )`
         )
-        .bind(input.deliveryId, input.deliveryId, input.claimToken),
+        .bind(input.deliveryId, input.deliveryId, fenceToken),
     ]);
     if ((reopenBatch[0]?.meta?.changes ?? 0) === 1) {
       return {
@@ -387,6 +390,9 @@ export async function prepareWebhookDeliveryForEnqueue(
   }
 
   if (existingOutbox.state === 'pending') {
+    if (existingOutbox.attempt_count >= MAX_ENQUEUE_ATTEMPTS) {
+      return { action: 'duplicate' };
+    }
     const payloadJson =
       effectiveReceivedAt === input.receivedAt ? initialPayloadJson : input.serializePayload(effectiveReceivedAt);
     const claimRes = await db
@@ -399,9 +405,18 @@ export async function prepareWebhookDeliveryForEnqueue(
              updated_at = ?
          WHERE delivery_id = ?
            AND state = 'pending'
+           AND attempt_count < ?
            AND (claim_token IS NULL OR claim_expires_at <= ?)`
       )
-      .bind(payloadJson, input.claimToken, claimExpiresAt, input.nowIso, input.deliveryId, input.nowIso)
+      .bind(
+        payloadJson,
+        input.claimToken,
+        claimExpiresAt,
+        input.nowIso,
+        input.deliveryId,
+        MAX_ENQUEUE_ATTEMPTS,
+        input.nowIso
+      )
       .run();
     if ((claimRes.meta?.changes ?? 0) === 1) {
       return {
@@ -473,6 +488,7 @@ export async function markOutboxEnqueued(
   staleSeconds = ENQUEUED_STALE_SECONDS
 ): Promise<boolean> {
   const nextRetryAt = addSecondsIso(nowIso, staleSeconds);
+  const fenceToken = crypto.randomUUID();
   const res = await db.batch([
     db
       .prepare(
@@ -481,6 +497,7 @@ export async function markOutboxEnqueued(
              enqueued_at = ?,
              claim_token = NULL,
              claim_expires_at = NULL,
+             fence_token = ?,
              next_retry_at = ?,
              last_error = NULL,
              updated_at = ?
@@ -488,7 +505,7 @@ export async function markOutboxEnqueued(
            AND claim_token = ?
            AND state IN ('pending', 'enqueued')`
       )
-      .bind(nowIso, nextRetryAt, nowIso, deliveryId, claimToken),
+      .bind(nowIso, fenceToken, nextRetryAt, nowIso, deliveryId, claimToken),
     db
       .prepare(
         `UPDATE deliveries
@@ -497,10 +514,10 @@ export async function markOutboxEnqueued(
            AND status = 'queued'
            AND EXISTS (
              SELECT 1 FROM delivery_outbox
-             WHERE delivery_id = ? AND state = 'enqueued' AND claim_token IS NULL AND updated_at = ?
+             WHERE delivery_id = ? AND fence_token = ?
            )`
       )
-      .bind(deliveryId, deliveryId, nowIso),
+      .bind(deliveryId, deliveryId, fenceToken),
   ]);
   return (res[0]?.meta?.changes ?? 0) === 1;
 }
@@ -511,20 +528,24 @@ export async function markOutboxEnqueueFailed(
   claimToken: string,
   nowIso: string,
   safeError: string
-): Promise<{ exhausted: boolean; nextRetryAt?: string }> {
+): Promise<{ updated: boolean; exhausted: boolean; nextRetryAt?: string }> {
   const row = await db
-    .prepare(`SELECT attempt_count FROM delivery_outbox WHERE delivery_id = ? AND claim_token = ?`)
+    .prepare(
+      `SELECT attempt_count FROM delivery_outbox
+       WHERE delivery_id = ? AND claim_token = ? AND state IN ('pending', 'enqueued')`
+    )
     .bind(deliveryId, claimToken)
     .first<{ attempt_count: number }>();
 
   if (!row) {
-    return { exhausted: false };
+    return { updated: false, exhausted: false };
   }
 
+  const fenceToken = crypto.randomUUID();
   if (row.attempt_count >= MAX_ENQUEUE_ATTEMPTS) {
     const outboxError = sanitizeSummary('enqueue_retries_exhausted', safeError);
     const deliveryError = sanitizeSummary('manual_required', outboxError);
-    await db.batch([
+    const res = await db.batch([
       db
         .prepare(
           `UPDATE delivery_outbox
@@ -532,12 +553,13 @@ export async function markOutboxEnqueueFailed(
                payload_json = NULL,
                claim_token = NULL,
                claim_expires_at = NULL,
+               fence_token = ?,
                next_retry_at = NULL,
                last_error = ?,
                updated_at = ?
-           WHERE delivery_id = ? AND claim_token = ?`
+           WHERE delivery_id = ? AND claim_token = ? AND state IN ('pending', 'enqueued')`
         )
-        .bind(outboxError, nowIso, deliveryId, claimToken),
+        .bind(fenceToken, outboxError, nowIso, deliveryId, claimToken),
       db
         .prepare(
           `UPDATE deliveries
@@ -545,29 +567,31 @@ export async function markOutboxEnqueueFailed(
            WHERE delivery_id = ? AND status != 'done'
              AND EXISTS (
                SELECT 1 FROM delivery_outbox
-               WHERE delivery_id = ? AND state = 'manual_required' AND last_error = ?
+               WHERE delivery_id = ? AND fence_token = ?
              )`
         )
-        .bind(nowIso, deliveryError, deliveryId, deliveryId, outboxError),
+        .bind(nowIso, deliveryError, deliveryId, deliveryId, fenceToken),
     ]);
-    return { exhausted: true };
+    const updated = (res[0]?.meta?.changes ?? 0) === 1;
+    return { updated, exhausted: updated };
   }
 
   const nextRetryAt = addSecondsIso(nowIso, computeEnqueueBackoffSeconds(row.attempt_count));
   const outboxError = sanitizeSummary('enqueue_failed', safeError);
-  await db.batch([
+  const res = await db.batch([
     db
       .prepare(
         `UPDATE delivery_outbox
          SET state = 'pending',
              claim_token = NULL,
              claim_expires_at = NULL,
+             fence_token = ?,
              next_retry_at = ?,
              last_error = ?,
              updated_at = ?
          WHERE delivery_id = ? AND claim_token = ? AND state IN ('pending', 'enqueued')`
       )
-      .bind(nextRetryAt, outboxError, nowIso, deliveryId, claimToken),
+      .bind(fenceToken, nextRetryAt, outboxError, nowIso, deliveryId, claimToken),
     db
       .prepare(
         `UPDATE deliveries
@@ -575,12 +599,13 @@ export async function markOutboxEnqueueFailed(
          WHERE delivery_id = ? AND status = 'queued'
            AND EXISTS (
              SELECT 1 FROM delivery_outbox
-             WHERE delivery_id = ? AND state = 'pending' AND claim_token IS NULL AND last_error = ?
+             WHERE delivery_id = ? AND fence_token = ?
            )`
       )
-      .bind(outboxError, deliveryId, deliveryId, outboxError),
+      .bind(outboxError, deliveryId, deliveryId, fenceToken),
   ]);
-  return { exhausted: false, nextRetryAt };
+  const updated = (res[0]?.meta?.changes ?? 0) === 1;
+  return updated ? { updated: true, exhausted: false, nextRetryAt } : { updated: false, exhausted: false };
 }
 
 export type ClaimDeliveryResult =
@@ -748,6 +773,7 @@ export async function completeDeliveryProcessing(
     outcome: string;
   }
 ): Promise<boolean> {
+  const fenceToken = crypto.randomUUID();
   const res = await db.batch([
     db
       .prepare(
@@ -756,12 +782,13 @@ export async function completeDeliveryProcessing(
              payload_json = NULL,
              claim_token = NULL,
              claim_expires_at = NULL,
+             fence_token = ?,
              next_retry_at = NULL,
              last_error = NULL,
              updated_at = ?
          WHERE delivery_id = ? AND claim_token = ? AND state = 'processing'`
       )
-      .bind(input.nowIso, input.deliveryId, input.claimToken),
+      .bind(fenceToken, input.nowIso, input.deliveryId, input.claimToken),
     db
       .prepare(
         `UPDATE deliveries
@@ -769,10 +796,10 @@ export async function completeDeliveryProcessing(
          WHERE delivery_id = ? AND status != 'done'
            AND EXISTS (
              SELECT 1 FROM delivery_outbox
-             WHERE delivery_id = ? AND state = 'done' AND claim_token IS NULL AND updated_at = ?
+             WHERE delivery_id = ? AND fence_token = ?
            )`
       )
-      .bind(input.nowIso, input.outcome, input.deliveryId, input.deliveryId, input.nowIso),
+      .bind(input.nowIso, input.outcome, input.deliveryId, input.deliveryId, fenceToken),
   ]);
   return (res[0]?.meta?.changes ?? 0) === 1;
 }
@@ -788,6 +815,7 @@ export async function requeueDeliveryProcessing(
   }
 ): Promise<boolean> {
   const nextRetryAt = addSecondsIso(input.nowIso, (input.delaySeconds ?? 0) + ENQUEUED_STALE_SECONDS);
+  const fenceToken = crypto.randomUUID();
   const res = await db.batch([
     db
       .prepare(
@@ -795,12 +823,13 @@ export async function requeueDeliveryProcessing(
          SET state = 'enqueued',
              claim_token = NULL,
              claim_expires_at = NULL,
+             fence_token = ?,
              next_retry_at = ?,
              last_error = ?,
              updated_at = ?
          WHERE delivery_id = ? AND claim_token = ? AND state = 'processing'`
       )
-      .bind(nextRetryAt, input.outcome, input.nowIso, input.deliveryId, input.claimToken),
+      .bind(fenceToken, nextRetryAt, input.outcome, input.nowIso, input.deliveryId, input.claimToken),
     db
       .prepare(
         `UPDATE deliveries
@@ -808,10 +837,10 @@ export async function requeueDeliveryProcessing(
          WHERE delivery_id = ? AND status != 'done'
            AND EXISTS (
              SELECT 1 FROM delivery_outbox
-             WHERE delivery_id = ? AND state = 'enqueued' AND claim_token IS NULL AND last_error = ? AND updated_at = ?
+             WHERE delivery_id = ? AND fence_token = ?
            )`
       )
-      .bind(input.nowIso, input.outcome, input.deliveryId, input.deliveryId, input.outcome, input.nowIso),
+      .bind(input.nowIso, input.outcome, input.deliveryId, input.deliveryId, fenceToken),
   ]);
   return (res[0]?.meta?.changes ?? 0) === 1;
 }
@@ -826,6 +855,7 @@ export async function failDeliveryProcessing(
   }
 ): Promise<boolean> {
   const errorText = String(input.safeError ?? '').slice(0, 500);
+  const fenceToken = crypto.randomUUID();
   const res = await db.batch([
     db
       .prepare(
@@ -833,11 +863,12 @@ export async function failDeliveryProcessing(
          SET state = 'failed',
              claim_token = NULL,
              claim_expires_at = NULL,
+             fence_token = ?,
              last_error = ?,
              updated_at = ?
          WHERE delivery_id = ? AND claim_token = ? AND state = 'processing'`
       )
-      .bind(errorText, input.nowIso, input.deliveryId, input.claimToken),
+      .bind(fenceToken, errorText, input.nowIso, input.deliveryId, input.claimToken),
     db
       .prepare(
         `UPDATE deliveries
@@ -845,10 +876,10 @@ export async function failDeliveryProcessing(
          WHERE delivery_id = ? AND status != 'done'
            AND EXISTS (
              SELECT 1 FROM delivery_outbox
-             WHERE delivery_id = ? AND state = 'failed' AND claim_token IS NULL AND last_error = ? AND updated_at = ?
+             WHERE delivery_id = ? AND fence_token = ?
            )`
       )
-      .bind(input.nowIso, errorText, input.deliveryId, input.deliveryId, errorText, input.nowIso),
+      .bind(input.nowIso, errorText, input.deliveryId, input.deliveryId, fenceToken),
   ]);
   return (res[0]?.meta?.changes ?? 0) === 1;
 }
@@ -942,6 +973,7 @@ export async function markOutboxInvalidPayload(
 ): Promise<boolean> {
   const outboxError = sanitizeSummary('invalid_payload', detail);
   const deliveryError = sanitizeSummary('manual_required', outboxError);
+  const fenceToken = crypto.randomUUID();
   const res = await db.batch([
     db
       .prepare(
@@ -950,12 +982,13 @@ export async function markOutboxInvalidPayload(
              payload_json = NULL,
              claim_token = NULL,
              claim_expires_at = NULL,
+             fence_token = ?,
              next_retry_at = NULL,
              last_error = ?,
              updated_at = ?
-         WHERE delivery_id = ? AND claim_token = ?`
+         WHERE delivery_id = ? AND claim_token = ? AND state IN ('pending', 'enqueued')`
       )
-      .bind(outboxError, nowIso, deliveryId, claimToken),
+      .bind(fenceToken, outboxError, nowIso, deliveryId, claimToken),
     db
       .prepare(
         `UPDATE deliveries
@@ -963,10 +996,10 @@ export async function markOutboxInvalidPayload(
          WHERE delivery_id = ? AND status != 'done'
            AND EXISTS (
              SELECT 1 FROM delivery_outbox
-             WHERE delivery_id = ? AND state = 'manual_required' AND last_error = ?
+             WHERE delivery_id = ? AND fence_token = ?
            )`
       )
-      .bind(nowIso, deliveryError, deliveryId, deliveryId, outboxError),
+      .bind(nowIso, deliveryError, deliveryId, deliveryId, fenceToken),
   ]);
   return (res[0]?.meta?.changes ?? 0) === 1;
 }
@@ -1004,6 +1037,7 @@ export async function escalateStuckAndUnrecoverableDeliveries(
     for (const row of results) {
       const outboxError = 'processing_timeout:worker_processing_expired';
       const deliveryError = `manual_required:${outboxError}`;
+      const fenceToken = crypto.randomUUID();
       const res = await db.batch([
         db
           .prepare(
@@ -1012,12 +1046,13 @@ export async function escalateStuckAndUnrecoverableDeliveries(
                  payload_json = NULL,
                  claim_token = NULL,
                  claim_expires_at = NULL,
+                 fence_token = ?,
                  next_retry_at = NULL,
                  last_error = ?,
                  updated_at = ?
              WHERE delivery_id = ? AND state = 'processing' AND claim_expires_at <= ?`
           )
-          .bind(outboxError, nowIso, row.delivery_id, nowIso),
+          .bind(fenceToken, outboxError, nowIso, row.delivery_id, nowIso),
         db
           .prepare(
             `UPDATE deliveries
@@ -1025,10 +1060,10 @@ export async function escalateStuckAndUnrecoverableDeliveries(
              WHERE delivery_id = ? AND status != 'done'
                AND EXISTS (
                  SELECT 1 FROM delivery_outbox
-                 WHERE delivery_id = ? AND state = 'manual_required' AND last_error = ?
+                 WHERE delivery_id = ? AND fence_token = ?
                )`
           )
-          .bind(nowIso, deliveryError, row.delivery_id, row.delivery_id, outboxError),
+          .bind(nowIso, deliveryError, row.delivery_id, row.delivery_id, fenceToken),
       ]);
       if ((res[0]?.meta?.changes ?? 0) === 1) {
         escalated.push({
@@ -1064,19 +1099,20 @@ export async function escalateStuckAndUnrecoverableDeliveries(
     for (const row of results) {
       const outboxError = 'processing_timeout:legacy_processing_expired';
       const deliveryError = `manual_required:${outboxError}`;
+      const fenceToken = crypto.randomUUID();
       const res = await db.batch([
         db
           .prepare(
             `INSERT OR IGNORE INTO delivery_outbox
-               (delivery_id, state, payload_json, attempt_count, claim_token, claim_expires_at, next_retry_at, updated_at, last_error)
-             SELECT ?, 'manual_required', NULL, 0, NULL, NULL, NULL, ?, ?
+               (delivery_id, state, payload_json, attempt_count, claim_token, claim_expires_at, fence_token, next_retry_at, updated_at, last_error)
+             SELECT ?, 'manual_required', NULL, 0, NULL, NULL, ?, NULL, ?, ?
              WHERE EXISTS (
                SELECT 1 FROM deliveries
                WHERE delivery_id = ? AND status = 'processing' AND COALESCE(processed_at, received_at) <= ?
              )
              AND NOT EXISTS (SELECT 1 FROM delivery_outbox WHERE delivery_id = ?)`
           )
-          .bind(row.delivery_id, nowIso, outboxError, row.delivery_id, processingCutoff, row.delivery_id),
+          .bind(row.delivery_id, fenceToken, nowIso, outboxError, row.delivery_id, processingCutoff, row.delivery_id),
         db
           .prepare(
             `UPDATE deliveries
@@ -1084,10 +1120,10 @@ export async function escalateStuckAndUnrecoverableDeliveries(
              WHERE delivery_id = ? AND status = 'processing'
                AND EXISTS (
                  SELECT 1 FROM delivery_outbox
-                 WHERE delivery_id = ? AND state = 'manual_required' AND last_error = ?
+                 WHERE delivery_id = ? AND fence_token = ?
                )`
           )
-          .bind(nowIso, deliveryError, row.delivery_id, row.delivery_id, outboxError),
+          .bind(nowIso, deliveryError, row.delivery_id, row.delivery_id, fenceToken),
       ]);
       if ((res[0]?.meta?.changes ?? 0) === 1) {
         escalated.push({
@@ -1123,19 +1159,20 @@ export async function escalateStuckAndUnrecoverableDeliveries(
     for (const row of results) {
       const outboxError = 'legacy_queued_missing_payload:awaiting_same_id_redelivery';
       const deliveryError = `manual_required:${outboxError}`;
+      const fenceToken = crypto.randomUUID();
       const res = await db.batch([
         db
           .prepare(
             `INSERT OR IGNORE INTO delivery_outbox
-               (delivery_id, state, payload_json, attempt_count, claim_token, claim_expires_at, next_retry_at, updated_at, last_error)
-             SELECT ?, 'manual_required', NULL, 0, NULL, NULL, NULL, ?, ?
+               (delivery_id, state, payload_json, attempt_count, claim_token, claim_expires_at, fence_token, next_retry_at, updated_at, last_error)
+             SELECT ?, 'manual_required', NULL, 0, NULL, NULL, ?, NULL, ?, ?
              WHERE EXISTS (
                SELECT 1 FROM deliveries
                WHERE delivery_id = ? AND status = 'queued' AND COALESCE(processed_at, received_at) <= ?
              )
              AND NOT EXISTS (SELECT 1 FROM delivery_outbox WHERE delivery_id = ?)`
           )
-          .bind(row.delivery_id, nowIso, outboxError, row.delivery_id, legacyQueuedCutoff, row.delivery_id),
+          .bind(row.delivery_id, fenceToken, nowIso, outboxError, row.delivery_id, legacyQueuedCutoff, row.delivery_id),
         db
           .prepare(
             `UPDATE deliveries
@@ -1143,10 +1180,10 @@ export async function escalateStuckAndUnrecoverableDeliveries(
              WHERE delivery_id = ? AND status = 'queued'
                AND EXISTS (
                  SELECT 1 FROM delivery_outbox
-                 WHERE delivery_id = ? AND state = 'manual_required' AND last_error = ?
+                 WHERE delivery_id = ? AND fence_token = ?
                )`
           )
-          .bind(nowIso, deliveryError, row.delivery_id, row.delivery_id, outboxError),
+          .bind(nowIso, deliveryError, row.delivery_id, row.delivery_id, fenceToken),
       ]);
       if ((res[0]?.meta?.changes ?? 0) === 1) {
         escalated.push({
@@ -1180,6 +1217,7 @@ export async function escalateStuckAndUnrecoverableDeliveries(
     for (const row of results) {
       const outboxError = 'consumer_failed_exhausted:retry_window_expired';
       const deliveryError = `manual_required:${outboxError}`;
+      const fenceToken = crypto.randomUUID();
       const res = await db.batch([
         db
           .prepare(
@@ -1188,12 +1226,13 @@ export async function escalateStuckAndUnrecoverableDeliveries(
                  payload_json = NULL,
                  claim_token = NULL,
                  claim_expires_at = NULL,
+                 fence_token = ?,
                  next_retry_at = NULL,
                  last_error = ?,
                  updated_at = ?
              WHERE delivery_id = ? AND state = 'failed' AND updated_at <= ?`
           )
-          .bind(outboxError, nowIso, row.delivery_id, failedCutoff),
+          .bind(fenceToken, outboxError, nowIso, row.delivery_id, failedCutoff),
         db
           .prepare(
             `UPDATE deliveries
@@ -1201,10 +1240,10 @@ export async function escalateStuckAndUnrecoverableDeliveries(
              WHERE delivery_id = ? AND status != 'done'
                AND EXISTS (
                  SELECT 1 FROM delivery_outbox
-                 WHERE delivery_id = ? AND state = 'manual_required' AND last_error = ?
+                 WHERE delivery_id = ? AND fence_token = ?
                )`
           )
-          .bind(nowIso, deliveryError, row.delivery_id, row.delivery_id, outboxError),
+          .bind(nowIso, deliveryError, row.delivery_id, row.delivery_id, fenceToken),
       ]);
       if ((res[0]?.meta?.changes ?? 0) === 1) {
         escalated.push({
@@ -1220,25 +1259,30 @@ export async function escalateStuckAndUnrecoverableDeliveries(
     }
   }
 
-  // 5. Outbox 中 pending/enqueued 无载荷或已达最大入队尝试次数且无活动租约。
+  // 5. Outbox 中不可自动补偿的 pending/enqueued：无载荷、pending 已达上限，或 enqueued 已达上限且滞留窗口已过期。
+  //    严禁误伤刚成功入队的第 5 次投递或合法延迟中的 onboarding:finalizing/onboarding:lease-busy 重试。
   if (remaining() > 0) {
     const { results } = await db
       .prepare(
         `SELECT o.delivery_id, d.event, d.action, d.repository, d.received_at
          FROM delivery_outbox o
          INNER JOIN deliveries d ON d.delivery_id = o.delivery_id
-         WHERE o.state IN ('pending', 'enqueued')
-           AND (o.payload_json IS NULL OR o.attempt_count >= ?)
+         WHERE (
+             (o.state IN ('pending', 'enqueued') AND o.payload_json IS NULL)
+             OR (o.state = 'pending' AND o.attempt_count >= ?)
+             OR (o.state = 'enqueued' AND o.attempt_count >= ? AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?))
+           )
            AND (o.claim_token IS NULL OR o.claim_expires_at <= ?)
          ORDER BY o.updated_at ASC
          LIMIT ?`
       )
-      .bind(MAX_ENQUEUE_ATTEMPTS, nowIso, remaining())
+      .bind(MAX_ENQUEUE_ATTEMPTS, MAX_ENQUEUE_ATTEMPTS, nowIso, nowIso, remaining())
       .all<EscalationCandidateRow>();
 
     for (const row of results) {
       const outboxError = 'enqueue_retries_exhausted:compensation_exhausted';
       const deliveryError = `manual_required:${outboxError}`;
+      const fenceToken = crypto.randomUUID();
       const res = await db.batch([
         db
           .prepare(
@@ -1247,15 +1291,19 @@ export async function escalateStuckAndUnrecoverableDeliveries(
                  payload_json = NULL,
                  claim_token = NULL,
                  claim_expires_at = NULL,
+                 fence_token = ?,
                  next_retry_at = NULL,
                  last_error = ?,
                  updated_at = ?
              WHERE delivery_id = ?
-               AND state IN ('pending', 'enqueued')
-               AND (payload_json IS NULL OR attempt_count >= ?)
+               AND (
+                 (state IN ('pending', 'enqueued') AND payload_json IS NULL)
+                 OR (state = 'pending' AND attempt_count >= ?)
+                 OR (state = 'enqueued' AND attempt_count >= ? AND (next_retry_at IS NULL OR next_retry_at <= ?))
+               )
                AND (claim_token IS NULL OR claim_expires_at <= ?)`
           )
-          .bind(outboxError, nowIso, row.delivery_id, MAX_ENQUEUE_ATTEMPTS, nowIso),
+          .bind(fenceToken, outboxError, nowIso, row.delivery_id, MAX_ENQUEUE_ATTEMPTS, MAX_ENQUEUE_ATTEMPTS, nowIso, nowIso),
         db
           .prepare(
             `UPDATE deliveries
@@ -1263,10 +1311,10 @@ export async function escalateStuckAndUnrecoverableDeliveries(
              WHERE delivery_id = ? AND status != 'done'
                AND EXISTS (
                  SELECT 1 FROM delivery_outbox
-                 WHERE delivery_id = ? AND state = 'manual_required' AND last_error = ?
+                 WHERE delivery_id = ? AND fence_token = ?
                )`
           )
-          .bind(nowIso, deliveryError, row.delivery_id, row.delivery_id, outboxError),
+          .bind(nowIso, deliveryError, row.delivery_id, row.delivery_id, fenceToken),
       ]);
       if ((res[0]?.meta?.changes ?? 0) === 1) {
         escalated.push({
@@ -1286,7 +1334,7 @@ export async function escalateStuckAndUnrecoverableDeliveries(
 }
 
 export async function pruneExpiredDeliveries(db: D1Like, cutoffIso: string): Promise<number> {
-  // 仅清理已终态且无活跃/新升级异常关联的历史投递记录，绝不触碰运行中记录、revocations 永久撤销账本与熔断审计表。
+  // 仅清理双侧时间均早于 cutoffIso 且非活跃态的历史投递记录，避免产生 delivery_outbox 孤儿行；绝不触碰 revocations 永久撤销账本与熔断审计表。
   const results = await db.batch([
     db
       .prepare(
@@ -1298,7 +1346,7 @@ export async function pruneExpiredDeliveries(db: D1Like, cutoffIso: string): Pro
              WHERE o.delivery_id = deliveries.delivery_id
                AND (
                  o.state IN ('pending', 'enqueued', 'processing')
-                 OR (o.state = 'manual_required' AND o.updated_at >= ?)
+                 OR o.updated_at >= ?
                )
            )`
       )

@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
   attempt_count INTEGER NOT NULL DEFAULT 0,
   claim_token TEXT,
   claim_expires_at TEXT,
+  fence_token TEXT,
   next_retry_at TEXT,
   enqueued_at TEXT,
   updated_at TEXT NOT NULL,
