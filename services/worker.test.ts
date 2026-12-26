@@ -317,6 +317,19 @@ function makeFakeGitHub() {
       const arr = prs.get(name) ?? [];
       arr.push(pr);
       prs.set(name, arr);
+      prCommits.set(`${name}#${pr.number}`, [
+        {
+          sha: HEAD_SHA,
+          message: input.title,
+          verified: true,
+          authorLogin: `${BRAND.appSlugs.writer}[bot]`,
+          committerLogin: `${BRAND.appSlugs.writer}[bot]`,
+          authorName: `${BRAND.appSlugs.writer}[bot]`,
+          authorEmail: `${BRAND.appSlugs.writer}[bot]@users.noreply.github.com`,
+          committerName: `${BRAND.appSlugs.writer}[bot]`,
+          committerEmail: `${BRAND.appSlugs.writer}[bot]@users.noreply.github.com`,
+        },
+      ]);
       actions.push(`pr:create:${name}#${pr.number}`);
       return pr;
     },
@@ -3573,7 +3586,7 @@ test('M0 接入断点恢复、历史半成品隔离、repository_id 区分与 AC
     assert.equal((await getOnboardingRun(db, legacy.id))?.status, 'completed');
   }
 
-  // 6. AC-3 终态回读校验失败（设置未对齐或 MANIFEST 缺失）严禁标记 completed。
+  // 6. AC-3 终态回读校验失败（设置未对齐、接入单/里程碑未关闭或 MANIFEST 缺失）严禁标记 completed。
   {
     const { db } = createSqliteD1();
     await setAutomationControl(db, {
@@ -3595,5 +3608,164 @@ test('M0 接入断点恢复、历史半成品隔离、repository_id 区分与 AC
       /终态回读校验失败/
     );
     assert.notEqual((await getOnboardingRun(db, repo.id))?.status, 'completed');
+
+    const fake2 = makeFakeGitHub();
+    const repo2 = fake2.ensureRepo('yantai-bad-close', { id: 9202 });
+    fake2.emptyRepos.add(repo2.name);
+    const badIssueCloseGh: GitHubGateway = {
+      ...fake2.gh,
+      getIssue: async () => ({
+        repositoryId: repo2.id,
+        number: 1,
+        state: 'open',
+        title: '初始化治理基线',
+        body: '',
+        type: 'Task',
+        labels: [],
+      }),
+    };
+    await assert.rejects(
+      () => runEmptyRepoOnboarding({ db, gh: badIssueCloseGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID }, repo2.name, 'h2'),
+      /接入单 #1 状态为 open/
+    );
+    assert.notEqual((await getOnboardingRun(db, repo2.id))?.status, 'completed');
+  }
+
+  // 7. 严格安全边界：authorLogin===null 拒收、mergedPr 缺失 mergeCommitSha 拒收、openPr 混入非 writer 提交拒收、重置清空 completed_at。
+  {
+    const { db } = createSqliteD1();
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled',
+      enabled: true,
+      changedAt: '2026-12-26T08:00:00Z',
+      changedBy: 'janssenkm',
+      reason: '测试严格安全边界',
+    });
+    const fake = makeFakeGitHub();
+
+    // 7a: authorLogin === null 的同名 README.md 提交必须 fail-closed 标记 manual_required。
+    const nullAuthorRepo = fake.ensureRepo('yantai-null-author', { id: 9301 });
+    await upsertOnboardingRun(db, {
+      repositoryId: nullAuthorRepo.id,
+      repositoryName: nullAuthorRepo.name,
+      status: 'in_progress',
+      stage: 'settings_applied',
+      nowIso: '2026-12-26T08:00:00Z',
+    });
+    const nullAuthorGh: GitHubGateway = {
+      ...fake.gh,
+      listCommits: async () => [
+        { sha: '7'.repeat(64), message: 'chore(gov): 初始化仓库 README.md', authorLogin: null },
+      ],
+    };
+    const rNull = await runEmptyRepoOnboarding(
+      { db, gh: nullAuthorGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      nullAuthorRepo.name,
+      'h1'
+    );
+    assert.equal(rNull.action, 'manual-required');
+
+    // 7b: mergedPr 缺失 mergeCommitSha 必须 fail-closed 标记 manual_required。
+    const badMergeRepo = fake.ensureRepo('yantai-no-merge', { id: 9302 });
+    await upsertOnboardingRun(db, {
+      repositoryId: badMergeRepo.id,
+      repositoryName: badMergeRepo.name,
+      status: 'in_progress',
+      stage: 'pr_created',
+      nowIso: '2026-12-26T08:00:00Z',
+    });
+    fake.prs.set(badMergeRepo.name, [
+      {
+        number: 1,
+        state: 'closed',
+        draft: false,
+        title: 'chore(gov): 初始化 yantai-v1 治理基线',
+        body: 'Closes #1',
+        baseRef: 'main',
+        baseSha: '1'.repeat(64),
+        headRef: 'chore/gov-sync-m0',
+        headSha: '2'.repeat(64),
+        authorLogin: `${BRAND.appSlugs.writer}[bot]`,
+        labels: [],
+        mergedAt: '2026-12-26T08:01:00Z',
+        mergeCommitSha: null,
+      },
+    ]);
+    const rBadMerge = await runEmptyRepoOnboarding(
+      { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      badMergeRepo.name,
+      'h2'
+    );
+    assert.equal(rBadMerge.action, 'manual-required');
+
+    // 7c: 开放的 M0 PR 若被推入非 yantai-writer[bot] 提交必须 fail-closed 标记 manual_required。
+    const dirtyPrRepo = fake.ensureRepo('yantai-dirty-pr', { id: 9303 });
+    await upsertOnboardingRun(db, {
+      repositoryId: dirtyPrRepo.id,
+      repositoryName: dirtyPrRepo.name,
+      status: 'in_progress',
+      stage: 'pr_created',
+      rootCommitSha: '8'.repeat(64),
+      nowIso: '2026-12-26T08:00:00Z',
+    });
+    fake.prs.set(dirtyPrRepo.name, [
+      {
+        number: 1,
+        state: 'open',
+        draft: false,
+        title: 'chore(gov): 初始化 yantai-v1 治理基线',
+        body: 'Closes #1',
+        baseRef: 'main',
+        baseSha: '8'.repeat(64),
+        headRef: 'chore/gov-sync-m0',
+        headSha: '9'.repeat(64),
+        authorLogin: `${BRAND.appSlugs.writer}[bot]`,
+        labels: [],
+      },
+    ]);
+    fake.prCommits.set(`${dirtyPrRepo.name}#1`, [
+      {
+        sha: '9'.repeat(64),
+        message: 'feat: 外部人员夹带改动',
+        verified: true,
+        authorLogin: 'alice',
+        committerLogin: 'alice',
+        authorName: 'alice',
+        authorEmail: 'alice@example.com',
+        committerName: 'alice',
+        committerEmail: 'alice@example.com',
+      },
+    ]);
+    const dirtyPrGh: GitHubGateway = {
+      ...fake.gh,
+      listCommits: async () => [
+        { sha: '8'.repeat(64), message: 'chore(gov): 初始化仓库 README.md', authorLogin: `${BRAND.appSlugs.writer}[bot]` },
+      ],
+    };
+    const rDirtyPr = await runEmptyRepoOnboarding(
+      { db, gh: dirtyPrGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      dirtyPrRepo.name,
+      'h3'
+    );
+    assert.equal(rDirtyPr.action, 'manual-required');
+
+    // 7d: 从 completed 重置回 in_progress 时必须清零 completed_at。
+    await upsertOnboardingRun(db, {
+      repositoryId: 9399,
+      repositoryName: 'yantai-reset-ts',
+      status: 'completed',
+      stage: 'verified',
+      nowIso: '2026-12-26T08:00:00Z',
+      completedAt: '2026-12-26T08:00:00Z',
+    });
+    assert.equal((await getOnboardingRun(db, 9399))?.completedAt, '2026-12-26T08:00:00Z');
+    await upsertOnboardingRun(db, {
+      repositoryId: 9399,
+      repositoryName: 'yantai-reset-ts',
+      status: 'in_progress',
+      stage: 'settings_applied',
+      nowIso: '2026-12-26T08:05:00Z',
+    });
+    assert.equal((await getOnboardingRun(db, 9399))?.completedAt, null);
   }
 });

@@ -41,8 +41,13 @@ function encodeBase64Utf8(text) {
   return Buffer.from(text, 'utf8').toString('base64');
 }
 
-export function createStatefulGitHubMock() {
+export function createStatefulGitHubMock(options = {}) {
+  const realisticGithub = Boolean(options.realisticGithub);
   const repos = new Map();
+  const repoAutoFixes = new Map(); // repo -> { enabled, paused }
+  const repoPvr = new Map(); // repo -> { enabled }
+  const repoActionsPerms = new Map(); // repo -> { enabled, allowed_actions, sha_pinning_required }
+  const repoWorkflowPerms = new Map(); // repo -> { default_workflow_permissions, can_approve_pull_request_reviews }
   const refs = new Map(); // repo -> Map<branch, sha>
   const files = new Map(); // repo -> Map<refOrMain, Map<path, content>>
   const trees = new Map(); // treeSha -> Map<path, content>
@@ -118,6 +123,20 @@ export function createStatefulGitHubMock() {
     ensureMap(milestones, name, () => []);
     ensureMap(issues, name, () => []);
     ensureMap(pulls, name, () => []);
+    repoAutoFixes.set(name, { enabled: !realisticGithub, paused: false });
+    repoPvr.set(name, { enabled: !realisticGithub });
+    repoActionsPerms.set(
+      name,
+      realisticGithub
+        ? { enabled: true, allowed_actions: 'all', sha_pinning_required: false }
+        : { enabled: true, allowed_actions: 'selected', sha_pinning_required: true }
+    );
+    repoWorkflowPerms.set(
+      name,
+      realisticGithub
+        ? { default_workflow_permissions: 'write', can_approve_pull_request_reviews: true }
+        : { default_workflow_permissions: 'read', can_approve_pull_request_reviews: false }
+    );
     return repo;
   }
 
@@ -253,27 +272,73 @@ export function createStatefulGitHubMock() {
       return jsonResp(paginate(out, url));
     }
     if (sub === '/vulnerability-alerts' && method === 'PUT') return new Response(null, { status: 204 });
-    if (sub === '/automated-security-fixes' && method === 'PUT') return new Response(null, { status: 204 });
-    if (sub === '/automated-security-fixes' && method === 'GET') return jsonResp({ enabled: true, paused: false });
-    if (sub === '/private-vulnerability-reporting' && method === 'PUT') return new Response(null, { status: 204 });
-    if (sub === '/private-vulnerability-reporting' && method === 'GET') return jsonResp({ enabled: true });
-    if (sub === '/actions/permissions/workflow' && method === 'PUT') return new Response(null, { status: 204 });
+    if (sub === '/automated-security-fixes' && method === 'PUT') {
+      repoAutoFixes.set(repoName, { enabled: true, paused: false });
+      return new Response(null, { status: 204 });
+    }
+    if (sub === '/automated-security-fixes' && method === 'GET') {
+      return jsonResp(repoAutoFixes.get(repoName) ?? { enabled: true, paused: false });
+    }
+    if (sub === '/private-vulnerability-reporting' && method === 'PUT') {
+      repoPvr.set(repoName, { enabled: true });
+      return new Response(null, { status: 204 });
+    }
+    if (sub === '/private-vulnerability-reporting' && method === 'GET') {
+      return jsonResp(repoPvr.get(repoName) ?? { enabled: true });
+    }
+    if (sub === '/actions/permissions/workflow' && method === 'PUT') {
+      repoWorkflowPerms.set(repoName, {
+        default_workflow_permissions: bodyObj?.default_workflow_permissions ?? 'read',
+        can_approve_pull_request_reviews: Boolean(bodyObj?.can_approve_pull_request_reviews),
+      });
+      return new Response(null, { status: 204 });
+    }
     if (sub === '/actions/permissions/workflow' && method === 'GET') {
-      return jsonResp({ default_workflow_permissions: 'read', can_approve_pull_request_reviews: false });
+      return jsonResp(
+        repoWorkflowPerms.get(repoName) ?? {
+          default_workflow_permissions: 'read',
+          can_approve_pull_request_reviews: false,
+        }
+      );
     }
     if (sub === '/actions/permissions' && method === 'GET') {
-      return jsonResp({ enabled: true, allowed_actions: 'selected', sha_pinning_required: true });
+      return jsonResp(
+        repoActionsPerms.get(repoName) ?? {
+          enabled: true,
+          allowed_actions: 'selected',
+          sha_pinning_required: true,
+        }
+      );
     }
-    if (sub === '/actions/permissions' && method === 'PUT') return new Response(null, { status: 204 });
+    if (sub === '/actions/permissions' && method === 'PUT') {
+      repoActionsPerms.set(repoName, {
+        enabled: bodyObj?.enabled !== false,
+        allowed_actions: bodyObj?.allowed_actions ?? 'selected',
+        sha_pinning_required: Boolean(bodyObj?.sha_pinning_required),
+      });
+      return new Response(null, { status: 204 });
+    }
 
     // Rulesets
-    if (sub === '/rulesets' && method === 'GET') return jsonResp(rulesets.get(repoName) ?? []);
+    if (sub === '/rulesets' && method === 'GET') {
+      const list = rulesets.get(repoName) ?? [];
+      if (realisticGithub) {
+        return jsonResp(list.map((r) => ({ id: r.id, name: r.name, target: r.target, enforcement: r.enforcement })));
+      }
+      return jsonResp(list);
+    }
     if (sub === '/rulesets' && method === 'POST') {
       const created = { ...bodyObj, id: nextRulesetId++, source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` };
       ensureMap(rulesets, repoName, () => []).push(created);
       return jsonResp(created, 201);
     }
     const rsIdMatch = /^\/rulesets\/(\d+)$/.exec(sub);
+    if (rsIdMatch && method === 'GET') {
+      const id = Number(rsIdMatch[1]);
+      const found = (rulesets.get(repoName) ?? []).find((r) => r.id === id);
+      if (!found) return jsonResp({ message: 'not found' }, 404);
+      return jsonResp(found);
+    }
     if (rsIdMatch && method === 'PUT') {
       const id = Number(rsIdMatch[1]);
       const list = ensureMap(rulesets, repoName, () => []);
@@ -401,6 +466,7 @@ export function createStatefulGitHubMock() {
       bucket.set(filePath, decoded);
       const prevSha = (refs.get(repoName) ?? new Map()).get(branch) ?? null;
       const sha = String(nextCommitSeq++).padStart(repo.object_format === 'sha1' ? 40 : 64, '1');
+      if (repo.object_format === 'empty') repo.object_format = 'sha256';
       const auth = String(init.headers?.authorization ?? init.headers?.Authorization ?? '');
       const tok = auth.replace(/^Bearer\s+/i, '');
       const appId = tokenToAppId.get(tok);
@@ -493,6 +559,11 @@ export function createStatefulGitHubMock() {
         headRef: bodyObj.head,
         headSha,
         authorLogin: `${BRAND.appSlugs.writer}[bot]`,
+      });
+      ensureMap(pullCommits, `${repoName}#${created.number}`, () => []).push({
+        sha: headSha,
+        commit: { message: bodyObj.title, verification: { verified: true } },
+        author: { login: `${BRAND.appSlugs.writer}[bot]` },
       });
       return jsonResp(created, 201);
     }

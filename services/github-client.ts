@@ -334,7 +334,6 @@ export function createGitHubGateway(
   const tokenCache = new Map<string, Promise<string>>();
   const repoIdCache = new Map<string, number>();
   const repoSecurityCache = new Map<string, Record<string, { status?: string } | undefined>>();
-  const repoSettingsCache = new Map<string, Record<string, unknown>>();
   const commitTreeCache = new Map<string, string>();
   const CONFLICT_409 = Symbol('conflict409');
 
@@ -438,8 +437,7 @@ export function createGitHubGateway(
     alignRepoSettings: async (repo) => {
       const lowerRepo = repo.toLowerCase();
       repoSecurityCache.delete(lowerRepo);
-      repoSettingsCache.delete(lowerRepo);
-      const patched = await request<Record<string, unknown> | null>('admin', repo, `/repos/${BRAND.orgName}/${repo}`, {
+      await request('admin', repo, `/repos/${BRAND.orgName}/${repo}`, {
         method: 'PATCH',
         body: {
           has_wiki: false,
@@ -454,15 +452,6 @@ export function createGitHubGateway(
           },
         },
       });
-      if (patched && typeof patched === 'object') {
-        repoSettingsCache.set(lowerRepo, patched);
-        if (patched.security_and_analysis && typeof patched.security_and_analysis === 'object') {
-          repoSecurityCache.set(
-            lowerRepo,
-            patched.security_and_analysis as Record<string, { status?: string } | undefined>
-          );
-        }
-      }
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/vulnerability-alerts`, { method: 'PUT' });
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/automated-security-fixes`, { method: 'PUT' });
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/private-vulnerability-reporting`, { method: 'PUT' });
@@ -598,12 +587,8 @@ export function createGitHubGateway(
     },
     verifyRepoOnboardingSettings: async (repo) => {
       const drift: string[] = [];
-      const lowerRepo = repo.toLowerCase();
-      let repoData = repoSettingsCache.get(lowerRepo);
-      if (!repoData) {
-        repoData = await request<Record<string, unknown>>('admin', repo, `/repos/${BRAND.orgName}/${repo}`);
-        repoSettingsCache.set(lowerRepo, repoData);
-      }
+      // 终态回读必须发起独立 GET /repos，严禁复用 alignRepoSettings 写响应缓存。
+      const repoData = await request<Record<string, unknown>>('admin', repo, `/repos/${BRAND.orgName}/${repo}`);
       if (repoData.has_wiki !== false) drift.push('has-wiki-enabled');
       if (repoData.allow_squash_merge !== true) drift.push('squash-merge-disabled');
       if (repoData.allow_merge_commit !== false) drift.push('merge-commit-enabled');
@@ -636,6 +621,30 @@ export function createGitHubGateway(
         { allow404: true }
       );
       if (pvr?.enabled !== true) drift.push('private-vulnerability-reporting-disabled');
+
+      const actionsPerms = await request<{
+        enabled?: boolean;
+        allowed_actions?: string;
+        sha_pinning_required?: boolean;
+      } | null>('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions`, { allow404: true });
+      if (actionsPerms?.enabled !== false) {
+        if (actionsPerms?.allowed_actions !== 'selected') {
+          drift.push('actions-allowed-actions-drift');
+        }
+        if (actionsPerms?.sha_pinning_required !== true) {
+          drift.push('actions-sha-pinning-disabled');
+        }
+        const workflowPerms = await request<{
+          default_workflow_permissions?: string;
+          can_approve_pull_request_reviews?: boolean;
+        } | null>('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions/workflow`, { allow404: true });
+        if (workflowPerms?.default_workflow_permissions !== 'read') {
+          drift.push('actions-workflow-permissions-drift');
+        }
+        if (workflowPerms?.can_approve_pull_request_reviews !== false) {
+          drift.push('actions-approve-pr-reviews-enabled');
+        }
+      }
 
       return drift;
     },
@@ -793,6 +802,9 @@ export function createGitHubGateway(
           body: { state: 'closed', state_reason: 'completed' },
         }
       );
+      if (typeof item.state === 'string' && item.state !== 'closed') {
+        throw new Error(`关闭 Issue #${issueNumber} 失败，返回状态为 ${item.state}`);
+      }
       const milestone = item.milestone as Record<string, unknown> | null | undefined;
       return {
         number: Number(item.number ?? issueNumber),

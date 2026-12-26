@@ -28,6 +28,7 @@ export type OnboardingRunStatus = 'in_progress' | 'completed' | 'manual_required
 
 export type OnboardingStage =
   | 'started'
+  | 'settings_applied'
   | 'root_committed'
   | 'baseline_applied'
   | 'issue_ready'
@@ -306,7 +307,10 @@ export async function upsertOnboardingRun(
          pr_number = COALESCE(excluded.pr_number, onboarding_runs.pr_number),
          merged_pr_sha = COALESCE(excluded.merged_pr_sha, onboarding_runs.merged_pr_sha),
          updated_at = excluded.updated_at,
-         completed_at = COALESCE(excluded.completed_at, onboarding_runs.completed_at),
+         completed_at = CASE
+           WHEN excluded.status = 'completed' THEN COALESCE(excluded.completed_at, onboarding_runs.completed_at)
+           ELSE NULL
+         END,
          error_summary = excluded.error_summary`
     )
     .bind(

@@ -329,7 +329,6 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
 
     async queue(batch: QueueBatchLike, env: WorkerEnv): Promise<void> {
       const secrets = collectSecrets(env);
-      const ctx = buildOrchestratorCtx(env);
 
       for (const message of batch.messages) {
         const verified = await verifyQueueEnvelope(env.QUEUE_SECRET, message.body);
@@ -339,6 +338,40 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
           message.ack();
           continue;
         }
+
+        const baseCtx = buildOrchestratorCtx(env);
+        const ctx = {
+          ...baseCtx,
+          enqueueOnboardingContinuation: async ({
+            repository,
+            repositoryId,
+            stage,
+          }: {
+            repository: string;
+            repositoryId: number;
+            stage: string;
+          }) => {
+            const contDeliveryId = `onboard-continue:${repositoryId}:${stage}:${verified.deliveryId}`;
+            const contReceivedAt = now();
+            const inserted = await recordDelivery(env.DB, {
+              deliveryId: contDeliveryId,
+              event: 'repository',
+              action: 'created',
+              repository,
+              receivedAt: contReceivedAt,
+            });
+            if (!inserted) return;
+            const envelope = await signQueueEnvelope(env.QUEUE_SECRET, {
+              deliveryId: contDeliveryId,
+              event: 'repository',
+              action: 'created',
+              repository,
+              repositoryId,
+              receivedAt: contReceivedAt,
+            });
+            await env.GOVERNANCE_QUEUE.send(envelope);
+          },
+        };
 
         await markDeliveryStatus(env.DB, verified.deliveryId, 'processing', now(), null);
         try {

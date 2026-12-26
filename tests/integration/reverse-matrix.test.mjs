@@ -29,7 +29,7 @@ import {
   extractAutoReviewDigest,
   formatAutoReviewDigestMarker,
 } from '../../packages/checks/index.ts';
-import { getLatestRevocationAt, setAutomationControl } from '../../services/db.ts';
+import { getLatestRevocationAt, getOnboardingRun, setAutomationControl, upsertOnboardingRun } from '../../services/db.ts';
 import { createGitHubGateway } from '../../services/github-client.ts';
 import { createGovernanceWorker } from '../../services/index.ts';
 import { runConsumerPatchSync, runDriftAuditCron, runEmptyRepoOnboarding } from '../../services/orchestrator.ts';
@@ -1037,26 +1037,98 @@ test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且�
   assert.equal(patchIssue.body.includes(QUEUE_SECRET), false);
 });
 
-test('R-13 补充：真实 GitHub 网关下新空仓 M0 全链路接入（含 AC-3 回读）subrequest <= 48', async () => {
-  const { db } = createOfflineD1();
-  await setAutomationControl(db, {
-    controlKey: 'onboarding_enabled',
-    enabled: true,
-    changedAt: '2026-12-26T08:00:00Z',
-    changedBy: 'janssenkm',
-    reason: '预算校验',
-  });
-  const mock = createStatefulGitHubMock();
-  mock.addRepo('yantai-budget-m0', { object_format: 'empty' });
-  let fetchCount = 0;
-  const countedFetch = async (url, init) => {
-    fetchCount += 1;
-    return mock.fetchImpl(url, init);
-  };
-  const gh = createGitHubGateway(makeCredentials(), { fetchImpl: countedFetch });
-  const ctx = { db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
-  const res = await runEmptyRepoOnboarding(ctx, 'yantai-budget-m0', 'budget-holder');
-  assert.equal(res.action, 'onboarded');
-  console.log(`[budget] fresh-m0-onboarding: ${fetchCount}`);
-  assert.ok(fetchCount <= 48, `新空仓完整 M0 接入（含 AC-3 回读）subrequest 应 <= 48，实际为 ${fetchCount}`);
+test('R-13 补充：真实 GitHub 模式下双阶段自驱续跑 M0（含独立 AC-3 回读）及根提交回包丢失续跑均 <= 42 subrequest', async () => {
+  // 场景 A：真实 GitHub（未对齐 Actions 需要 PUT + 摘要型 /rulesets 需要详情 GET）双阶段队列续跑。
+  {
+    const { db } = createOfflineD1();
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled',
+      enabled: true,
+      changedAt: '2026-12-26T08:00:00Z',
+      changedBy: 'janssenkm',
+      reason: '真实 GitHub 双阶段预算校验',
+    });
+    const mock = createStatefulGitHubMock({ realisticGithub: true });
+    mock.addRepo('yantai-budget-m0', { id: 7101, object_format: 'empty' });
+    let phaseFetchCount = 0;
+    const countedFetch = async (url, init) => {
+      phaseFetchCount += 1;
+      return mock.fetchImpl(url, init);
+    };
+    const queued = [];
+    const env = makeWorkerEnv(db, queued);
+    const worker = createGovernanceWorker({
+      fetchImpl: countedFetch,
+      now: () => '2026-12-26T08:00:01Z',
+    });
+
+    const initialEnvelope = await signQueueEnvelope(QUEUE_SECRET, {
+      deliveryId: 'd-m0-phase1',
+      event: 'repository',
+      action: 'created',
+      repository: 'yantai-budget-m0',
+      repositoryId: 7101,
+      receivedAt: '2026-12-26T08:00:00Z',
+    });
+    await worker.queue({ messages: [{ body: initialEnvelope, ack: () => {}, retry: () => {} }] }, env);
+    const phase1Count = phaseFetchCount;
+    assert.equal(queued.length, 1, '首轮完成后必须投递 Phase 2 续跑消息');
+    assert.equal((await getOnboardingRun(db, 7101))?.stage, 'issue_ready');
+
+    phaseFetchCount = 0;
+    await worker.queue({ messages: [{ body: queued[0], ack: () => {}, retry: () => {} }] }, env);
+    const phase2Count = phaseFetchCount;
+    console.log(`[budget] realistic-m0-phase1=${phase1Count}, realistic-m0-phase2=${phase2Count}`);
+    assert.ok(phase1Count <= 40, `真实 GitHub 下 Phase 1 subrequest 应 <= 40，实际为 ${phase1Count}`);
+    assert.ok(phase2Count <= 40, `真实 GitHub 下 Phase 2（含独立 AC-3 回读）subrequest 应 <= 40，实际为 ${phase2Count}`);
+    assert.equal((await getOnboardingRun(db, 7101))?.status, 'completed');
+  }
+
+  // 场景 B：真实 GitHub 下根提交已成功但回包丢失（stage=settings_applied, rootCommitSha=null），续跑必须 <= 42 subrequest 且完整完成。
+  {
+    const { db } = createOfflineD1();
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled',
+      enabled: true,
+      changedAt: '2026-12-26T08:00:00Z',
+      changedBy: 'janssenkm',
+      reason: '根提交回包丢失预算校验',
+    });
+    const mock = createStatefulGitHubMock({ realisticGithub: true });
+    mock.addRepo('yantai-lost-root', { id: 7102, object_format: 'sha256' });
+    // 模拟 Phase 1 已对齐设置/标签并写入 README.md，但在持久化 root_committed 前丢失回包。
+    mock.pushBusinessCommit(
+      'yantai-lost-root',
+      'main',
+      { 'README.md': '# yantai-lost-root\n' },
+      'chore(gov): 初始化仓库 README.md',
+      `${BRAND.appSlugs.writer}[bot]`
+    );
+    const preAlignGh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
+    await preAlignGh.alignRepoSettings('yantai-lost-root');
+    await preAlignGh.reconcileRepoLabels('yantai-lost-root');
+    await upsertOnboardingRun(db, {
+      repositoryId: 7102,
+      repositoryName: 'yantai-lost-root',
+      status: 'in_progress',
+      stage: 'settings_applied',
+      nowIso: '2026-12-26T08:00:00Z',
+    });
+
+    let resumeFetchCount = 0;
+    const countedFetch = async (url, init) => {
+      resumeFetchCount += 1;
+      return mock.fetchImpl(url, init);
+    };
+    const gh = createGitHubGateway(makeCredentials(), { fetchImpl: countedFetch });
+    const res = await runEmptyRepoOnboarding(
+      { db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID },
+      'yantai-lost-root',
+      'lost-root-holder'
+    );
+    assert.equal(res.action, 'onboarded');
+    console.log(`[budget] realistic-m0-lost-root-resume=${resumeFetchCount}`);
+    assert.ok(resumeFetchCount <= 42, `真实 GitHub 下根提交回包丢失续跑 subrequest 应 <= 42，实际为 ${resumeFetchCount}`);
+    assert.equal((await getOnboardingRun(db, 7102))?.status, 'completed');
+  }
 });
