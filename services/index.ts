@@ -12,7 +12,9 @@ import {
   failDeliveryProcessing,
   isAutomationEnabled,
   listRetryableOutboxDeliveries,
+  listUnalertedManualDeliveries,
   markDeliveryStatus,
+  markManualDeliveriesAlerted,
   markOutboxEnqueueFailed,
   markOutboxEnqueued,
   markOutboxInvalidPayload,
@@ -321,6 +323,11 @@ export async function runDeliveryCompensationCron(
           reason: 'enqueue_retries_exhausted',
           detail: 'compensation_send_failed',
         });
+      } else if (!res.updated) {
+        log(
+          'error',
+          `[yantai-worker] delivery_enqueue_failed_fenced_out source=cron delivery_id=${row.deliveryId} repo=${row.repository} event=${row.event}:${row.action}`
+        );
       } else {
         log(
           'error',
@@ -354,14 +361,18 @@ export async function runDeliveryCompensationCron(
   const newlyEscalated = await escalateStuckAndUnrecoverableDeliveries(env.DB, nowIso);
   escalated.push(...newlyEscalated);
 
+  for (const item of escalated) {
+    log(
+      'error',
+      `[yantai-worker] delivery_manual_required reason=${item.reason} delivery_id=${item.deliveryId} repo=${item.repository} event=${item.event}:${item.action} received_at=${item.receivedAt}`
+    );
+  }
+
   let alertsCreated = 0;
-  if (escalated.length > 0) {
+  const unalerted = await listUnalertedManualDeliveries(env.DB);
+  if (unalerted.length > 0) {
     const byRepo = new Map<string, EscalatedDelivery[]>();
-    for (const item of escalated) {
-      log(
-        'error',
-        `[yantai-worker] delivery_manual_required reason=${item.reason} delivery_id=${item.deliveryId} repo=${item.repository} event=${item.event}:${item.action} received_at=${item.receivedAt}`
-      );
+    for (const item of unalerted) {
       const list = byRepo.get(item.repository) ?? [];
       list.push(item);
       byRepo.set(item.repository, list);
@@ -372,34 +383,66 @@ export async function runDeliveryCompensationCron(
       for (const [repoName, items] of byRepo.entries()) {
         if (alertsCreated >= DELIVERY_ALERT_MAX_ISSUES_PER_RUN) break;
         const title = `[投递异常] ${BRAND.orgName}/${repoName}`;
-        if (openIssues.some((issue) => issue.title === title)) continue;
+        const existing = openIssues.find((issue) => issue.title === title);
         const lines = items.map(
           (item) =>
             `- \`${item.deliveryId}\` | \`${item.event}:${item.action}\` | \`${item.reason}\` | \`${item.receivedAt}\``
         );
-        await ctx.gh.createIssue(BRAND.govRepo, {
-          title,
-          body: [
-            '### 实际行为',
-            '',
-            `定时补偿巡检发现仓库 \`${BRAND.orgName}/${repoName}\` 存在需人工核验的投递异常：`,
-            '',
-            ...lines,
-            '',
-            '### 预期行为',
-            '',
-            '已验签投递应在有限重试内入队并消费完成；无法自动恢复时显式升级并告警。',
-            '',
-            '### 处理建议',
-            '',
-            '- 按 `docs/OPERATIONS.md` 第 6 节核验脱敏投递元数据与死信队列状态。',
-            '- 严禁在 Issue 或日志中粘贴原始 Webhook 载荷、评论原文或任何密钥。',
-            '- 若为 `legacy_queued_missing_payload` 或 `enqueue_retries_exhausted`，核实未执行后可在 GitHub App 投递页按同 ID 触发重投补齐。',
-          ].join('\n'),
-          labels: ['governance'],
-          type: 'Bug',
-        });
-        alertsCreated += 1;
+        try {
+          if (existing) {
+            if (!ctx.gh.createIssueComment) {
+              log(
+                'error',
+                `[yantai-worker] delivery_alert_comment_unsupported repo=${repoName} issue=${existing.number}`
+              );
+              continue;
+            }
+            await ctx.gh.createIssueComment(
+              BRAND.govRepo,
+              existing.number,
+              [
+                '新增需人工核验的投递异常（仅含脱敏元数据）：',
+                '',
+                ...lines,
+                '',
+                '请按 `docs/OPERATIONS.md` 第 6 节排查；严禁粘贴原始载荷、评论原文或密钥。',
+              ].join('\n')
+            );
+          } else {
+            await ctx.gh.createIssue(BRAND.govRepo, {
+              title,
+              body: [
+                '### 实际行为',
+                '',
+                `定时补偿巡检发现仓库 \`${BRAND.orgName}/${repoName}\` 存在需人工核验的投递异常：`,
+                '',
+                ...lines,
+                '',
+                '### 预期行为',
+                '',
+                '已验签投递应在有限重试内入队并消费完成；无法自动恢复时显式升级并告警。',
+                '',
+                '### 处理建议',
+                '',
+                '- 按 `docs/OPERATIONS.md` 第 6 节核验脱敏投递元数据与死信队列状态。',
+                '- 严禁在 Issue 或日志中粘贴原始 Webhook 载荷、评论原文或任何密钥。',
+                '- 若为 `legacy_queued_missing_payload` 或 `enqueue_retries_exhausted`，核实未执行后可在 GitHub App 投递页按同 ID 触发重投补齐。',
+              ].join('\n'),
+              labels: ['governance'],
+              type: 'Bug',
+            });
+          }
+          await markManualDeliveriesAlerted(
+            env.DB,
+            items.map((item) => item.deliveryId),
+            nowIso
+          );
+          alertsCreated += 1;
+        } catch (error) {
+          const rawMsg = error instanceof Error ? error.message : String(error);
+          const safeMsg = redactLogText(rawMsg, secrets).slice(0, 400);
+          log('error', `[yantai-worker] delivery_alert_issue_failed repo=${repoName} error=${safeMsg}`);
+        }
       }
     } catch (error) {
       const rawMsg = error instanceof Error ? error.message : String(error);
@@ -601,6 +644,11 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
           log(
             'error',
             `[yantai-worker] delivery_manual_required reason=enqueue_retries_exhausted delivery_id=${deliveryId} repo=${projection.repository} event=${event}:${projection.action} received_at=${prep.effectiveReceivedAt}`
+          );
+        } else if (!failedRes.updated) {
+          log(
+            'error',
+            `[yantai-worker] delivery_enqueue_failed_fenced_out source=fetch delivery_id=${deliveryId} repo=${projection.repository} event=${event}:${projection.action}`
           );
         } else {
           log(

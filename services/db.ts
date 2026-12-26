@@ -340,6 +340,7 @@ export async function prepareWebhookDeliveryForEnqueue(
                fence_token = ?,
                next_retry_at = ?,
                enqueued_at = NULL,
+               alerted_at = NULL,
                last_error = NULL,
                updated_at = ?
            WHERE delivery_id = ?
@@ -555,6 +556,7 @@ export async function markOutboxEnqueueFailed(
                claim_expires_at = NULL,
                fence_token = ?,
                next_retry_at = NULL,
+               alerted_at = NULL,
                last_error = ?,
                updated_at = ?
            WHERE delivery_id = ? AND claim_token = ? AND state IN ('pending', 'enqueued')`
@@ -984,6 +986,7 @@ export async function markOutboxInvalidPayload(
              claim_expires_at = NULL,
              fence_token = ?,
              next_retry_at = NULL,
+             alerted_at = NULL,
              last_error = ?,
              updated_at = ?
          WHERE delivery_id = ? AND claim_token = ? AND state IN ('pending', 'enqueued')`
@@ -1048,6 +1051,7 @@ export async function escalateStuckAndUnrecoverableDeliveries(
                  claim_expires_at = NULL,
                  fence_token = ?,
                  next_retry_at = NULL,
+                 alerted_at = NULL,
                  last_error = ?,
                  updated_at = ?
              WHERE delivery_id = ? AND state = 'processing' AND claim_expires_at <= ?`
@@ -1228,6 +1232,7 @@ export async function escalateStuckAndUnrecoverableDeliveries(
                  claim_expires_at = NULL,
                  fence_token = ?,
                  next_retry_at = NULL,
+                 alerted_at = NULL,
                  last_error = ?,
                  updated_at = ?
              WHERE delivery_id = ? AND state = 'failed' AND updated_at <= ?`
@@ -1259,9 +1264,11 @@ export async function escalateStuckAndUnrecoverableDeliveries(
     }
   }
 
-  // 5. Outbox 中不可自动补偿的 pending/enqueued：无载荷、pending 已达上限，或 enqueued 已达上限且滞留窗口已过期。
-  //    严禁误伤刚成功入队的第 5 次投递或合法延迟中的 onboarding:finalizing/onboarding:lease-busy 重试。
+  // 5. Outbox 中不可自动补偿的 pending/enqueued：无载荷、pending 已达上限且已释放 claim（或失步超过完整消费宽限期），
+  //    或 enqueued 已达上限且滞留窗口已过期。
+  //    严禁误伤刚成功入队的第 5 次投递、第 5 次 send 成功但账本回写失步的在途投递，以及合法延迟中的 M0 重试。
   if (remaining() > 0) {
+    const pendingStaleCutoff = addSecondsIso(nowIso, -ENQUEUED_STALE_SECONDS);
     const { results } = await db
       .prepare(
         `SELECT o.delivery_id, d.event, d.action, d.repository, d.received_at
@@ -1269,14 +1276,28 @@ export async function escalateStuckAndUnrecoverableDeliveries(
          INNER JOIN deliveries d ON d.delivery_id = o.delivery_id
          WHERE (
              (o.state IN ('pending', 'enqueued') AND o.payload_json IS NULL)
-             OR (o.state = 'pending' AND o.attempt_count >= ?)
-             OR (o.state = 'enqueued' AND o.attempt_count >= ? AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?))
+             OR (
+               o.state = 'pending' AND o.attempt_count >= ?
+               AND (o.claim_token IS NULL OR (o.claim_expires_at <= ? AND o.updated_at <= ?))
+             )
+             OR (
+               o.state = 'enqueued' AND o.attempt_count >= ?
+               AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?)
+             )
            )
            AND (o.claim_token IS NULL OR o.claim_expires_at <= ?)
          ORDER BY o.updated_at ASC
          LIMIT ?`
       )
-      .bind(MAX_ENQUEUE_ATTEMPTS, MAX_ENQUEUE_ATTEMPTS, nowIso, nowIso, remaining())
+      .bind(
+        MAX_ENQUEUE_ATTEMPTS,
+        nowIso,
+        pendingStaleCutoff,
+        MAX_ENQUEUE_ATTEMPTS,
+        nowIso,
+        nowIso,
+        remaining()
+      )
       .all<EscalationCandidateRow>();
 
     for (const row of results) {
@@ -1293,17 +1314,35 @@ export async function escalateStuckAndUnrecoverableDeliveries(
                  claim_expires_at = NULL,
                  fence_token = ?,
                  next_retry_at = NULL,
+                 alerted_at = NULL,
                  last_error = ?,
                  updated_at = ?
              WHERE delivery_id = ?
                AND (
                  (state IN ('pending', 'enqueued') AND payload_json IS NULL)
-                 OR (state = 'pending' AND attempt_count >= ?)
-                 OR (state = 'enqueued' AND attempt_count >= ? AND (next_retry_at IS NULL OR next_retry_at <= ?))
+                 OR (
+                   state = 'pending' AND attempt_count >= ?
+                   AND (claim_token IS NULL OR (claim_expires_at <= ? AND updated_at <= ?))
+                 )
+                 OR (
+                   state = 'enqueued' AND attempt_count >= ?
+                   AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                 )
                )
                AND (claim_token IS NULL OR claim_expires_at <= ?)`
           )
-          .bind(fenceToken, outboxError, nowIso, row.delivery_id, MAX_ENQUEUE_ATTEMPTS, MAX_ENQUEUE_ATTEMPTS, nowIso, nowIso),
+          .bind(
+            fenceToken,
+            outboxError,
+            nowIso,
+            row.delivery_id,
+            MAX_ENQUEUE_ATTEMPTS,
+            nowIso,
+            pendingStaleCutoff,
+            MAX_ENQUEUE_ATTEMPTS,
+            nowIso,
+            nowIso
+          ),
         db
           .prepare(
             `UPDATE deliveries
@@ -1331,6 +1370,65 @@ export async function escalateStuckAndUnrecoverableDeliveries(
   }
 
   return escalated;
+}
+
+function parseEscalationReason(lastError: string | null): DeliveryEscalationReason {
+  const text = lastError ?? '';
+  if (text.startsWith('processing_timeout:')) return 'processing_timeout';
+  if (text.startsWith('legacy_queued_missing_payload:')) return 'legacy_queued_missing_payload';
+  if (text.startsWith('enqueue_retries_exhausted:')) return 'enqueue_retries_exhausted';
+  if (text.startsWith('consumer_failed_exhausted:')) return 'consumer_failed_exhausted';
+  return 'invalid_payload';
+}
+
+export async function listUnalertedManualDeliveries(
+  db: D1Like,
+  limit = DELIVERY_COMPENSATION_BATCH_LIMIT
+): Promise<readonly EscalatedDelivery[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT o.delivery_id, d.event, d.action, d.repository, d.received_at, o.last_error
+       FROM delivery_outbox o
+       INNER JOIN deliveries d ON d.delivery_id = o.delivery_id
+       WHERE o.state = 'manual_required'
+         AND o.alerted_at IS NULL
+       ORDER BY o.updated_at ASC
+       LIMIT ?`
+    )
+    .bind(limit)
+    .all<EscalationCandidateRow & { last_error: string | null }>();
+
+  return results.map((row) => {
+    const reason = parseEscalationReason(row.last_error);
+    return {
+      deliveryId: row.delivery_id,
+      event: row.event,
+      action: row.action,
+      repository: row.repository,
+      receivedAt: row.received_at,
+      reason,
+      detail: row.last_error ?? reason,
+    };
+  });
+}
+
+export async function markManualDeliveriesAlerted(
+  db: D1Like,
+  deliveryIds: readonly string[],
+  nowIso: string
+): Promise<void> {
+  if (deliveryIds.length === 0) return;
+  await db.batch(
+    deliveryIds.map((id) =>
+      db
+        .prepare(
+          `UPDATE delivery_outbox
+           SET alerted_at = ?
+           WHERE delivery_id = ? AND state = 'manual_required' AND alerted_at IS NULL`
+        )
+        .bind(nowIso, id)
+    )
+  );
 }
 
 export async function pruneExpiredDeliveries(db: D1Like, cutoffIso: string): Promise<number> {

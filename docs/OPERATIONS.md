@@ -100,12 +100,12 @@ gh pr comment <pr号> -R YantaiApp/<repo> --body "/yantai revoke"
   - **入队失败（HTTP `503`）**：D1 已写入 `delivery_outbox(state='pending')` 与最小投影载荷；可等待 `*/15 * * * *` 定时补偿（指数退避 60s–900s，最多 5 次）自动补发，或在 GitHub App 投递页触发**同 ID 验签重投**立即恢复。
   - **发送成功但账本回写失步（HTTP `202`，`ledgerPending: true`）**：队列已收到签名消息，消费端会按原子租约（300s）防重执行并在完成后写入 `done`；并发重投或后续补偿产生的重复消息会被 `in_flight` 延迟重试或 `already_done` 直接 `ack`，不会产生重复副作用。
   - **旧版 `queued` 记录迁移**：升级前仅写了 `deliveries(status='queued')` 而无 `delivery_outbox` 行的存量记录，允许同 ID 验签重投（须匹配 `event`/`action`/`repository` 并沿用原 `received_at`）补齐载荷并恢复；元数据不一致返回 HTTP `409 delivery_metadata_mismatch` 零覆盖；超过 30 分钟宽限期无人重投会被巡检显式标为 `manual_required`（`legacy_queued_missing_payload`），核实未执行后仍可通过同 ID 验签重投补齐。
-  - **处理超时或不可恢复告警（`[投递异常] YantaiApp/<repo>`）**：`processing` 超 300s（`processing_timeout`）、消费失败超 30 分钟未恢复（`consumer_failed_exhausted`）、入队重试耗尽 5 次（`enqueue_retries_exhausted`）或载荷异常（`invalid_payload`）会触发脱敏结构化 `error` 日志（`delivery_manual_required`）及按仓幂等告警 Issue（单轮最多 2 个，避免与同轮 PR 补扫叠加突破 Workers Free Tier 50 次 subrequest 上限）。Webhook 请求路径在第 5 次入队失败时仅记脱敏错误日志而不内联调 GitHub API；若定时巡检创建告警 Issue 临时失败（`delivery_alert_issue_failed`），相关记录仍保留为 `manual_required`，须通过下方只读 SQL 定期核查。除 `legacy_queued_missing_payload` 与 `enqueue_retries_exhausted` 允许同 ID 验签重投补齐外，其余原因禁止自动重入（返回 HTTP `409 manual_required`），须人工核验远端状态与死信队列后处理。
+  - **处理超时或不可恢复告警（`[投递异常] YantaiApp/<repo>`）**：`processing` 超 300s（`processing_timeout`）、消费失败超 30 分钟未恢复（`consumer_failed_exhausted`）、入队重试耗尽 5 次（`enqueue_retries_exhausted`）或载荷异常（`invalid_payload`）会触发脱敏结构化 `error` 日志（`delivery_manual_required`）并置 `delivery_outbox.alerted_at = NULL`。`*/15 * * * *` 巡检独立查询 `state = 'manual_required' AND alerted_at IS NULL` 的记录（覆盖本轮升级、入口第 5 次耗尽、单轮 2 仓预算截断、GitHub API 瞬时失败与同仓新增异常），无开放同名 Issue 则建单、已有开放同名 Issue 则追加仅含脱敏元数据的评论，成功后写入 `alerted_at`；单轮最多执行 2 次告警写操作以控制 Workers Free Tier 50 次 subrequest 上限。除 `legacy_queued_missing_payload` 与 `enqueue_retries_exhausted` 允许同 ID 验签重投补齐外，其余原因禁止自动重入（返回 HTTP `409 manual_required`），须人工核验远端状态与死信队列后处理。
   - **只读脱敏排查 SQL（严禁查询 `payload_json`）**：
 
     ```sql
     SELECT d.delivery_id, d.event, d.action, d.repository, d.status, d.received_at, d.processed_at,
-           o.state AS outbox_state, o.attempt_count, o.next_retry_at, o.updated_at, o.last_error
+           o.state AS outbox_state, o.attempt_count, o.next_retry_at, o.alerted_at, o.updated_at, o.last_error
     FROM deliveries d
     LEFT JOIN delivery_outbox o ON o.delivery_id = d.delivery_id
     WHERE d.status != 'done' OR (o.state IS NOT NULL AND o.state != 'done')
@@ -114,10 +114,14 @@ gh pr comment <pr号> -R YantaiApp/<repo> --body "/yantai revoke"
     ```
 
   - **D1 迁移验证与回滚检查**：
-    1. **部署前迁移（零停机幂等）**：先向目标 D1 执行 `services/schema.sql`（`npx wrangler d1 execute yantai-governance --remote --file services/schema.sql --yes`），仅新增 `delivery_outbox` 表及两个复合索引，不修改 `deliveries` 既有结构与约束。
-    2. **迁移核验**：查询 `sqlite_master` 确认 `delivery_outbox`、`idx_delivery_outbox_state_retry`、`idx_delivery_outbox_state_updated` 存在，并核对既有 `deliveries` 行数未减少。
+    1. **部署前迁移（零停机幂等）**：先向目标 D1 执行 `services/schema.sql`（`npx wrangler d1 execute yantai-governance --remote --file services/schema.sql --yes`），仅新增 `delivery_outbox` 表（含 `fence_token`、`alerted_at`）及三个复合索引，不修改 `deliveries` 既有结构与约束。
+    2. **迁移核验**：查询 `sqlite_master` 确认 `delivery_outbox`、`idx_delivery_outbox_state_retry`、`idx_delivery_outbox_state_updated`、`idx_delivery_outbox_manual_alert` 存在，并核对既有 `deliveries` 行数未减少。
     3. **部署与探活**：部署新版 Worker 后核验 `GET /gov/governance/health` 返回 HTTP `200`，观察首个 `*/15 * * * *` 周期日志包含「投递补偿完成」。
-    4. **回滚检查**：如需回滚至旧版 Worker，因 `deliveries` 表结构与 `CHECK` 约束完全向后兼容，直接回滚 Worker 版本即可；**严禁**盲目执行 `DROP TABLE delivery_outbox`，回滚窗口内应保留该表并用上述只读 SQL 记录处于 `pending`/`manual_required` 的投递 ID，待问题定位并重新上线后按补偿或人工重投收口。
+    4. **受控回滚检查（DDL 兼容不等于热回滚语义兼容）**：旧版 Worker 不读取 `delivery_outbox` 中的 `done`/`manual_required` 去重态，也不会同步更新 `delivery_outbox`；因此**严禁**在队列仍有在途消息时直接热回滚旧版 Worker。受控回滚步骤：
+       - 先关闭 D1 自动化熔断开关（`auto_merge_enabled=0`、`onboarding_enabled=0`、`cron_enabled=0`）并暂停或排空入口与消费者写入；
+       - 核验主队列 `yantai-governance-events` 在途消息归零，结合上方只读 SQL 核对死信队列 `yantai-governance-dlq`、`deliveries` 与 `delivery_outbox` 状态一致，确认不存在重复在途或已标为 `manual_required` 的消息仍滞留队列；
+       - 仅在队列排空且双账本核对完成（或改为发布保留 `done`/`manual_required` 去重语义的兼容回退版）后再执行回滚；**严禁**执行 `DROP TABLE delivery_outbox`；
+       - 再次向前恢复至新版时，入口与消费端优先以 `deliveries.status = 'done'` 判重，回滚期间由旧版完成的投递不会重跑，未执行的 `queued` 记录仍可经同 ID 验签重投补齐。
 - **首次 M0 接入中断**：部署支持续跑的 Worker 前先向目标 D1 应用 `services/schema.sql`，确认新增 `repository_onboarding` 表可用。按仓库数字 ID 核对接入记录和对应投递。第一轮合并后若账本显示 `onboarding:finalizing`，队列会继续下一轮回读文件树、仓库设置、规则集、接入单和里程碑。最后以 `onboarding:onboarded` 与已关闭的 M0 接入记录作验收。
 - **M0 等待仓库租约**：账本显示 `onboarding:lease-busy` 时，消息仍在排队，会延迟一个仓库租期（300 秒）后重投。当前消费者最多重试 5 次，耗尽后消息进入死信队列，PR 补扫和漂移巡检均不会补跑 M0。先核对租约的到期时间和持有任务，再按批准的死信处置流程恢复。合并后若回读发现安全设置或 Actions 策略漂移，请记录具体配置项并核对组织继承策略，确认恢复方案后再继续验收。
 - **存量 M0 中断或身份不匹配**：`onboarding:manual-required` 表示需要人工核验。先对照原始 `repository.created` 投递中的仓库 ID、当前仓库 ID、`main` 的实际提交、Writer 生成的初始化 PR、M0 接入单、里程碑及两套规则集。把脱敏证据记录到治理 Issue，交独立复核后确定恢复步骤。没有可信接入记录的历史半成品由管理员按复核结论逐仓处理。仓名、README 和里程碑标题不足以证明初始接入归属。恢复时会核对治理 App 归属、明确的接入蓝图及已记录的编号。缺少可信证据时，禁止补造账本、重置分支或强制合并。

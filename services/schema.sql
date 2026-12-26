@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
   fence_token TEXT,
   next_retry_at TEXT,
   enqueued_at TEXT,
+  alerted_at TEXT,
   updated_at TEXT NOT NULL,
   last_error TEXT
 );
@@ -33,6 +34,9 @@ CREATE INDEX IF NOT EXISTS idx_delivery_outbox_state_retry
 
 CREATE INDEX IF NOT EXISTS idx_delivery_outbox_state_updated
   ON delivery_outbox (state, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_outbox_manual_alert
+  ON delivery_outbox (state, alerted_at, updated_at);
 
 CREATE TABLE IF NOT EXISTS repository_leases (
   repository TEXT PRIMARY KEY,
