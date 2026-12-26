@@ -1383,3 +1383,93 @@ test('RT-2 Webhook 入队失败补偿、账本失步去重、并发补偿、旧�
     null
   );
 });
+
+test('RT-3 仓库租约冲突可重试：M0、/yantai sync 与 PR 并发遇忙延迟重试并在过期后幂等收敛', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  const repo = setupCompliantRepo(mock, 'yantai-rt3');
+  mock.addIssue(repo.name, { number: 1, title: '主任务', body: '验证租约重试。', type: 'Task' });
+  mock.addPull(repo.name, { number: 3, title: '租约测试', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
+  mock.pullFiles.set(`${repo.name}#3`, [{ filename: 'src/index.ts', status: 'modified' }]);
+  mock.pullCommits.set(`${repo.name}#3`, [
+    { sha: '3'.repeat(40), commit: { message: 'fix(services): 验证租约重试', verification: { verified: true } }, author: { login: 'alice' } },
+  ]);
+  let clock = Date.parse('2026-12-26T18:00:00.000Z');
+  const now = () => new Date(clock).toISOString();
+  await setAutomationControl(d1.db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: now(),
+    changedBy: 'test',
+    reason: 'RT-3 租约重试核验',
+  });
+  assert.equal(await acquireRepoLease(d1.db, repo.name, 'rt3-holder', now()), true);
+
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now, logger: () => {} });
+  const env = makeWorkerEnv(d1.db, []);
+  const envelopes = await Promise.all([
+    signQueueEnvelope(QUEUE_SECRET, {
+      deliveryId: 'rt3-m0',
+      event: 'repository',
+      action: 'created',
+      repository: repo.name,
+      repositoryId: repo.id,
+      receivedAt: now(),
+    }),
+    signQueueEnvelope(QUEUE_SECRET, {
+      deliveryId: 'rt3-sync',
+      event: 'issue_comment',
+      action: 'created',
+      repository: repo.name,
+      repositoryId: repo.id,
+      issueNumber: 1,
+      commentId: 701,
+      commentAuthor: 'janssenkm',
+      commentBody: '/yantai sync',
+      isPullRequestComment: false,
+      receivedAt: now(),
+    }),
+    signQueueEnvelope(QUEUE_SECRET, {
+      deliveryId: 'rt3-pr',
+      event: 'pull_request',
+      action: 'synchronize',
+      repository: repo.name,
+      repositoryId: repo.id,
+      prNumber: 3,
+      receivedAt: now(),
+    }),
+  ]);
+
+  const busyResults = await Promise.all(
+    envelopes.map(async (envelope) => {
+      let delay;
+      const status = await deliverQueueEnvelope(worker, env, envelope, (opts) => { delay = opts; });
+      return { deliveryId: envelope.payload.deliveryId, status, delay };
+    })
+  );
+  for (const r of busyResults) {
+    assert.deepEqual(r.status, { acked: false, retried: true });
+    assert.deepEqual(r.delay, { delaySeconds: 300 });
+    const row = d1.raw.prepare('SELECT status, error_summary FROM deliveries WHERE delivery_id = ?').get(r.deliveryId);
+    assert.equal(row.status, 'queued');
+    assert.ok(row.error_summary.endsWith(':lease-busy'));
+  }
+  assert.equal(mock.writeRequests.length, 0);
+
+  // 推进至租约到期时刻：PR 重投完成并确认，二次重投幂等零写入。
+  clock += 300 * 1000;
+  const prDone = await deliverQueueEnvelope(worker, env, envelopes[2]);
+  assert.deepEqual(prDone, { acked: true, retried: false });
+  assert.deepEqual(
+    { ...d1.raw.prepare("SELECT status, error_summary FROM deliveries WHERE delivery_id = 'rt3-pr'").get() },
+    { status: 'done', error_summary: 'pr:blocked' }
+  );
+  const writesAfterDone = mock.writeRequests.length;
+  assert.deepEqual(await deliverQueueEnvelope(worker, env, envelopes[2]), { acked: true, retried: false });
+  assert.equal(mock.writeRequests.length, writesAfterDone);
+
+  // 管理员同步同样在租约释放/过期后继续执行并收敛至 done（无需手动补跑）。
+  const syncDone = await deliverQueueEnvelope(worker, env, envelopes[1]);
+  assert.deepEqual(syncDone, { acked: true, retried: false });
+  assert.equal(d1.raw.prepare("SELECT status FROM deliveries WHERE delivery_id = 'rt3-sync'").get().status, 'done');
+});

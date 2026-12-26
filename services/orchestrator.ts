@@ -82,7 +82,7 @@ export type PatchSyncResult = Readonly<{
 }>;
 
 export type PrProcessResult = Readonly<{
-  action: 'merged' | 'awaiting-human' | 'blocked' | 'merge-disabled' | 'skipped';
+  action: 'merged' | 'awaiting-human' | 'blocked' | 'merge-disabled' | 'skipped' | 'lease-busy';
   evaluation?: GovernanceEvaluation;
   mergeSha?: string;
   reason?: string;
@@ -429,7 +429,8 @@ export async function runConsumerPatchSync(
     return { action: 'skipped', reason: check.reason };
   }
 
-  const leased = await acquireRepoLease(ctx.db, repo.name, holder, nowIso);
+  const leaseHolder = `${holder}:${crypto.randomUUID()}`;
+  const leased = await acquireRepoLease(ctx.db, repo.name, leaseHolder, nowIso);
   if (!leased) {
     return { action: 'lease-busy', reason: '仓库当前正由其他任务持有租约' };
   }
@@ -587,7 +588,7 @@ export async function runConsumerPatchSync(
       prNumber: pr.number,
     };
   } finally {
-    await releaseRepoLease(ctx.db, repo.name, holder);
+    await releaseRepoLease(ctx.db, repo.name, leaseHolder);
   }
 }
 
@@ -686,11 +687,12 @@ export async function processPullRequest(
   }
 
   const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
-  const leaseHolder = options?.leaseHolder ?? `pr:${repo.name}#${prNumber}:${nowIso}`;
+  const baseHolder = options?.leaseHolder ?? `pr:${repo.name}#${prNumber}:${nowIso}`;
+  const leaseHolder = `${baseHolder}:${crypto.randomUUID()}`;
   const leased = await acquireRepoLease(ctx.db, repo.name, leaseHolder, nowIso);
   if (!leased) {
     if (options?.retryOnLeaseBusy) {
-      throw new Error(`仓库 ${repo.name} 正由其他任务持有租约，等待队列重试`);
+      return { action: 'lease-busy', reason: '仓库当前正由其他任务持有租约' };
     }
     return { action: 'skipped', reason: '仓库当前正由其他任务持有租约' };
   }
@@ -859,6 +861,20 @@ async function processPullRequestLocked(
     }
   }
   return { action: 'merged', evaluation, mergeSha };
+}
+
+const LEASE_BUSY_OUTCOMES: ReadonlySet<string> = new Set([
+  'onboarding:lease-busy',
+  'sync:lease-busy',
+  'pr:lease-busy',
+  'comment:approve:lease-busy',
+  'comment:approve-close:lease-busy',
+  'comment:revoke:lease-busy',
+  'check-run:lease-busy',
+]);
+
+export function isLeaseBusyOutcome(outcome: string): boolean {
+  return LEASE_BUSY_OUTCOMES.has(outcome);
 }
 
 export async function handleQueueEvent(
