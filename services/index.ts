@@ -30,7 +30,14 @@ import {
 } from './db.ts';
 import { createGitHubGateway, type FourAppCredentials, type GitHubGateway } from './github-client.ts';
 import { DEFAULT_HOOK_FILES } from './hook-bundle.ts';
-import { handleQueueEvent, runDriftAuditCron, runPrSweepCron, submitExternalReview, type OrchestratorContext } from './orchestrator.ts';
+import {
+  handleQueueEvent,
+  isLeaseBusyOutcome,
+  runDriftAuditCron,
+  runPrSweepCron,
+  submitExternalReview,
+  type OrchestratorContext,
+} from './orchestrator.ts';
 import {
   MAX_REVIEW_BODY_BYTES,
   MAX_WEBHOOK_BODY_BYTES,
@@ -372,7 +379,7 @@ export async function runDeliveryCompensationCron(
   for (const item of escalated) {
     log(
       'error',
-      `[yantai-worker] delivery_manual_required reason=${item.reason} delivery_id=${item.deliveryId} repo=${item.repository} event=${item.event}:${item.action} received_at=${item.receivedAt}`
+      `[yantai-worker] delivery_manual_required reason=${item.reason} detail=${item.detail} delivery_id=${item.deliveryId} repo=${item.repository} event=${item.event}:${item.action} received_at=${item.receivedAt}`
     );
   }
 
@@ -764,16 +771,31 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
 
         try {
           const outcome = await handleQueueEvent(ctx, verified);
-          if (outcome === 'onboarding:finalizing' || outcome === 'onboarding:lease-busy') {
-            const delay = outcome === 'onboarding:lease-busy' ? DEFAULT_REPO_LEASE_TTL_SECONDS : undefined;
-            await requeueDeliveryProcessing(env.DB, {
+          const leaseBusy = isLeaseBusyOutcome(outcome);
+          if (outcome === 'onboarding:finalizing' || leaseBusy) {
+            const delay = leaseBusy ? DEFAULT_REPO_LEASE_TTL_SECONDS : undefined;
+            const requeued = await requeueDeliveryProcessing(env.DB, {
               deliveryId: verified.deliveryId,
               claimToken: claim.claimToken,
               nowIso: now(),
               outcome,
               delaySeconds: delay,
             });
-            // 等当前租约自然过期，避免短时间内耗尽 M0 消息的重试次数。
+            if (!requeued) {
+              log(
+                'error',
+                `[yantai-worker] delivery_requeue_fenced_out delivery_id=${verified.deliveryId} repo=${verified.repository} event=${verified.event}:${verified.action} outcome=${outcome}`
+              );
+              message.ack();
+              continue;
+            }
+            if (leaseBusy) {
+              log(
+                'info',
+                `[yantai-worker] delivery_lease_busy delivery_id=${verified.deliveryId} repo=${verified.repository} event=${verified.event}:${verified.action} outcome=${outcome} delay_seconds=${delay}`
+              );
+            }
+            // 等当前租约自然过期，避免短时间内耗尽消息的重试次数。
             message.retry(delay === undefined ? undefined : { delaySeconds: delay });
             continue;
           }
