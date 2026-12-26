@@ -251,9 +251,9 @@ export async function runEmptyRepoOnboarding(
     let [m0] = knownMilestones;
     if (!progress && m0?.state === 'closed') {
       return {
-        action: 'skipped',
-        admissionStatus: 'onboarded',
-        reason: '已有已关闭的 M0，请使用 M0.x 同步',
+        action: 'manual-required',
+        admissionStatus: 'not-admitted',
+        reason: '发现同名已关闭 M0 里程碑，但缺少可信接入进度与治理核验记录，未认定为已接入且未改动已有内容，请人工核验',
       };
     }
     if (!progress && (main || m0)) {
@@ -984,10 +984,11 @@ export async function handleQueueEvent(
 ): Promise<string> {
   if (payload.event === 'repository' && payload.action === 'created') {
     const res = await runEmptyRepoOnboarding(ctx, payload.repository, `delivery:${payload.deliveryId}`, payload.repositoryId);
+    const base = `onboarding:${res.action}:admission=${res.admissionStatus}`;
     if (res.action === 'finalizing' || res.action === 'lease-busy' || res.action === 'onboarded') {
-      return `onboarding:${res.action}`;
+      return base;
     }
-    return res.reason ? `onboarding:${res.action}:${res.reason}` : `onboarding:${res.action}`;
+    return res.reason ? `${base}:${res.reason}` : base;
   }
 
   if (payload.event === 'pull_request' && payload.prNumber) {

@@ -4497,7 +4497,7 @@ test('消费仓建仓准入分类、预置内容保护、未知对象格式 SHA-
       repositoryId: disabledRepo.id,
       receivedAt: '2026-12-26T14:00:00Z',
     }),
-    'onboarding:disabled:D1 开关 onboarding_enabled 未开启'
+    'onboarding:disabled:admission=recoverable-failure:D1 开关 onboarding_enabled 未开启'
   );
   assert.equal(await getOnboardingProgress(db, disabledRepo.id), null);
 
@@ -4536,7 +4536,7 @@ test('消费仓建仓准入分类、预置内容保护、未知对象格式 SHA-
       repositoryId: repo.id,
       receivedAt: '2026-12-26T14:00:00Z',
     });
-    assert.equal(outcome, `onboarding:${expectedAction}:${res.reason}`);
+    assert.equal(outcome, `onboarding:${expectedAction}:admission=not-admitted:${res.reason}`);
   }
   assert.equal(fake.actions.length, 0);
 
@@ -4562,6 +4562,33 @@ test('消费仓建仓准入分类、预置内容保护、未知对象格式 SHA-
   assert.equal(readmeSha1Res.reason?.includes('已完成'), false);
   assert.equal(fake.files.get('yantai-adm-rsha1')?.get('.gitignore'), 'node_modules/\n');
   assert.equal(fake.actions.length, 0);
+
+  // 3b. 同名已关闭 M0 里程碑但缺少可信接入进度：零写入且绝不误判为 onboarded。
+  const fakeClosedM0 = fake.ensureRepo('yantai-adm-closedm0', { objectFormat: 'sha256' });
+  fake.milestones.set(fakeClosedM0.name, [
+    {
+      number: 99,
+      title: BRAND.m0Title,
+      state: 'closed',
+      description: '伪造或历史遗留里程碑',
+      creatorLogin: 'alice',
+    },
+  ]);
+  const closedM0Res = await runEmptyRepoOnboarding(ctx, fakeClosedM0.name, 'adm-closedm0', fakeClosedM0.id);
+  assert.equal(closedM0Res.action, 'manual-required');
+  assert.equal(closedM0Res.admissionStatus, 'not-admitted');
+  assert.equal(closedM0Res.reason?.includes('未认定为已接入'), true);
+  assert.equal(await getOnboardingProgress(db, fakeClosedM0.id), null);
+  assert.equal(fake.actions.length, 0);
+  const closedM0Outcome = await handleQueueEvent(ctx, {
+    deliveryId: 'd-closedm0',
+    event: 'repository',
+    action: 'created',
+    repository: fakeClosedM0.name,
+    repositoryId: fakeClosedM0.id,
+    receivedAt: '2026-12-26T14:00:00Z',
+  });
+  assert.equal(closedM0Outcome, `onboarding:manual-required:admission=not-admitted:${closedM0Res.reason}`);
 
   // 4. 无法事前确认对象格式的空仓试探提交返回 40 位 SHA-1：零规则集/标签/设置/里程碑/PR 遗留且 completed=0。
   const probeRepo = fake.ensureRepo('yantai-adm-probesha1', { objectFormat: 'empty' });

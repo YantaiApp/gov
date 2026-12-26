@@ -90,24 +90,25 @@ GitHub 建仓页可能默认选择私有仓（`Private`）和 `SHA-1` 对象格�
 | `Add .gitignore` | **不选择**（`None`） | 预置 `.gitignore` 同样会使仓库非空，不会触发自动接入 |
 | `Choose a license` | **不选择**（`None`） | 预置许可证文件同样会使仓库非空，须在 `M0` 接入完成后再经 PR 补充 |
 
-- **接入结果四分类与账本摘要对照**（只读查询 `deliveries.error_summary` 与 `repository_onboarding`）：
+- **接入结果四分类与账本摘要对照**（零 D1 表结构变更，统一写入 `deliveries.error_summary`，格式为 `onboarding:<action>:admission=<status>` 或 `onboarding:<action>:admission=<status>:<reason>`，保留既有 `onboarding:<action>` 前缀兼容）：
 
 | `admissionStatus` | 典型 `deliveries.error_summary` | 含义与后续动作 |
 | --- | --- | --- |
-| `onboarded`（已接入） | `onboarding:onboarded`、`onboarding:skipped:M0 接入已完成`、`onboarding:skipped:已有已关闭的 M0，请使用 M0.x 同步` | 已完成 `M0` 初始化或历史已闭环；日常同步改走 `/yantai sync`（`M0.x`） |
-| `in-progress`（接入进行中） | `onboarding:finalizing` | 初始化 PR 已合并，等待下一轮队列回读规则集、安全设置、接入单和里程碑并闭环 |
-| `not-admitted`（未满足条件） | `onboarding:skipped:跳过私有仓库`、`onboarding:skipped:对象格式为 sha1，治理要求 sha256`、`onboarding:skipped:无法确认对象格式为 sha256...`、`onboarding:manual-required:仓库已存在提交或 M0 记录...`、`onboarding:manual-required:main 缺失，但仓库仍存在其他 Git 引用`、`onboarding:manual-required:试探根提交后检测到对象格式为 sha1...` | 不符合建仓前提；服务零误报「`M0` 已完成」，不创建规则集、标签或修改设置，已有文件保持原样 |
-| `recoverable-failure`（可恢复失败） | `onboarding:disabled:...`、`onboarding:lease-busy`、`onboarding:manual-required:...`（可信接入中断或回读不符） | 开关未开、租约忙或半接入异常；按下方故障排查步骤恢复 |
+| `onboarded`（已接入） | `onboarding:onboarded:admission=onboarded`、`onboarding:skipped:admission=onboarded:M0 接入已完成` | 仅在 `repository_onboarding.completed = 1` 或本轮完成完整回读验收后写入；日常同步改走 `/yantai sync`（`M0.x`） |
+| `in-progress`（接入进行中） | `onboarding:finalizing:admission=in-progress` | 初始化 PR 已合并，等待下一轮队列回读规则集、安全设置、接入单和里程碑并闭环 |
+| `not-admitted`（未满足条件） | `onboarding:skipped:admission=not-admitted:跳过私有仓库`、`onboarding:skipped:admission=not-admitted:对象格式为 sha1，治理要求 sha256`、`onboarding:skipped:admission=not-admitted:无法确认对象格式为 sha256...`、`onboarding:manual-required:admission=not-admitted:发现同名已关闭 M0 里程碑...`、`onboarding:manual-required:admission=not-admitted:仓库已存在提交或 M0 记录...`、`onboarding:manual-required:admission=not-admitted:main 缺失，但仓库仍存在其他 Git 引用`、`onboarding:manual-required:admission=not-admitted:试探根提交后检测到对象格式为 sha1...` | 不符合建仓前提或缺少可信历史接入证据；绝不误报「`M0` 已完成」，不创建规则集、标签或修改设置，已有文件保持原样（仅“REST 省略 `object_format` 的未知空仓试探”会写入单个 `README.md` 探测提交，见下方说明） |
+| `recoverable-failure`（可恢复失败） | `onboarding:disabled:admission=recoverable-failure:...`、`onboarding:lease-busy:admission=recoverable-failure`、`onboarding:manual-required:admission=recoverable-failure:...`（可信接入中断或回读不符） | 开关未开、租约忙或半接入异常；按下方故障排查步骤恢复 |
 
 - **接入完成确认清单**：
-  1. `deliveries` 对应 `repository.created` 记录状态为 `done` 且 `error_summary = onboarding:onboarded`。
+  1. `deliveries` 对应 `repository.created` 记录状态为 `done` 且 `error_summary` 为 `onboarding:onboarded:admission=onboarded`（或重投时 `onboarding:skipped:admission=onboarded:M0 接入已完成`）。
   2. `repository_onboarding` 中该仓库 `repository_id` 对应 `completed = 1` 且 `root_sha` 为 64 位十六进制 `SHA-256`。
   3. 远端仓库已存在 `Yantai main baseline` 与 `Yantai governance required checks` 两套规则集（`enforcement: active`、`bypass_actors: []`）。
   4. 远端仓库 `M0 Yantai治理能力建设` 里程碑与接入单均已关闭，安全设置与 Actions 策略已对齐。
 - **异常处理与 `object_format` 试探退路**：
   - **私有仓、已知 `SHA-1` 或命名不符**：确认是否确需受管消费仓；如误建，由管理员按需删除并按上表重建。
-  - **误勾选 `README.md`、许可证或 `.gitignore`**：服务返回 `onboarding:manual-required`（`admissionStatus: not-admitted`）并保护已有内容，不会写入规则集、标签或误报 `M0` 已完成。若仓库确无业务内容，建议直接删除并按空仓要求重建；若已有需保留内容，请人工核验后改按存量仓流程评估并登记例外。
-  - **GitHub REST 未返回 `object_format` 的空仓**：由于实测 `GET /repos/{owner}/{repo}` 不返回 `object_format`，Worker 会在确认 `GET /git/matching-refs/` 返回空列表（无任何分支/标签/引用）后写入单个最小 `README.md` 试探根提交以通过提交 SHA 长度判定对象格式。若回读发现为 40 位 `SHA-1`，Worker 会立即停止（`onboarding:manual-required`、`admissionStatus: not-admitted`），保持 `repository_onboarding.completed = 0` 与 `root_sha = NULL`，且**不会**创建任何规则集、标签、里程碑、接入单或 PR，也不会修改任何仓库设置；后续重投会在 `getRepo` 阶段直接识别为 `sha1` 并返回 `onboarding:skipped:对象格式为 sha1，治理要求 sha256`。Worker 不会擅自删仓或强推删除 `main`，由组织管理员核实后自行删除该空仓并用 `SHA-256` 重建。
+  - **同名已关闭 `M0` 里程碑但缺少可信接入进度**：仅存在同名已关闭里程碑不足以证明已完成受管接入；服务零写入返回 `onboarding:manual-required:admission=not-admitted:...`，不标记 `onboarded`，由管理员核验治理 App 归属、接入单、规则集及安全设置后再决定处置方式。
+  - **误勾选 `README.md`、许可证或 `.gitignore`**：服务返回 `onboarding:manual-required:admission=not-admitted:...` 并保护已有内容，不会写入规则集、标签或误报 `M0` 已完成。若仓库确无业务内容，建议直接删除并按空仓要求重建；若已有需保留内容，请人工核验后改按存量仓流程评估并登记例外。
+  - **GitHub REST 未返回 `object_format` 的空仓（“不准入零写入”的唯一受控例外）**：由于实测 `GET /repos/{owner}/{repo}` 不返回 `object_format`，Worker 会在确认 `GET /git/matching-refs/` 返回空列表（无任何分支/标签/引用）后写入单个最小 `README.md` 试探根提交以通过提交 SHA 长度判定对象格式。若回读发现为 40 位 `SHA-1`，Worker 会立即停止（`onboarding:manual-required:admission=not-admitted:...`），保持 `repository_onboarding.completed = 0` 与 `root_sha = NULL`，且**不会**创建任何规则集、标签、里程碑、接入单或 PR，也不会修改任何仓库设置；后续重投会在 `getRepo` 阶段直接识别为 `sha1` 并以零写入返回 `onboarding:skipped:admission=not-admitted:对象格式为 sha1，治理要求 sha256`。Worker 不会擅自删仓或强推删除 `main`，由组织管理员核实后自行删除该空仓并用 `SHA-256` 重建。
   - **`/yantai sync` 对空仓的边界**：`runConsumerPatchSync` 不再放行 `objectFormat` 为 `empty` 或 `unknown` 的仓库，避免在未确认 `SHA-256` 前同步设置、标签或规则集。
 
 ## 5. 日常 PR 审批与撤销命令
