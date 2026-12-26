@@ -332,6 +332,20 @@ export function createStatefulGitHubMock() {
       const list = pullComments.get(`${repoName}#${issueCommentsMatch[1]}`) ?? [];
       return jsonResp(paginate(list, url));
     }
+    if (issueCommentsMatch && method === 'POST') {
+      const key = `${repoName}#${issueCommentsMatch[1]}`;
+      const list = pullComments.get(key) ?? [];
+      const created = {
+        id: list.length + 1,
+        body: String(bodyObj.body ?? ''),
+        user: { login: `${BRAND.appSlugs.admin}[bot]` },
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+      list.push(created);
+      pullComments.set(key, list);
+      return jsonResp(created, 201);
+    }
     const issueLabelsMatch = /^\/issues\/(\d+)\/labels$/.exec(sub);
     if (issueLabelsMatch && method === 'POST') {
       const pr = (pulls.get(repoName) ?? []).find((p) => p.number === Number(issueLabelsMatch[1]));

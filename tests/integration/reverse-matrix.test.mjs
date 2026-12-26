@@ -29,12 +29,13 @@ import {
   extractAutoReviewDigest,
   formatAutoReviewDigestMarker,
 } from '../../packages/checks/index.ts';
-import { acquireRepoLease, getLatestRevocationAt, setAutomationControl } from '../../services/db.ts';
+import { acquireRepoLease, getLatestRevocationAt, recordDelivery, setAutomationControl } from '../../services/db.ts';
 import { createGitHubGateway } from '../../services/github-client.ts';
-import { createGovernanceWorker } from '../../services/index.ts';
+import { createGovernanceWorker, runDeliveryCompensationCron } from '../../services/index.ts';
 import { runConsumerPatchSync, runDriftAuditCron, runEmptyRepoOnboarding } from '../../services/orchestrator.ts';
 import {
   SECURITY_HEADERS,
+  computeHmacSha256Hex,
   signQueueEnvelope,
   signReviewSubmission,
 } from '../../services/security.ts';
@@ -1254,4 +1255,131 @@ test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且�
   assert.equal(patchIssue.body.includes('BEGIN PRIVATE KEY'), false);
   assert.equal(patchIssue.body.includes(WEBHOOK_SECRET), false);
   assert.equal(patchIssue.body.includes(QUEUE_SECRET), false);
+});
+
+test('RT-2 Webhook 入队失败补偿、账本失步去重、并发补偿、旧态迁移与超时告警', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  mock.addRepo(BRAND.govRepo);
+  const repo = setupCompliantRepo(mock, 'yantai-rt2');
+  mock.addIssue('yantai-rt2', { number: 1, title: '主任务', body: '验证入队可靠性。', type: 'Task' });
+  mock.addPull('yantai-rt2', { number: 2, title: '新增能力', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
+  mock.pullFiles.set('yantai-rt2#2', [{ filename: 'src/index.ts', status: 'modified' }]);
+  mock.pullCommits.set('yantai-rt2#2', [
+    { sha: '1'.repeat(40), commit: { message: 'fix(services): 验证入队可靠性', verification: { verified: true } }, author: { login: 'alice' } },
+  ]);
+
+  let clock = Date.parse('2026-12-26T12:00:00Z');
+  const now = () => new Date(clock).toISOString();
+  const queued = [];
+  const logs = [];
+  let failSend = true;
+  const env = makeWorkerEnv(d1.db, queued, {
+    GOVERNANCE_QUEUE: {
+      send: async (msg) => {
+        if (failSend) throw new Error(`queue unreachable ${QUEUE_SECRET}`);
+        queued.push(msg);
+      },
+    },
+  });
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now, logger: (_l, m) => logs.push(m) });
+
+  const signedReq = async (deliveryId, event, payload) => {
+    const body = JSON.stringify(payload);
+    const sig = 'sha256=' + (await computeHmacSha256Hex(WEBHOOK_SECRET, new TextEncoder().encode(body)));
+    return new Request('https://cf.example/gov/governance/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': event,
+        'x-github-delivery': deliveryId,
+        'x-hub-signature-256': sig,
+      },
+      body,
+    });
+  };
+
+  // 1. 入队失败返回 503，并发定时补偿仅补发 1 条并消费至 done。
+  const failRes = await worker.fetch(
+    await signedReq('rt2-fail-1', 'pull_request', {
+      action: 'opened',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 2 },
+    }),
+    env
+  );
+  assert.equal(failRes.status, 503);
+  failSend = false;
+  clock += 120_000;
+  const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
+  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const [c1, c2] = await Promise.all([
+    runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) }),
+    runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) }),
+  ]);
+  assert.equal(c1.enqueued + c2.enqueued, 1);
+  assert.equal(queued.length, 1);
+
+  const msg = queued.shift();
+  assert.deepEqual(await deliverQueueEnvelope(worker, env, msg), { acked: true, retried: false });
+  const writesAfterDone = mock.writeRequests.length;
+
+  // 重复队列消息与同 ID HTTP 重投均零写入、零副作用。
+  assert.deepEqual(await deliverQueueEnvelope(worker, env, msg), { acked: true, retried: false });
+  const dupHttp = await worker.fetch(
+    await signedReq('rt2-fail-1', 'pull_request', {
+      action: 'opened',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 2 },
+    }),
+    env
+  );
+  assert.equal(dupHttp.status, 202);
+  assert.equal((await dupHttp.json()).duplicate, true);
+  assert.equal(mock.writeRequests.length, writesAfterDone);
+
+  // 2. 旧版 queued 仅有元数据：同 ID 验签重投补齐后消费至 done。
+  const legacyTs = '2026-12-26T11:00:00.000Z';
+  await recordDelivery(d1.db, {
+    deliveryId: 'rt2-legacy',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: repo.name,
+    receivedAt: legacyTs,
+  });
+  const backfill = await worker.fetch(
+    await signedReq('rt2-legacy', 'pull_request', {
+      action: 'synchronize',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 2 },
+    }),
+    env
+  );
+  assert.equal(backfill.status, 202);
+  assert.equal(queued[0].payload.receivedAt, legacyTs);
+  assert.deepEqual(await deliverQueueEnvelope(worker, env, queued.shift()), { acked: true, retried: false });
+
+  // 3. processing 超时升级 manual_required，幂等告警且正文不含任何密钥。
+  await recordDelivery(d1.db, {
+    deliveryId: 'rt2-timeout',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: '2026-12-26T10:00:00.000Z',
+  });
+  d1.raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, claim_token, claim_expires_at, updated_at)
+     VALUES ('rt2-timeout', 'processing', '{"sensitive":"${WEBHOOK_SECRET}"}', 1, 'old', '2026-12-26T10:05:00.000Z', '2026-12-26T10:00:00.000Z')`
+  ).run();
+  const esc = await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal(esc.alertsCreated, 1);
+  const alertIssue = (mock.issues.get(BRAND.govRepo) ?? []).find((i) => i.title === `[投递异常] YantaiApp/${repo.name}`);
+  assert.ok(alertIssue);
+  assert.equal(alertIssue.body.includes(WEBHOOK_SECRET), false);
+  assert.equal(alertIssue.body.includes(QUEUE_SECRET), false);
+  assert.ok(logs.every((m) => !m.includes(WEBHOOK_SECRET) && !m.includes(QUEUE_SECRET)));
+  assert.equal(
+    d1.raw.prepare(`SELECT payload_json FROM delivery_outbox WHERE delivery_id = 'rt2-timeout'`).get().payload_json,
+    null
+  );
 });

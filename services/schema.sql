@@ -14,6 +14,30 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE INDEX IF NOT EXISTS idx_deliveries_status_received
   ON deliveries (status, received_at);
 
+CREATE TABLE IF NOT EXISTS delivery_outbox (
+  delivery_id TEXT PRIMARY KEY,
+  state TEXT NOT NULL CHECK (state IN ('pending', 'enqueued', 'processing', 'done', 'failed', 'manual_required')),
+  payload_json TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  claim_token TEXT,
+  claim_expires_at TEXT,
+  fence_token TEXT,
+  next_retry_at TEXT,
+  enqueued_at TEXT,
+  alerted_at TEXT,
+  updated_at TEXT NOT NULL,
+  last_error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_outbox_state_retry
+  ON delivery_outbox (state, next_retry_at);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_outbox_state_updated
+  ON delivery_outbox (state, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_outbox_manual_alert
+  ON delivery_outbox (state, alerted_at, updated_at);
+
 CREATE TABLE IF NOT EXISTS repository_leases (
   repository TEXT PRIMARY KEY,
   holder TEXT NOT NULL,

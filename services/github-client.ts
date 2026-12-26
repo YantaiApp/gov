@@ -88,6 +88,7 @@ export type GitHubGateway = Readonly<{
     repo: string,
     input: { title: string; body: string; milestoneNumber?: number; labels?: readonly string[]; type?: string }
   ) => Promise<OpenIssueSummary>;
+  createIssueComment?: (repo: string, issueNumber: number, body: string) => Promise<void>;
   closeIssue: (repo: string, issueNumber: number) => Promise<ClosedIssueSummary>;
   createInitialRootCommit: (repo: string, files: Readonly<Record<string, string>>, message?: string) => Promise<string>;
   recoverOnboardingRoot: (repo: string, message: string, content: string) => Promise<string | null>;
@@ -712,6 +713,12 @@ export function createGitHubGateway(
         },
       });
       return mapIssueSummary(item);
+    },
+    createIssueComment: async (repo, issueNumber, body) => {
+      await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/issues/${issueNumber}/comments`, {
+        method: 'POST',
+        body: { body },
+      });
     },
     closeIssue: async (repo, issueNumber) => {
       const item = await request<Record<string, unknown>>(
