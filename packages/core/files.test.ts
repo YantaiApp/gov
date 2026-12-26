@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   BRAND,
+  isForbiddenConsumerTemplatePath,
   isManagedPath,
   MANAGED_GITATTRIBUTES_PATH,
   MANAGED_GITIGNORE_BLOCK,
@@ -200,6 +201,45 @@ test('扩展区首次创建后永不覆盖', () => {
     'yantai-core'
   );
   assert.equal(extKept.action, 'keep');
+});
+
+test('isForbiddenConsumerTemplatePath 准确识别组织继承模板路径与归一化变体', () => {
+  const blocked = [
+    '.github/ISSUE_TEMPLATE',
+    '.github/ISSUE_TEMPLATE/bug.yml',
+    '.github/issue_template/config.yml',
+    './.github/ISSUE_TEMPLATE/task.md',
+    '.github\\ISSUE_TEMPLATE\\feature.yml',
+    '.github/ISSUE_TEMPLATE.md',
+    'ISSUE_TEMPLATE.md',
+    'issue_template',
+    'issue_template/bug.yml',
+    'docs/issue_template.md',
+    'docs/issue_template',
+    'docs/ISSUE_TEMPLATE/bug.yml',
+    '.github/PULL_REQUEST_TEMPLATE.md',
+    '.github/pull_request_template',
+    '.github/PULL_REQUEST_TEMPLATE/release.md',
+    'pull_request_template.md',
+    'pull_request_template',
+    'pull_request_template/release.md',
+    'docs/PULL_REQUEST_TEMPLATE.md',
+    'docs/pull_request_template',
+    'docs/PULL_REQUEST_TEMPLATE/hotfix.md',
+  ];
+  for (const p of blocked) {
+    assert.equal(isForbiddenConsumerTemplatePath(p), true, `应拦截模板路径：${p}`);
+  }
+  const allowed = [
+    '.github/workflows/ci.yml',
+    '.github/gov/GOVERNANCE.md',
+    'docs/REQUIREMENTS.md',
+    'src/issue_template.md',
+    'README.md',
+  ];
+  for (const p of allowed) {
+    assert.equal(isForbiddenConsumerTemplatePath(p), false, `不应误拦：${p}`);
+  }
 });
 
 test('静态约束：packages/core 非测试源码禁止导入任何 node:* 模块', () => {

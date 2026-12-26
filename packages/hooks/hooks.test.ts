@@ -156,6 +156,68 @@ test('pre-commit 拦截 main 直提、受管修改、staging 与密钥，放行�
     run('git', ['reset', 'HEAD', '.env'], fx.root);
     rmSync(join(fx.root, '.env'));
 
+    // 5.1 拦截 .config/ 下任意文件（含嵌套、空格与中文非 ASCII 路径）与 *.secret 后缀
+    mkdirSync(join(fx.root, '.config/secrets'), { recursive: true });
+    writeFileSync(join(fx.root, '.config/secrets/foo.txt'), 'nope\n', 'utf8');
+    run('git', ['add', '-f', '.config/secrets/foo.txt'], fx.root);
+    const badConfigDir = run(process.execPath, [runner, 'pre-commit'], fx.root);
+    assert.notEqual(badConfigDir.status, 0);
+    assert.match(badConfigDir.stderr, /\.config\//);
+    run('git', ['reset', 'HEAD', '.config/secrets/foo.txt'], fx.root);
+
+    writeFileSync(join(fx.root, '.config/中文 测试.txt'), 'nope\n', 'utf8');
+    run('git', ['add', '-f', '.config/中文 测试.txt'], fx.root);
+    const badUnicodeConfig = run(process.execPath, [runner, 'pre-commit'], fx.root);
+    assert.notEqual(badUnicodeConfig.status, 0);
+    assert.match(badUnicodeConfig.stderr, /\.config\//);
+    run('git', ['reset', 'HEAD', '.config/中文 测试.txt'], fx.root);
+    rmSync(join(fx.root, '.config'), { recursive: true, force: true });
+
+    mkdirSync(join(fx.root, 'sub/.config'), { recursive: true });
+    writeFileSync(join(fx.root, 'sub/.config/local.json'), '{}\n', 'utf8');
+    run('git', ['add', '-f', 'sub/.config/local.json'], fx.root);
+    const badNestedConfig = run(process.execPath, [runner, 'pre-commit'], fx.root);
+    assert.notEqual(badNestedConfig.status, 0);
+    assert.match(badNestedConfig.stderr, /\.config\//);
+    run('git', ['reset', 'HEAD', 'sub/.config/local.json'], fx.root);
+    rmSync(join(fx.root, 'sub'), { recursive: true, force: true });
+
+    writeFileSync(join(fx.root, 'webhook.secret'), 'dummy\n', 'utf8');
+    run('git', ['add', '-f', 'webhook.secret'], fx.root);
+    const badSecretExt = run(process.execPath, [runner, 'pre-commit'], fx.root);
+    assert.notEqual(badSecretExt.status, 0);
+    assert.match(badSecretExt.stderr, /敏感凭据/);
+    run('git', ['reset', 'HEAD', 'webhook.secret'], fx.root);
+    rmSync(join(fx.root, 'webhook.secret'));
+
+    // 5.2 拦截非 .github 仓库新增/修改组织继承模板路径；放行删除清理及可信 YantaiApp/.github 仓自身维护
+    mkdirSync(join(fx.root, '.github/ISSUE_TEMPLATE'), { recursive: true });
+    writeFileSync(join(fx.root, '.github/ISSUE_TEMPLATE/bug.yml'), 'name: bug\n', 'utf8');
+    run('git', ['add', '.github/ISSUE_TEMPLATE/bug.yml'], fx.root);
+    const badTpl = run(process.execPath, [runner, 'pre-commit'], fx.root);
+    assert.notEqual(badTpl.status, 0);
+    assert.match(badTpl.stderr, /组织继承模板路径/);
+    // 非 YantaiApp 组织的 .github 远端不得伪造放行
+    run('git', ['remote', 'set-url', 'origin', 'https://github.com/OtherOrg/.github.git'], fx.root);
+    assert.notEqual(run(process.execPath, [runner, 'pre-commit'], fx.root).status, 0);
+    // 可信 YantaiApp/.github 远端正常放行
+    run('git', ['remote', 'set-url', 'origin', 'git@github.com:YantaiApp/.github.git'], fx.root);
+    assert.equal(run(process.execPath, [runner, 'pre-commit'], fx.root).status, 0);
+    run('git', ['remote', 'set-url', 'origin', fx.remote], fx.root);
+    run('git', ['reset', 'HEAD', '.github/ISSUE_TEMPLATE/bug.yml'], fx.root);
+    rmSync(join(fx.root, '.github/ISSUE_TEMPLATE'), { recursive: true, force: true });
+
+    // 删除误建模板文件时（status=D）应放行
+    run('git', ['checkout', '-b', 'tmp-tpl-del'], fx.root);
+    mkdirSync(join(fx.root, '.github/ISSUE_TEMPLATE'), { recursive: true });
+    writeFileSync(join(fx.root, '.github/ISSUE_TEMPLATE/old.yml'), 'old: true\n', 'utf8');
+    run('git', ['add', '.github/ISSUE_TEMPLATE/old.yml'], fx.root);
+    run('git', ['-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-m', 'chore: 模拟历史误建模板'], fx.root);
+    run('git', ['rm', '.github/ISSUE_TEMPLATE/old.yml'], fx.root);
+    assert.equal(run(process.execPath, [runner, 'pre-commit'], fx.root).status, 0);
+    run('git', ['checkout', '-f', 'feat/4-local-check'], fx.root);
+    run('git', ['branch', '-D', 'tmp-tpl-del'], fx.root);
+
     // 6. 串联消费仓自定义扩展钩子生效
     writeFileSync(
       join(fx.root, BRAND.extDir, 'hooks', 'pre-commit.ts'),
@@ -215,15 +277,28 @@ test('pre-push 拦截 main 推送、不合规分支名与落后远端的过期�
     assert.notEqual(pushMain.status, 0);
     assert.match(pushMain.stderr, /禁止向 main 分支推送/);
 
-    // 2. 禁止不合规分支名
-    const badBranch = runPrePush(`refs/heads/random-branch ${headSha} refs/heads/random-branch ${zeroSha}\n`);
-    assert.notEqual(badBranch.status, 0);
-    assert.match(badBranch.stderr, /不符合短期分支规范/);
+    // 2. 禁止不合规分支名（含前导零、连续/首尾连字符、大写/下划线）
+    for (const invalidBranch of [
+      'random-branch',
+      'feat/01-leading-zero',
+      'feat/0-zero',
+      'feat/12--double-dash',
+      'feat/12--leading',
+      'feat/12-trailing-',
+      'feat/12-UpperCase',
+      'feat/12-under_score',
+    ]) {
+      const badBranch = runPrePush(`refs/heads/${invalidBranch} ${headSha} refs/heads/${invalidBranch} ${zeroSha}\n`);
+      assert.notEqual(badBranch.status, 0, `应拦截分支名：${invalidBranch}`);
+      assert.match(badBranch.stderr, /不符合短期分支规范/);
+    }
 
-    // 3. 合规分支与远端对齐时放行
+    // 3. 合规分支与 chore/gov-sync-* 豁免分支在远端对齐时放行
     assert.equal(run('git', ['checkout', '-b', 'feat/4-test-push'], fx.root).status, 0);
     const okPush = runPrePush(`refs/heads/feat/4-test-push ${headSha} refs/heads/feat/4-test-push ${zeroSha}\n`);
     assert.equal(okPush.status, 0, okPush.stderr);
+    const syncPush = runPrePush(`refs/heads/chore/gov-sync-m0 ${headSha} refs/heads/chore/gov-sync-m0 ${zeroSha}\n`);
+    assert.equal(syncPush.status, 0, syncPush.stderr);
 
     // 4. 远端 main 前进后，落后分支必须被拦截
     const base = dirname(fx.root);

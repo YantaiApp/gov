@@ -35,6 +35,7 @@ export {
   type ReconcileLabelsResult,
 } from './ext-schema.ts';
 export {
+  isForbiddenConsumerTemplatePath,
   isManagedPath,
   isPartialManagedPath,
   isSeedOnlyPath,

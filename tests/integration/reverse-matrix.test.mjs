@@ -905,7 +905,7 @@ test('R-11 自动合并与 M0.x：熔断关闭或库异常零合并、M0.x 拒�
   assert.equal(recoverRes1.rulesetsRepaired, true);
   assert.equal(recoverRes1.configReconciled, false);
   assert.equal(recoverRes1.configStatus, 'partial');
-  assert.equal(recoverRes1.pendingLabels?.length, 5);
+  assert.equal(recoverRes1.pendingLabels?.length, 7);
   const recheck = evaluateRulesets(mock.rulesets.get('yantai-merge') ?? [], 'yantai-merge', {
     adminAppId: ADMIN_APP_ID,
     reviewerAppId: REVIEWER_APP_ID,
@@ -916,9 +916,16 @@ test('R-11 自动合并与 M0.x：熔断关闭或库异常零合并、M0.x 拒�
   const recoverRes2 = await runConsumerPatchSync(ctx, 'yantai-merge', 'r11-recover-2');
   assert.equal(recoverRes2.action, 'up-to-date');
   assert.equal(recoverRes2.rulesetsRepaired, false);
-  assert.equal(recoverRes2.configReconciled, true);
-  assert.equal(recoverRes2.configStatus, 'reconciled');
-  assert.equal(recoverRes2.pendingLabels, undefined);
+  assert.equal(recoverRes2.configReconciled, false);
+  assert.equal(recoverRes2.configStatus, 'partial');
+  assert.equal(recoverRes2.pendingLabels?.length, 1);
+
+  const recoverRes3 = await runConsumerPatchSync(ctx, 'yantai-merge', 'r11-recover-3');
+  assert.equal(recoverRes3.action, 'up-to-date');
+  assert.equal(recoverRes3.rulesetsRepaired, false);
+  assert.equal(recoverRes3.configReconciled, true);
+  assert.equal(recoverRes3.configStatus, 'reconciled');
+  assert.equal(recoverRes3.pendingLabels, undefined);
 });
 
 test('R-12 本地跨平台钩子：全量拦截规则、局部受管块外放行与 LF 语义一致', () => {
