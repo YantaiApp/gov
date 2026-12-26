@@ -62,6 +62,11 @@ import {
   type WorkerEnv,
 } from './index.ts';
 import {
+  DEPENDENCY_EVENT_SUBREQUEST_BUDGET,
+  DEPENDENCY_MAX_BLOCKING_ISSUES,
+  DEPENDENCY_MAX_OPEN_PRS_PER_REPO,
+  DEPENDENCY_MAX_PR_REEVALS_PER_EVENT,
+  DEPENDENCY_MAX_TARGET_REPOS,
   handleQueueEvent,
   processPullRequest,
   runConsumerPatchSync,
@@ -160,6 +165,11 @@ function makeFakeGitHub() {
   const issues = new Map<string, OpenIssueSummary[]>();
   const issueDetails = new Map<string, IssueSnapshot>();
   const issueComments = new Map<string, string[]>();
+  const blockedBy = new Map<string, Array<{ number?: number; state?: string | null; inaccessible?: boolean }>>();
+  const blocking = new Map<
+    string,
+    Array<{ owner?: string; repo?: string; number?: number; state?: string | null; isPullRequest?: boolean; inaccessible?: boolean }>
+  >();
   const files = new Map<string, Map<string, string>>();
   const prs = new Map<string, PullRequestDetail[]>();
   const prFiles = new Map<string, PrFileEntry[]>();
@@ -372,7 +382,10 @@ function makeFakeGitHub() {
     listPullCommits: async (name, num, page, perPage) =>
       (prCommits.get(`${name}#${num}`) ?? []).slice((page - 1) * perPage, page * perPage),
     getIssue: async (_owner, name, num) => issueDetails.get(`${name}#${num}`) ?? null,
-    listBlockedBy: async () => [],
+    listBlockedBy: async (_owner, name, num, page, perPage) =>
+      (blockedBy.get(`${name}#${num}`) ?? []).slice((page - 1) * perPage, page * perPage),
+    listBlocking: async (_owner, name, num, page, perPage) =>
+      (blocking.get(`${name}#${num}`) ?? []).slice((page - 1) * perPage, page * perPage),
     getFileContent: async (_owner, name, path) => {
       fileReadCount.set(name, (fileReadCount.get(name) ?? 0) + 1);
       return files.get(name)?.get(path) ?? null;
@@ -434,6 +447,8 @@ function makeFakeGitHub() {
     issues,
     issueDetails,
     issueComments,
+    blockedBy,
+    blocking,
     files,
     prs,
     prFiles,
@@ -1988,7 +2003,9 @@ test('队列严格签名拒收旧版 v1 签名与篡改消息，且 Webhook 入�
   // 已通过 HMAC 验签的非白名单事件与动作必须在入口直接丢弃，确保零入队、零 D1 写入。
   const ignoredEvents = [
     { event: 'issues', action: 'edited' },
-    { event: 'issue_dependencies', action: 'blocked_by_removed' },
+    { event: 'issues', action: 'labeled' },
+    { event: 'issue_dependencies', action: 'blocking_added' },
+    { event: 'issue_dependencies', action: 'blocking_removed' },
     { event: 'pull_request', action: 'labeled' },
     { event: 'issue_comment', action: 'edited' },
     { event: 'check_run', action: 'completed' },
@@ -4473,5 +4490,783 @@ test('AC-1/AC-2/AC-3 ChatGPT 复审回归：第 5 次失步宽限、持久化 al
   assert.equal(
     (raw.prepare(`SELECT status FROM deliveries WHERE delivery_id = 'cg-rollback-queued'`).get() as { status: string }).status,
     'done'
+  );
+});
+
+async function setupGovernedPrFixture(
+  fake: ReturnType<typeof makeFakeGitHub>,
+  repoName: string,
+  repoId: number,
+  options: {
+    issueNo?: number;
+    prNo?: number;
+    headSha?: string;
+    draft?: boolean;
+    withAutoReview?: boolean;
+    autoReviewConclusion?: 'success' | 'failure';
+    primaryRefText?: string;
+    labels?: string[];
+  } = {}
+) {
+  const repo = fake.ensureRepo(repoName, { id: repoId });
+  if ((fake.rulesets.get(repoName) ?? []).length === 0) {
+    fake.rulesets.set(repoName, [
+      { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+      { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+    ]);
+  }
+  const issueNo = options.issueNo ?? 10;
+  const prNo = options.prNo ?? 11;
+  const headSha = options.headSha ?? sha256Hex(`${repoName}#${prNo}`);
+  const issueKey = `${repoName}#${issueNo}`;
+  if (!fake.issueDetails.has(issueKey)) {
+    fake.issueDetails.set(issueKey, {
+      repositoryId: repo.id,
+      number: issueNo,
+      state: 'open',
+      title: `治理任务 ${issueNo}`,
+      body: '用于验证 Issue 依赖变化驱动的开放 PR 重评。',
+      type: 'Task',
+      labels: ['governance'],
+    });
+  }
+  const refLine = options.primaryRefText ?? `Refs #${issueNo}`;
+  const pr: PullRequestDetail = {
+    number: prNo,
+    state: 'open',
+    draft: options.draft ?? false,
+    title: `feat(core): 完成任务 ${prNo}`,
+    body: `说明改动。\n\n${refLine}\n`,
+    baseRef: 'main',
+    baseSha: 'a'.repeat(64),
+    headRef: `feat/${prNo}-dep`,
+    headSha,
+    authorLogin: 'janssenkm',
+    labels: options.labels ?? [],
+  };
+  const existingPrs = fake.prs.get(repoName) ?? [];
+  fake.prs.set(repoName, [...existingPrs, pr]);
+  fake.prFiles.set(`${repoName}#${prNo}`, [{ filename: 'src/app.ts', status: 'modified' }]);
+  fake.prCommits.set(`${repoName}#${prNo}`, [
+    {
+      sha: headSha,
+      message: `feat(core): 完成任务 ${prNo}`,
+      verified: true,
+      authorName: 'Janssen',
+      authorEmail: 'janssen@example.com',
+      authorLogin: 'janssenkm',
+      committerName: 'Janssen',
+      committerEmail: 'janssen@example.com',
+      committerLogin: 'janssenkm',
+    },
+  ]);
+  fake.prComments.set(`${repoName}#${prNo}`, []);
+  const reviewDigest = 'a'.repeat(64);
+  if (options.withAutoReview !== false) {
+    fake.checkRuns.set(`${repoName}@${headSha}`, [
+      {
+        name: BRAND.checkAutoReview,
+        status: 'completed',
+        conclusion: options.autoReviewConclusion ?? 'success',
+        appId: REVIEWER_APP_ID,
+        completedAt: '2026-12-26T10:00:00Z',
+        outputSummary: `独立审查结论\n${formatAutoReviewDigestMarker(reviewDigest)}`,
+      },
+    ]);
+  }
+  return { repo, pr, headSha, reviewDigest };
+}
+
+test('Issue 依赖变化（#59 AC-1）：新增阻塞阻断、多阻塞部分解除仍阻断、最后解除重算恢复、草稿忽略、重复幂等与撤销/其他门禁保持', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const logs: string[] = [];
+  const { repo, headSha, reviewDigest } = await setupGovernedPrFixture(fake, 'yantai-dep-main', 2101, {
+    issueNo: 10,
+    prNo: 11,
+  });
+  const draft = await setupGovernedPrFixture(fake, 'yantai-dep-main', 2101, {
+    issueNo: 10,
+    prNo: 12,
+    draft: true,
+  });
+  fake.issueDetails.set(`${repo.name}#20`, {
+    repositoryId: repo.id,
+    number: 20,
+    state: 'open',
+    title: '前置阻塞单 20',
+    body: '阻塞 10。',
+    type: 'Task',
+    labels: ['governance'],
+  });
+  fake.issueDetails.set(`${repo.name}#21`, {
+    repositoryId: repo.id,
+    number: 21,
+    state: 'open',
+    title: '前置阻塞单 21',
+    body: '阻塞 10。',
+    type: 'Task',
+    labels: ['governance'],
+  });
+
+  const queued: unknown[] = [];
+  const env = makeEnv(db, queued);
+  const now = () => '2026-12-26T15:00:00.000Z';
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: (_l, m) => logs.push(m),
+  });
+
+  const postWebhook = async (event: string, deliveryId: string, payload: Record<string, unknown>) => {
+    const body = JSON.stringify(payload);
+    const sig = 'sha256=' + (await computeHmacSha256Hex(WEBHOOK_SECRET, new TextEncoder().encode(body)));
+    return worker.fetch(
+      new Request('https://cf.example/gov/governance/github', {
+        method: 'POST',
+        headers: {
+          'x-github-event': event,
+          'x-github-delivery': deliveryId,
+          'x-hub-signature-256': sig,
+        },
+        body,
+      }),
+      env
+    );
+  };
+
+  const drainQueue = async () => {
+    const msg = queued.shift();
+    assert.ok(msg, '队列应收到消息');
+    let acked = 0;
+    await worker.queue({ messages: [{ body: msg, ack: () => { acked++; }, retry: () => {} }] }, env);
+    assert.equal(acked, 1);
+  };
+
+  const lastGovCheck = (sha: string) =>
+    (fake.checkRuns.get(`${repo.name}@${sha}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).at(-1);
+
+  // 0. 初始无阻塞 -> PR #11 进入 awaiting-human 并打 awaiting-approval 标签。
+  const initRes = await processPullRequest(
+    { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now },
+    repo.name,
+    11
+  );
+  assert.equal(initRes.action, 'awaiting-human');
+  assert.equal(lastGovCheck(headSha)?.conclusion, 'action_required');
+  assert.ok((fake.prs.get(repo.name)?.find((p) => p.number === 11)?.labels ?? []).includes(BRAND.labelAwaitingApproval));
+
+  // 1. 新增第一个阻塞 #20 -> issue_dependencies:blocked_by_added 阻断 PR #11，移除 awaiting-approval，忽略草稿 #12。
+  fake.blockedBy.set(`${repo.name}#10`, [{ number: 20, state: 'open' }]);
+  const add1Resp = await postWebhook('issue_dependencies', 'dep-add-20', {
+    action: 'blocked_by_added',
+    repository: { id: repo.id, name: repo.name, owner: { login: BRAND.orgName } },
+    blocked_issue: { number: 10 },
+    blocking_issue: { number: 20 },
+  });
+  assert.equal(add1Resp.status, 202);
+  await drainQueue();
+  assert.equal(lastGovCheck(headSha)?.conclusion, 'failure');
+  assert.ok(lastGovCheck(headSha)?.outputSummary?.includes('open-blocker'));
+  assert.ok(!(fake.prs.get(repo.name)?.find((p) => p.number === 11)?.labels ?? []).includes(BRAND.labelAwaitingApproval));
+  assert.equal(lastGovCheck(draft.headSha), undefined);
+
+  // 2. 重复投递同一 delivery_id -> HTTP 返回 duplicate，零新增检查写入。
+  const checksBeforeDup = fake.actions.filter((a) => a.startsWith(`check:admin:${repo.name}:`)).length;
+  const dupResp = await postWebhook('issue_dependencies', 'dep-add-20', {
+    action: 'blocked_by_added',
+    repository: { id: repo.id, name: repo.name, owner: { login: BRAND.orgName } },
+    blocked_issue: { number: 10 },
+    blocking_issue: { number: 20 },
+  });
+  assert.equal(dupResp.status, 202);
+  assert.deepEqual(await dupResp.json(), { ok: true, duplicate: true });
+  assert.equal(queued.length, 0);
+  assert.equal(fake.actions.filter((a) => a.startsWith(`check:admin:${repo.name}:`)).length, checksBeforeDup);
+
+  // 重复签名队列信封 -> 直接 ack，零新增检查写入。
+  const dupEnvelope = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'dep-add-20',
+    event: 'issue_dependencies',
+    action: 'blocked_by_added',
+    repository: repo.name,
+    repositoryId: repo.id,
+    issueNumber: 10,
+    receivedAt: now(),
+  });
+  let dupAcked = 0;
+  await worker.queue({ messages: [{ body: dupEnvelope, ack: () => { dupAcked++; }, retry: () => {} }] }, env);
+  assert.equal(dupAcked, 1);
+  assert.equal(fake.actions.filter((a) => a.startsWith(`check:admin:${repo.name}:`)).length, checksBeforeDup);
+
+  // 3. 多阻塞（#20 与 #21），先关闭 #20（仅解除其一）-> 仍阻断！
+  fake.blockedBy.set(`${repo.name}#10`, [
+    { number: 20, state: 'closed' },
+    { number: 21, state: 'open' },
+  ]);
+  fake.blocking.set(`${repo.name}#20`, [{ owner: BRAND.orgName, repo: repo.name, number: 10, state: 'open' }]);
+  const close20Resp = await postWebhook('issues', 'dep-close-20', {
+    action: 'closed',
+    repository: { id: repo.id, name: repo.name, owner: { login: BRAND.orgName } },
+    issue: { number: 20 },
+  });
+  assert.equal(close20Resp.status, 202);
+  await drainQueue();
+  assert.equal(lastGovCheck(headSha)?.conclusion, 'failure');
+  assert.ok(lastGovCheck(headSha)?.outputSummary?.includes('#21'));
+  assert.ok(!(fake.prs.get(repo.name)?.find((p) => p.number === 11)?.labels ?? []).includes(BRAND.labelAwaitingApproval));
+
+  // 4. 在阻塞解除前预先写入审批评论与撤销记录 -> 验证解除后单调撤销仍生效，绝不自动合并。
+  const issueDigest = computeIssueDigest({
+    title: '治理任务 10',
+    body: '用于验证 Issue 依赖变化驱动的开放 PR 重评。',
+    state: 'open',
+    type: 'Task',
+    labels: ['governance'],
+  });
+  const acceptanceDigest = computeAcceptanceDigest({
+    repositoryId: repo.id,
+    issueRepositoryId: repo.id,
+    issueNumber: 10,
+    prNumber: 11,
+    baseSha: 'a'.repeat(64),
+    headSha,
+    protocolVersion: BRAND.checkProtocolVersion,
+    issueDigest,
+    autoReviewDigest: reviewDigest,
+    closesIssue: false,
+  });
+  fake.prComments.set(`${repo.name}#11`, [
+    {
+      id: 7001,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${acceptanceDigest.slice(0, 12)}`,
+      createdAt: '2026-12-26T14:00:00.000Z',
+      updatedAt: '2026-12-26T14:00:00.000Z',
+    },
+  ]);
+  await recordRevocation(db, {
+    repositoryId: repo.id,
+    prNumber: 11,
+    revokedAt: '2026-12-26T14:05:00.000Z',
+    revokedBy: 'janssenkm',
+    commentId: 7002,
+  });
+
+  // 5. 移除最后一个阻塞 #21 -> 重算恢复为 awaiting-human（保留 headSha 绑定与撤销拦截，未合并）。
+  fake.blockedBy.set(`${repo.name}#10`, [{ number: 20, state: 'closed' }]);
+  const rm21Resp = await postWebhook('issue_dependencies', 'dep-rm-21', {
+    action: 'blocked_by_removed',
+    repository: { id: repo.id, name: repo.name, owner: { login: BRAND.orgName } },
+    blocked_issue: { number: 10 },
+    blocking_issue: { number: 21 },
+  });
+  assert.equal(rm21Resp.status, 202);
+  await drainQueue();
+  assert.equal(lastGovCheck(headSha)?.conclusion, 'action_required');
+  assert.ok((fake.prs.get(repo.name)?.find((p) => p.number === 11)?.labels ?? []).includes(BRAND.labelAwaitingApproval));
+  assert.equal(fake.mergedShas.length, 0);
+
+  // 6. 重开阻塞单 #21 -> 重新阻断；若同时缺少/失败 auto-review，再次关闭 #21 后仍被 auto-review 阻断（保留其他门禁）。
+  fake.blockedBy.set(`${repo.name}#10`, [{ number: 21, state: 'open' }]);
+  fake.blocking.set(`${repo.name}#21`, [{ owner: BRAND.orgName, repo: repo.name, number: 10, state: 'open' }]);
+  const reopen21Resp = await postWebhook('issues', 'dep-reopen-21', {
+    action: 'reopened',
+    repository: { id: repo.id, name: repo.name, owner: { login: BRAND.orgName } },
+    issue: { number: 21 },
+  });
+  assert.equal(reopen21Resp.status, 202);
+  await drainQueue();
+  assert.equal(lastGovCheck(headSha)?.conclusion, 'failure');
+
+  fake.checkRuns.set(`${repo.name}@${headSha}`, [
+    {
+      name: BRAND.checkAutoReview,
+      status: 'completed',
+      conclusion: 'failure',
+      appId: REVIEWER_APP_ID,
+      completedAt: '2026-12-26T14:59:00Z',
+      outputSummary: '审查未通过',
+    },
+  ]);
+  fake.blockedBy.set(`${repo.name}#10`, [{ number: 21, state: 'closed' }]);
+  const close21Resp = await postWebhook('issues', 'dep-close-21', {
+    action: 'closed',
+    repository: { id: repo.id, name: repo.name, owner: { login: BRAND.orgName } },
+    issue: { number: 21 },
+  });
+  assert.equal(close21Resp.status, 202);
+  await drainQueue();
+  assert.equal(lastGovCheck(headSha)?.conclusion, 'failure');
+  assert.ok(lastGovCheck(headSha)?.outputSummary?.includes('auto-review-failed'));
+  assert.equal(lastGovCheck(draft.headSha), undefined);
+  assert.equal(fake.mergedShas.length, 0);
+});
+
+test('Issue 依赖变化（#59 AC-2）：跨仓阻塞关系重评、listBlocking 网关契约与入口非目标载荷零写入过滤', async () => {
+  // 1. 验证 createGitHubGateway.listBlocking 兼容 repository 对象、repository_url 回退、不可见条目保留、404 与 500。
+  const pem = await generateEphemeralPkcs8Pem();
+  const gwCreds: FourAppCredentials = {
+    admin: { appId: ADMIN_APP_ID, installationId: 1, privateKeyPem: pem },
+    writer: { appId: 103, installationId: 2, privateKeyPem: pem },
+    reviewer: { appId: REVIEWER_APP_ID, installationId: 3, privateKeyPem: pem },
+    merger: { appId: 104, installationId: 4, privateKeyPem: pem },
+  };
+  let nextStatus = 200;
+  let nextBody: unknown = [
+    { number: 10, state: 'open', repository: { name: 'yantai-b', owner: { login: BRAND.orgName } } },
+    { number: 11, state: 'open', repository_url: `https://api.github.com/repos/${BRAND.orgName}/yantai-c` },
+    { state: 'open' }, // 不可见条目必须保留在数组长度内以准确触发单页上限告警
+  ];
+  const gw = createGitHubGateway(gwCreds, {
+    fetchImpl: async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/access_tokens')) {
+        return new Response(JSON.stringify({ token: 'tok-admin' }), { status: 201 });
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/yantai-a/issues/1/dependencies/blocking`) {
+        assert.equal(url.searchParams.get('page'), '1');
+        assert.equal(url.searchParams.get('per_page'), '100');
+        return new Response(JSON.stringify(nextBody), { status: nextStatus });
+      }
+      return new Response('unexpected', { status: 500 });
+    },
+  });
+  const blockingRows = await gw.listBlocking!(BRAND.orgName, 'yantai-a', 1, 1, 100);
+  assert.deepEqual(blockingRows, [
+    { owner: BRAND.orgName, repo: 'yantai-b', number: 10, state: 'open', isPullRequest: false },
+    { owner: BRAND.orgName, repo: 'yantai-c', number: 11, state: 'open', isPullRequest: false },
+    { inaccessible: true },
+  ]);
+  nextStatus = 404;
+  nextBody = { message: 'Not Found' };
+  assert.deepEqual(await gw.listBlocking!(BRAND.orgName, 'yantai-a', 1, 1, 100), []);
+  nextStatus = 500;
+  await assert.rejects(() => gw.listBlocking!(BRAND.orgName, 'yantai-a', 1, 1, 100), /HTTP 500/);
+
+  // 2. 跨仓阻塞：yantai-a#1 阻塞 yantai-b#10，关闭 yantai-a#1 后重评并恢复 yantai-b#11；重开 yantai-a#1 后重新阻断。
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repoA = fake.ensureRepo('yantai-a', { id: 2201 });
+  const prB = await setupGovernedPrFixture(fake, 'yantai-b', 2202, { issueNo: 10, prNo: 11 });
+  fake.blockedBy.set('yantai-b#10', [{ number: 1, state: 'open' }]);
+  fake.blocking.set('yantai-a#1', [{ owner: BRAND.orgName, repo: 'yantai-b', number: 10, state: 'open' }]);
+
+  const queued: unknown[] = [];
+  const env = makeEnv(db, queued);
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now: () => '2026-12-26T15:10:00.000Z',
+  });
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+
+  // 先确认 PR B 处于阻断态。
+  assert.equal((await processPullRequest(ctx, 'yantai-b', 11)).action, 'blocked');
+
+  // 关闭阻塞单 yantai-a#1 -> 反查 yantai-b#10 -> yantai-b#11 转为 awaiting-human。
+  fake.blockedBy.set('yantai-b#10', [{ number: 1, state: 'closed' }]);
+  const closeOutcome = await handleQueueEvent(ctx, {
+    deliveryId: 'cross-close-1',
+    event: 'issues',
+    action: 'closed',
+    repository: repoA.name,
+    repositoryId: repoA.id,
+    issueNumber: 1,
+    receivedAt: '2026-12-26T15:10:00.000Z',
+  });
+  assert.equal(closeOutcome, 'dependency:reeval:yantai-b#11:awaiting-human');
+  const lastB = (fake.checkRuns.get(`yantai-b@${prB.headSha}`) ?? [])
+    .filter((r) => r.name === BRAND.checkGovernance)
+    .at(-1);
+  assert.equal(lastB?.conclusion, 'action_required');
+
+  // 重开阻塞单 yantai-a#1 -> yantai-b#11 重新阻断。
+  fake.blockedBy.set('yantai-b#10', [{ number: 1, state: 'open' }]);
+  const reopenOutcome = await handleQueueEvent(ctx, {
+    deliveryId: 'cross-reopen-1',
+    event: 'issues',
+    action: 'reopened',
+    repository: repoA.name,
+    repositoryId: repoA.id,
+    issueNumber: 1,
+    receivedAt: '2026-12-26T15:11:00.000Z',
+  });
+  assert.equal(reopenOutcome, 'dependency:reeval:yantai-b#11:blocked');
+
+  // 3. 入口过滤非目标载荷（PR 伪造、跨组织、仓库不匹配、缺失 issue number）零入队、零 D1 写入。
+  const ignoredPayloads = [
+    {
+      event: 'issues',
+      payload: {
+        action: 'closed',
+        repository: { id: repoA.id, name: repoA.name, owner: { login: BRAND.orgName } },
+        issue: { number: 5, pull_request: { url: 'https://api.github.com/pulls/5' } },
+      },
+    },
+    {
+      event: 'issues',
+      payload: {
+        action: 'closed',
+        repository: { id: repoA.id, name: repoA.name, owner: { login: 'OtherOrg' } },
+        issue: { number: 5 },
+      },
+    },
+    {
+      event: 'issue_dependencies',
+      payload: {
+        action: 'blocked_by_added',
+        repository: { id: repoA.id, name: repoA.name, owner: { login: BRAND.orgName } },
+        blocked_issue_repo: { name: 'yantai-other', owner: { login: BRAND.orgName } },
+        blocked_issue: { number: 10 },
+      },
+    },
+    {
+      event: 'issue_dependencies',
+      payload: {
+        action: 'blocked_by_removed',
+        repository: { id: repoA.id, name: repoA.name, owner: { login: BRAND.orgName } },
+        blocked_issue: { number: 0 },
+      },
+    },
+  ];
+  for (let i = 0; i < ignoredPayloads.length; i++) {
+    const item = ignoredPayloads[i];
+    const body = JSON.stringify(item.payload);
+    const sig = 'sha256=' + (await computeHmacSha256Hex(WEBHOOK_SECRET, new TextEncoder().encode(body)));
+    const resp = await worker.fetch(
+      new Request('https://cf.example/gov/governance/github', {
+        method: 'POST',
+        headers: {
+          'x-github-event': item.event,
+          'x-github-delivery': `dep-bad-${i}`,
+          'x-hub-signature-256': sig,
+        },
+        body,
+      }),
+      env
+    );
+    assert.equal(resp.status, 200);
+    assert.deepEqual(await resp.json(), { ok: true, ignored: true });
+  }
+  assert.equal(queued.length, 0);
+  assert.equal((raw.prepare('SELECT COUNT(*) AS cnt FROM deliveries').get() as { cnt: number }).cnt, 0);
+});
+
+test('Issue 依赖变化（#59 AC-2）：大规模查询边界、租约忙延后、真实 50 次 subrequest 预算与 */15 巡检兜底', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-scale', { id: 2301 });
+  await setupGovernedPrFixture(fake, repo.name, repo.id, { issueNo: 10, prNo: 11 });
+  await setupGovernedPrFixture(fake, repo.name, repo.id, { issueNo: 10, prNo: 12 });
+  const pr13 = await setupGovernedPrFixture(fake, repo.name, repo.id, { issueNo: 10, prNo: 13 });
+  fake.blockedBy.set(`${repo.name}#10`, [{ number: 99, state: 'open' }]);
+
+  const logs: string[] = [];
+  const env = makeEnv(db, []);
+  const now = () => '2026-12-26T15:20:00.000Z';
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: (_l, m) => logs.push(m),
+  });
+
+  // 1. 同一 Issue 关联 3 个开放 PR -> 受 PR 上限（2）约束仅重评前 2 个并记录脱敏日志，交由 */15 巡检兜底。
+  const envMsg = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'scale-3prs',
+    event: 'issue_dependencies',
+    action: 'blocked_by_added',
+    repository: repo.name,
+    repositoryId: repo.id,
+    issueNumber: 10,
+    receivedAt: now(),
+  });
+  let acked = 0;
+  await worker.queue({ messages: [{ body: envMsg, ack: () => { acked++; }, retry: () => {} }] }, env);
+  assert.equal(acked, 1);
+  assert.equal(DEPENDENCY_MAX_PR_REEVALS_PER_EVENT, 2);
+  assert.ok(logs.some((m) => m.includes('dependency_reeval_incomplete') && m.includes('pr-eval-limit') && m.includes('fallback=cron:*/15')));
+  assert.equal(
+    (fake.checkRuns.get(`${repo.name}@${pr13.headSha}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).length,
+    0
+  );
+
+  // */15 runPrSweepCron 兜底补扫被延后的 PR #13。
+  const sweepResults = await runPrSweepCron({ db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now });
+  assert.ok(sweepResults.includes(`${repo.name}#13:blocked`));
+
+  // 2. open PR 单页达到 100 条且首页无匹配 -> 绝不误报 dependency:no-pr，显式返回 deferred 与原因。
+  const hundredPrs: PullRequestDetail[] = Array.from({ length: DEPENDENCY_MAX_OPEN_PRS_PER_REPO }, (_, i) => ({
+    number: 100 + i,
+    state: 'open',
+    draft: false,
+    title: `feat(core): 无关变更 ${i}`,
+    body: 'Refs #500\n',
+    baseRef: 'main',
+    baseSha: 'a'.repeat(64),
+    headRef: `feat/u-${i}`,
+    headSha: sha256Hex(`u-${i}`),
+    authorLogin: 'janssenkm',
+    labels: [],
+  }));
+  const scaleGh: GitHubGateway = {
+    ...fake.gh,
+    listOpenPullRequests: async () => hundredPrs,
+  };
+  const pageLimitOutcome = await handleQueueEvent(
+    { db, gh: scaleGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now },
+    {
+      deliveryId: 'scale-100prs',
+      event: 'issue_dependencies',
+      action: 'blocked_by_added',
+      repository: repo.name,
+      repositoryId: repo.id,
+      issueNumber: 10,
+      receivedAt: now(),
+    }
+  );
+  assert.equal(pageLimitOutcome, 'dependency:deferred:deferred=0|reasons=open-prs-page-limit');
+
+  // 3. listBlocking 达 100 条且跨 >5 仓 -> 标记 blocking-limit-reached 与 target-repo-limit，最多仅扫描 5 仓。
+  const scannedRepos: string[] = [];
+  const manyBlocking = Array.from({ length: DEPENDENCY_MAX_BLOCKING_ISSUES }, (_, i) =>
+    i === 99
+      ? { inaccessible: true as const }
+      : { owner: BRAND.orgName, repo: `yantai-t${i % 8}`, number: 1, state: 'open' }
+  );
+  const fanoutGh: GitHubGateway = {
+    ...fake.gh,
+    listBlocking: async () => manyBlocking,
+    listOpenPullRequests: async (r) => {
+      scannedRepos.push(r);
+      return [];
+    },
+  };
+  const fanoutOutcome = await handleQueueEvent(
+    { db, gh: fanoutGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now },
+    {
+      deliveryId: 'scale-fanout',
+      event: 'issues',
+      action: 'closed',
+      repository: repo.name,
+      repositoryId: repo.id,
+      issueNumber: 10,
+      receivedAt: now(),
+    }
+  );
+  assert.equal(scannedRepos.length, DEPENDENCY_MAX_TARGET_REPOS);
+  assert.equal(scannedRepos[0], repo.name);
+  assert.ok(fanoutOutcome.includes('blocking-limit-reached'));
+  assert.ok(fanoutOutcome.includes('target-repo-limit'));
+
+  // 4. 目标仓租约忙 -> 不抛错、不误报完成，返回 deferred 与 lease-busy。
+  assert.equal(await acquireRepoLease(db, repo.name, 'other-holder', now()), true);
+  try {
+    const busyOutcome = await handleQueueEvent(
+      { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now },
+      {
+        deliveryId: 'scale-lease-busy',
+        event: 'issue_dependencies',
+        action: 'blocked_by_added',
+        repository: repo.name,
+        repositoryId: repo.id,
+        issueNumber: 10,
+        receivedAt: now(),
+      }
+    );
+    assert.ok(busyOutcome.startsWith('dependency:deferred:') && busyOutcome.includes('reasons=lease-busy'));
+  } finally {
+    await releaseRepoLease(db, repo.name, 'other-holder');
+  }
+
+  // 5. 真实 createGitHubGateway HTTP 子请求计数验证：2 个 awaiting-human PR 在单次事件中严格低于 50 次 subrequest 上限。
+  const budgetRepo = 'yantai-dep-budget';
+  const budgetSha1 = sha256Hex('budget-pr-1');
+  const budgetSha2 = sha256Hex('budget-pr-2');
+  const reviewDigest = 'c'.repeat(64);
+  const rulesetList = [
+    { ...desiredBaselineRuleset(), id: 1, source_type: 'Repository', source: `${BRAND.orgName}/${budgetRepo}` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), id: 2, source_type: 'Repository', source: `${BRAND.orgName}/${budgetRepo}` },
+  ];
+  let fetchCount = 0;
+  const budgetWorker = createGovernanceWorker({
+    now,
+    logger: (_l, m) => logs.push(m),
+    fetchImpl: async (input, init = {}) => {
+      fetchCount += 1;
+      const url = new URL(String(input));
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (url.pathname.endsWith('/access_tokens')) {
+        return new Response(JSON.stringify({ token: 'tok-budget' }), { status: 201 });
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}`) {
+        // 对齐真实 GitHub REST：GET /repos 不返回 object_format，触发 git/ref/heads/main 探测。
+        return new Response(
+          JSON.stringify({
+            id: 2401,
+            name: budgetRepo,
+            owner: { login: BRAND.orgName },
+            private: false,
+            fork: false,
+            archived: false,
+            default_branch: 'main',
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/git/ref/heads/main`) {
+        return new Response(JSON.stringify({ object: { sha: 'a'.repeat(64) } }), { status: 200 });
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/rulesets`) {
+        // 对齐真实 GitHub REST：列表接口仅返回摘要（不含 conditions/rules），触发逐条回读详情。
+        return new Response(JSON.stringify([{ id: 1 }, { id: 2 }]), { status: 200 });
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/rulesets/1`) {
+        return new Response(JSON.stringify(rulesetList[0]), { status: 200 });
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/rulesets/2`) {
+        return new Response(JSON.stringify(rulesetList[1]), { status: 200 });
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/pulls`) {
+        return new Response(
+          JSON.stringify([
+            {
+              number: 11,
+              state: 'open',
+              draft: false,
+              title: 'feat(core): 预算 PR 1',
+              body: 'Refs #10\n',
+              base: { ref: 'main', sha: 'a'.repeat(64) },
+              head: { ref: 'feat/11', sha: budgetSha1 },
+              user: { login: 'janssenkm' },
+              labels: [],
+            },
+            {
+              number: 12,
+              state: 'open',
+              draft: false,
+              title: 'feat(core): 预算 PR 2',
+              body: 'Refs #10\n',
+              base: { ref: 'main', sha: 'a'.repeat(64) },
+              head: { ref: 'feat/12', sha: budgetSha2 },
+              user: { login: 'janssenkm' },
+              labels: [],
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/pulls/11`) {
+        return new Response(
+          JSON.stringify({
+            number: 11,
+            state: 'open',
+            draft: false,
+            title: 'feat(core): 预算 PR 1',
+            body: 'Refs #10\n',
+            base: { ref: 'main', sha: 'a'.repeat(64) },
+            head: { ref: 'feat/11', sha: budgetSha1 },
+            user: { login: 'janssenkm' },
+            labels: [],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/pulls/11/files`) {
+        return new Response(JSON.stringify([{ filename: 'src/a.ts', status: 'modified' }]), { status: 200 });
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/pulls/11/commits`) {
+        return new Response(
+          JSON.stringify([
+            {
+              sha: budgetSha1,
+              commit: {
+                message: 'feat(core): 预算 PR 1',
+                author: { name: 'J', email: 'j@example.com' },
+                committer: { name: 'J', email: 'j@example.com' },
+                verification: { verified: true },
+              },
+              author: { login: 'janssenkm' },
+              committer: { login: 'janssenkm' },
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/issues/10`) {
+        return new Response(
+          JSON.stringify({
+            number: 10,
+            state: 'open',
+            title: '预算任务',
+            body: '正文。',
+            type: { name: 'Task' },
+            labels: [{ name: 'governance' }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/issues/10/dependencies/blocked_by`) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/commits/${budgetSha1}/check-runs`) {
+        return new Response(
+          JSON.stringify({
+            check_runs: [
+              {
+                name: BRAND.checkAutoReview,
+                status: 'completed',
+                conclusion: 'success',
+                app: { id: REVIEWER_APP_ID },
+                completed_at: '2026-12-26T15:00:00Z',
+                output: { summary: formatAutoReviewDigestMarker(reviewDigest) },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/issues/11/comments`) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (method === 'POST' && url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/check-runs`) {
+        return new Response(JSON.stringify({ id: 1 }), { status: 201 });
+      }
+      if (method === 'POST' && url.pathname === `/repos/${BRAND.orgName}/${budgetRepo}/issues/11/labels`) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response(`unexpected ${method} ${url.pathname}`, { status: 500 });
+    },
+  });
+  const budgetPem = await generateEphemeralPkcs8Pem();
+  const budgetEnv: WorkerEnv = {
+    ...env,
+    ADMIN_APP_ID: String(ADMIN_APP_ID),
+    REVIEWER_APP_ID: String(REVIEWER_APP_ID),
+    ADMIN_KEY: budgetPem,
+    WRITER_KEY: budgetPem,
+    REVIEWER_KEY: budgetPem,
+    MERGER_KEY: budgetPem,
+  };
+  const budgetMsg = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'scale-real-budget',
+    event: 'issue_dependencies',
+    action: 'blocked_by_removed',
+    repository: budgetRepo,
+    repositoryId: 2401,
+    issueNumber: 10,
+    receivedAt: now(),
+  });
+  let budgetAcked = 0;
+  await budgetWorker.queue({ messages: [{ body: budgetMsg, ack: () => { budgetAcked++; }, retry: () => {} }] }, budgetEnv);
+  assert.equal(budgetAcked, 1, `logs=${logs.join(' | ')}`);
+  assert.ok(
+    fetchCount <= DEPENDENCY_EVENT_SUBREQUEST_BUDGET && fetchCount < 50,
+    `单次依赖事件实际 HTTP 子请求数应 <= ${DEPENDENCY_EVENT_SUBREQUEST_BUDGET} 且 < 50，实际为 ${fetchCount}`
+  );
+  assert.ok(
+    logs.some((m) => m.includes('scale-real-budget') && m.includes('subrequest-budget') && m.includes('fallback=cron:*/15'))
   );
 });

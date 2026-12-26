@@ -9,7 +9,7 @@
 
 | App 名称（Slug） | App ID | Installation ID | 最小权限 | Webhook 订阅 |
 | --- | --- | --- | --- | --- |
-| `Yantai Admin`（`yantai-admin`） | `6390628` | `197308740` | 写：`administration`、`checks`、`issues`、`pull_requests`；读：`contents`、`members`、`metadata` | `check_run`、`issue_comment`、`pull_request`、`repository`（入口已对 `issues`、`issue_dependencies` 等非白名单事件硬过滤零写入；建议同步在 GitHub App 设置页取消勾选） |
+| `Yantai Admin`（`yantai-admin`） | `6390628` | `197308740` | 写：`administration`、`checks`、`issues`、`pull_requests`；读：`contents`、`members`、`metadata` | `check_run`、`issues`、`issue_comment`、`issue_dependencies`、`pull_request`、`repository`（现网已全部订阅，与 Worker 入口精确动作白名单一致） |
 | `Yantai Writer`（`yantai-writer`） | `6390664` | `197309576` | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
 | `Yantai Reviewer`（`yantai-reviewer`） | `6390669` | `197309869` | 写：`checks`、`pull_requests`；读：`contents`、`issues`、`metadata` | 关闭 |
 | `Yantai Merger`（`yantai-merger`） | `6390679` | `197310196` | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
@@ -92,6 +92,15 @@ gh pr comment <pr号> -R YantaiApp/<repo> --body "/yantai revoke"
 ```
 
 在任何开放的普通 Issue 评论 `/yantai sync`（须活跃组织管理员身份）可手动触发一次配置同步核验。
+
+### 5.1 Issue 依赖变化触发范围、巡检兜底与 `/yantai sync` 分工
+
+- **现网订阅与入口白名单一致**：`yantai-admin`（App ID `6390628`）现网已订阅 `check_run`、`issues`、`issue_comment`、`issue_dependencies`、`pull_request`、`repository`，无需调整 GitHub App 设置。Worker 入口 `ALLOWED_WEBHOOK_ACTIONS` 精确放行：
+  - `issue_dependencies`：`blocked_by_added`、`blocked_by_removed`（因 `yantai-admin` 全仓安装于 `YantaiApp`，每条本仓/跨仓依赖边都会在被阻塞单所属仓投递 `blocked_by_*`，故忽略镜像事件 `blocking_added` / `blocking_removed` 以消除重复投递与租约争用）；
+  - `issues`：`closed`、`reopened`（阻塞单关闭或重开不会触发 `issue_dependencies`；过滤 PR 载荷及 `edited`、`labeled` 等其余动作以控制噪音）。
+- **重评范围与门禁保持**：收到上述事件后，仅对关联的开放**非草稿** PR 调用 `processPullRequest` 重评，完整保留草稿忽略、`headSha` 提交绑定、`yantai/auto-review` 与其他客观门禁、单调撤销校验及 D1 熔断开关。`issues:closed` / `issues:reopened` 会经 `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocking` 有界反查本仓及跨仓被阻塞 Issue；跨第三仓直接以 `Refs YantaiApp/<other>#<N>` 引用该 Issue 的 PR 由 `*/15 * * * *` 巡检兜底。
+- **有界预算与巡检兜底**：为严守 Cloudflare Workers Free Tier 单次调用 50 次 subrequest 上限，单次依赖变化事件限制 `blocking` 单页 100 条、目标仓库最多 5 个、每仓开放 PR 单页 100 条、单次事件最多重评 2 个 PR、子请求预算 48 次（预留 30 次给下一次完整 PR 重评/合并）。命中任意上限或目标仓租约忙时停止扩展并返回 `dependency:partial` / `dependency:deferred`（绝不误报为完成），输出脱敏日志（`dependency_reeval_incomplete ... fallback=cron:*/15`）并交由 `*/15 * * * *` `runPrSweepCron` 巡检兜底。
+- **与 `/yantai sync` 的分工**：`issue_dependencies` 与 `issues` 事件仅重评开放 PR 的 `yantai/governance` 检查状态与 `awaiting-approval` 标签，严禁修改仓库设置、受管文件、规则集或扩展标签；受控扩展标签（`.github/gov-ext/labels.json`、`.github/gov-ext/issue-types.json`）、安全/Actions 策略、规则集修复及 `M0.x` 补丁同步继续仅由活跃组织管理员触发 `/yantai sync` 处理。
 
 ## 6. 故障排查与漂移恢复
 

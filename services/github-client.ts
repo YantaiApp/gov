@@ -56,6 +56,15 @@ export type ClosedIssueSummary = Readonly<{
   milestone: Readonly<{ number: number; title: string; state: string }> | null;
 }>;
 
+export type BlockingIssueRef = Readonly<{
+  owner?: string;
+  repo?: string;
+  number?: number;
+  state?: string | null;
+  isPullRequest?: boolean;
+  inaccessible?: boolean;
+}>;
+
 export type PullRequestDetail = PullRequestSnapshot &
   Readonly<{
     headRef: string;
@@ -122,6 +131,13 @@ export type GitHubGateway = Readonly<{
     page: number,
     perPage: number
   ) => Promise<readonly BlockerEntry[]>;
+  listBlocking?: (
+    owner: string,
+    repo: string,
+    issueNumber: number,
+    page: number,
+    perPage: number
+  ) => Promise<readonly BlockingIssueRef[]>;
   getFileContent: (owner: string, repo: string, path: string, ref: string) => Promise<string | null>;
   listCheckRuns: (repo: string, headSha: string) => Promise<readonly CheckRunSnapshot[]>;
   publishCheckRun: (
@@ -262,6 +278,29 @@ async function readGitHubErrorMessage(res: Response): Promise<string> {
   } catch {
     return '';
   }
+}
+
+function parseIssueRepoRef(raw: Record<string, unknown>): { owner: string; repo: string } | null {
+  const repoObj = raw.repository as Record<string, unknown> | undefined;
+  if (repoObj && typeof repoObj === 'object') {
+    const name = typeof repoObj.name === 'string' ? repoObj.name.trim() : '';
+    const ownerObj = repoObj.owner as Record<string, unknown> | undefined;
+    const owner = typeof ownerObj?.login === 'string' ? ownerObj.login.trim() : '';
+    if (owner && name) return { owner, repo: name };
+    if (typeof repoObj.full_name === 'string') {
+      const parts = repoObj.full_name.split('/');
+      if (parts.length === 2 && parts[0].trim() && parts[1].trim()) {
+        return { owner: parts[0].trim(), repo: parts[1].trim() };
+      }
+    }
+  }
+  if (typeof raw.repository_url === 'string') {
+    const match = /\/repos\/([^/]+)\/([^/?#]+)$/.exec(raw.repository_url.trim());
+    if (match && match[1] && match[2]) {
+      return { owner: decodeURIComponent(match[1]), repo: decodeURIComponent(match[2]) };
+    }
+  }
+  return null;
 }
 
 function mapRepo(raw: Record<string, unknown>): RepoDetails {
@@ -962,6 +1001,32 @@ export function createGitHubGateway(
         state: typeof b.state === 'string' ? b.state : null,
         inaccessible: b.state === undefined && b.number === undefined,
       }));
+    },
+    listBlocking: async (owner, repo, issueNumber, page, perPage) => {
+      const rows = await request<Array<Record<string, unknown>> | null>(
+        'admin',
+        repo,
+        `/repos/${owner}/${repo}/issues/${issueNumber}/dependencies/blocking?page=${page}&per_page=${perPage}`,
+        { allow404: true }
+      );
+      if (!rows) return [];
+      return rows.map((item) => {
+        const num =
+          typeof item.number === 'number' && Number.isSafeInteger(item.number) && item.number > 0
+            ? item.number
+            : null;
+        const repoRef = parseIssueRepoRef(item);
+        if (!num || !repoRef) {
+          return { inaccessible: true };
+        }
+        return {
+          owner: repoRef.owner,
+          repo: repoRef.repo,
+          number: num,
+          state: typeof item.state === 'string' ? item.state : null,
+          isPullRequest: Boolean(item.pull_request),
+        };
+      });
     },
     getFileContent: async (owner, repo, path, ref) => {
       const raw = await request<Record<string, unknown> | null>(

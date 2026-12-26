@@ -31,6 +31,7 @@ import {
   evaluateGovernance,
   formatCheckRunActionId,
   parseApprovalComment,
+  parsePrIssueReferences,
   type ButtonApprovalInput,
   type GovernanceEvaluation,
   type ReviewSubmissionPayload,
@@ -55,6 +56,7 @@ export type OrchestratorContext = Readonly<{
   reviewerAppId: number;
   hookFiles?: Readonly<Record<string, string>>;
   now?: () => string;
+  getSubrequestCount?: () => number;
 }>;
 
 export type OnboardingResult = Readonly<{
@@ -107,9 +109,17 @@ export type SubmitReviewResult =
 const AWAITING_APPROVAL_LABEL = BRAND.labelAwaitingApproval;
 const SYNC_CMD_RE = /^\/yantai\s+sync$/;
 const M0_PATCH_RE = /^M0\.(\d+)\b/;
+const LEASE_BUSY_REASON = '仓库当前正由其他任务持有租约';
 // 单轮 /yantai sync 标签写入预算：为鉴权、安全/Actions 对齐、Ruleset 详情/更新、文件读取与回读预留安全余量，避免触及 50 次 subrequest 上限。
 const CONSUMER_SYNC_LABEL_MAX_WRITES = 6;
 const GOV_SYNC_LABEL_MAX_WRITES = 20;
+// 单次依赖变化事件的有界查询与重评预算：超出安全边界时停止扩展并记录脱敏日志，交由 */15 * * * * PR 巡检兜底。
+export const DEPENDENCY_MAX_BLOCKING_ISSUES = 100;
+export const DEPENDENCY_MAX_TARGET_REPOS = 5;
+export const DEPENDENCY_MAX_OPEN_PRS_PER_REPO = 100;
+export const DEPENDENCY_MAX_PR_REEVALS_PER_EVENT = 2;
+export const DEPENDENCY_EVENT_SUBREQUEST_BUDGET = 48;
+export const DEPENDENCY_PR_REEVAL_RESERVE = 30;
 
 function summarizeConfigReconcile(labelRes: ReconcileLabelsResult): {
   configReconciled: boolean;
@@ -692,7 +702,7 @@ export async function processPullRequest(
     if (options?.retryOnLeaseBusy) {
       throw new Error(`仓库 ${repo.name} 正由其他任务持有租约，等待队列重试`);
     }
-    return { action: 'skipped', reason: '仓库当前正由其他任务持有租约' };
+    return { action: 'skipped', reason: LEASE_BUSY_REASON };
   }
 
   try {
@@ -861,6 +871,158 @@ async function processPullRequestLocked(
   return { action: 'merged', evaluation, mergeSha };
 }
 
+function estimatePrSubrequests(action: PrProcessResult['action']): number {
+  if (action === 'blocked') return 14;
+  if (action === 'awaiting-human') return 24;
+  if (action === 'merged' || action === 'merge-disabled') return 30;
+  return 3;
+}
+
+async function handleDependencyChangeEvent(
+  ctx: OrchestratorContext,
+  payload: QueueEventPayload
+): Promise<string> {
+  if (
+    typeof payload.issueNumber !== 'number' ||
+    !Number.isSafeInteger(payload.issueNumber) ||
+    payload.issueNumber <= 0
+  ) {
+    return 'dependency:ignored';
+  }
+
+  const eventRepo = await ctx.gh.getRepo(payload.repository);
+  if (payload.repositoryId > 0 && payload.repositoryId !== eventRepo.id) {
+    return 'dependency:ignored';
+  }
+  const check = isCompliantPublicRepo(eventRepo, true);
+  if (!check.ok) {
+    return 'dependency:skipped';
+  }
+
+  const reasons: string[] = [];
+  const addReason = (reason: string) => {
+    if (!reasons.includes(reason)) reasons.push(reason);
+  };
+
+  const targets = new Map<string, { repo: string; issueKeys: Set<string> }>();
+  const addTarget = (repoName: string, issueNum: number) => {
+    const repoKey = repoName.toLowerCase();
+    let entry = targets.get(repoKey);
+    if (!entry) {
+      entry = { repo: repoName, issueKeys: new Set<string>() };
+      targets.set(repoKey, entry);
+    }
+    entry.issueKeys.add(`${repoKey}#${issueNum}`);
+  };
+  addTarget(eventRepo.name, payload.issueNumber);
+
+  // 阻塞单关闭或重开时，通过原生 dependencies/blocking 反查本仓及跨仓被阻塞的 Issue（有界单页）。
+  if (payload.event === 'issues' && ctx.gh.listBlocking) {
+    const blocking = await ctx.gh.listBlocking(
+      BRAND.orgName,
+      eventRepo.name,
+      payload.issueNumber,
+      1,
+      DEPENDENCY_MAX_BLOCKING_ISSUES
+    );
+    if (blocking.length >= DEPENDENCY_MAX_BLOCKING_ISSUES) {
+      addReason('blocking-limit-reached');
+    }
+    for (const item of blocking) {
+      if (item.inaccessible || item.isPullRequest || !item.owner || !item.repo || !item.number) {
+        continue;
+      }
+      if (item.owner.toLowerCase() !== BRAND.orgName.toLowerCase()) continue;
+      if (!Number.isSafeInteger(item.number) || item.number <= 0) continue;
+      if (!validateRepoName(item.repo).ok) continue;
+      addTarget(item.repo, item.number);
+    }
+  }
+
+  const eventRepoKey = eventRepo.name.toLowerCase();
+  const orderedRepoKeys = [...targets.keys()].sort((a, b) => {
+    if (a === eventRepoKey) return -1;
+    if (b === eventRepoKey) return 1;
+    return a.localeCompare(b);
+  });
+  if (orderedRepoKeys.length > DEPENDENCY_MAX_TARGET_REPOS) {
+    addReason('target-repo-limit');
+  }
+  const selectedRepoKeys = orderedRepoKeys.slice(0, DEPENDENCY_MAX_TARGET_REPOS);
+
+  let estimatedSubrequests = 3 + (payload.event === 'issues' ? 1 : 0);
+  const remainingBudget = (): number =>
+    DEPENDENCY_EVENT_SUBREQUEST_BUDGET - (ctx.getSubrequestCount ? ctx.getSubrequestCount() : estimatedSubrequests);
+
+  const evaluated: string[] = [];
+  let deferred = 0;
+
+  for (let repoIdx = 0; repoIdx < selectedRepoKeys.length; repoIdx++) {
+    if (evaluated.length >= DEPENDENCY_MAX_PR_REEVALS_PER_EVENT) {
+      addReason('pr-eval-limit');
+      deferred += selectedRepoKeys.length - repoIdx;
+      break;
+    }
+    if (remainingBudget() < DEPENDENCY_PR_REEVAL_RESERVE + 2) {
+      addReason('subrequest-budget');
+      deferred += selectedRepoKeys.length - repoIdx;
+      break;
+    }
+
+    const target = targets.get(selectedRepoKeys[repoIdx])!;
+    const openPrs = await ctx.gh.listOpenPullRequests(target.repo);
+    estimatedSubrequests += selectedRepoKeys[repoIdx] === eventRepoKey ? 1 : 2;
+    if (openPrs.length >= DEPENDENCY_MAX_OPEN_PRS_PER_REPO) {
+      addReason('open-prs-page-limit');
+    }
+
+    const matchedPrs = openPrs
+      .filter((pr) => {
+        if (pr.state !== 'open' || pr.draft) return false;
+        const parsed = parsePrIssueReferences(pr.title, pr.body, BRAND.orgName, target.repo);
+        if (!parsed.ok || !parsed.primary) return false;
+        if (parsed.primary.owner.toLowerCase() !== BRAND.orgName.toLowerCase()) return false;
+        return target.issueKeys.has(`${parsed.primary.repo.toLowerCase()}#${parsed.primary.number}`);
+      })
+      .sort((a, b) => a.number - b.number);
+
+    for (const pr of matchedPrs) {
+      if (evaluated.length >= DEPENDENCY_MAX_PR_REEVALS_PER_EVENT) {
+        addReason('pr-eval-limit');
+        deferred += 1;
+        continue;
+      }
+      if (remainingBudget() < DEPENDENCY_PR_REEVAL_RESERVE) {
+        addReason('subrequest-budget');
+        deferred += 1;
+        continue;
+      }
+      const res = await processPullRequest(ctx, target.repo, pr.number, undefined, {
+        leaseHolder: `dependency:${payload.deliveryId}`,
+        retryOnLeaseBusy: false,
+      });
+      estimatedSubrequests += estimatePrSubrequests(res.action);
+      if (res.action === 'skipped' && res.reason === LEASE_BUSY_REASON) {
+        addReason('lease-busy');
+        deferred += 1;
+        continue;
+      }
+      evaluated.push(`${target.repo}#${pr.number}:${res.action}`);
+    }
+  }
+
+  if (reasons.length > 0) {
+    if (evaluated.length > 0) {
+      return `dependency:partial:${evaluated.join(',')}|deferred=${deferred}|reasons=${reasons.join(',')}`;
+    }
+    return `dependency:deferred:deferred=${deferred}|reasons=${reasons.join(',')}`;
+  }
+  if (evaluated.length === 0) {
+    return 'dependency:no-pr';
+  }
+  return `dependency:reeval:${evaluated.join(',')}`;
+}
+
 export async function handleQueueEvent(
   ctx: OrchestratorContext,
   payload: QueueEventPayload
@@ -879,6 +1041,14 @@ export async function handleQueueEvent(
       return `pr:${res.action}`;
     }
     return 'pr:ignored';
+  }
+
+  if (
+    (payload.event === 'issue_dependencies' &&
+      (payload.action === 'blocked_by_added' || payload.action === 'blocked_by_removed')) ||
+    (payload.event === 'issues' && (payload.action === 'closed' || payload.action === 'reopened'))
+  ) {
+    return handleDependencyChangeEvent(ctx, payload);
   }
 
   if (payload.event === 'issue_comment' && payload.action === 'created' && payload.commentAuthor && payload.commentBody) {
