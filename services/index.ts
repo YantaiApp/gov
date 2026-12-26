@@ -30,7 +30,15 @@ import {
 } from './db.ts';
 import { createGitHubGateway, type FourAppCredentials, type GitHubGateway } from './github-client.ts';
 import { DEFAULT_HOOK_FILES } from './hook-bundle.ts';
-import { handleQueueEvent, runDriftAuditCron, runPrSweepCron, submitExternalReview, type OrchestratorContext } from './orchestrator.ts';
+import {
+  SubrequestBudgetExceededError,
+  WORKER_SUBREQUEST_HARD_LIMIT,
+  handleQueueEvent,
+  runDriftAuditCron,
+  runPrSweepCron,
+  submitExternalReview,
+  type OrchestratorContext,
+} from './orchestrator.ts';
 import {
   MAX_REVIEW_BODY_BYTES,
   MAX_WEBHOOK_BODY_BYTES,
@@ -92,6 +100,7 @@ export type WorkerDeps = Readonly<{
   hookFiles?: Readonly<Record<string, string>>;
   now?: () => string;
   logger?: (level: 'info' | 'error', message: string) => void;
+  subrequestHardLimit?: number;
 }>;
 
 function loadCredentials(env: WorkerEnv): FourAppCredentials {
@@ -563,13 +572,20 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
   const log = deps.logger ?? ((level, msg) => console[level](msg));
 
   function buildOrchestratorCtx(env: WorkerEnv) {
+    const hardLimit = deps.subrequestHardLimit ?? WORKER_SUBREQUEST_HARD_LIMIT;
     let subrequestCount = 0;
+    let activeHardLimit: number | null = null;
     const baseFetch = deps.fetchImpl ?? globalThis.fetch;
     const countingFetch: typeof fetch = (input, init) => {
+      // 硬熔断：仅对启用预算守卫的依赖事件与 */15 定时巡检生效，在发起超限 fetch 前抛错避开平台 50 次硬杀线。
+      if (activeHardLimit !== null && subrequestCount >= activeHardLimit) {
+        throw new SubrequestBudgetExceededError(subrequestCount, activeHardLimit);
+      }
       subrequestCount += 1;
       return baseFetch(input, init);
     };
     const credentials = loadCredentials(env);
+    const secrets = collectSecrets(env);
     const gh = deps.ghFactory
       ? deps.ghFactory(credentials)
       : createGitHubGateway(credentials, { fetchImpl: countingFetch });
@@ -582,10 +598,14 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         hookFiles: deps.hookFiles ?? DEFAULT_HOOK_FILES,
         now,
         ...(deps.ghFactory ? {} : { getSubrequestCount: () => subrequestCount }),
+        subrequestHardLimit: hardLimit,
+        logger: (level: 'info' | 'error', message: string) => log(level, redactLogText(message, secrets)),
       },
-      resetSubrequestCount: () => {
+      resetSubrequestCount: (limit: number | null = null) => {
         subrequestCount = 0;
+        activeHardLimit = limit;
       },
+      hardLimit,
     };
   }
 
@@ -800,10 +820,10 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
 
     async queue(batch: QueueBatchLike, env: WorkerEnv): Promise<void> {
       const secrets = collectSecrets(env);
-      const { ctx, resetSubrequestCount } = buildOrchestratorCtx(env);
+      const { ctx, resetSubrequestCount, hardLimit } = buildOrchestratorCtx(env);
 
       for (const message of batch.messages) {
-        resetSubrequestCount();
+        resetSubrequestCount(null);
         const verified = await verifyQueueEnvelope(env.QUEUE_SECRET, message.body);
         if (!verified) {
           // 篡改或未签名消息直接拒绝丢弃，零写入。
@@ -833,6 +853,9 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         }
 
         try {
+          if (verified.event === 'issue_dependencies' || verified.event === 'issues') {
+            resetSubrequestCount(hardLimit);
+          }
           const outcome = await handleQueueEvent(ctx, verified);
           if (outcome.startsWith('dependency:partial:') || outcome.startsWith('dependency:deferred:')) {
             log(
@@ -883,10 +906,11 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         return;
       }
 
-      const { ctx } = buildOrchestratorCtx(env);
+      const { ctx, resetSubrequestCount, hardLimit } = buildOrchestratorCtx(env);
       try {
         const driftCron = env.DRIFT_AUDIT_CRON?.trim() || '0 */6 * * *';
         if (controller.cron === driftCron) {
+          resetSubrequestCount(null);
           const alerts = await runDriftAuditCron(ctx);
           const cutoffIso = new Date(Date.parse(now()) - 30 * 24 * 60 * 60 * 1000).toISOString();
           const pruned = await pruneExpiredDeliveries(env.DB, cutoffIso);
@@ -895,6 +919,8 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
             `[yantai-worker] 配置漂移巡检完成：${alerts.join(', ') || '无漂移'}；清理过期投递 ${pruned} 条`
           );
         } else {
+          // 投递补偿与 PR 补扫共享同一次 */15 * * * * 调用的 46 次硬预算，期间不重置计数。
+          resetSubrequestCount(hardLimit);
           const comp = await runDeliveryCompensationCron(ctx, env, { now, logger: log, secrets });
           log(
             'info',

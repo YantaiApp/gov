@@ -1712,3 +1712,84 @@ export async function setAutomationControl(
       .bind(input.controlKey, previousEnabled, nextEnabled, input.changedAt, input.changedBy, input.reason),
   ]);
 }
+
+export type SweepCursor = Readonly<{
+  cursorKey: string;
+  repoPage: number;
+  repoName: string | null;
+  prPage: number;
+  lastPrNumber: number | null;
+  updatedAt: string;
+}>;
+
+export async function getSweepCursor(db: D1Like, cursorKey: string): Promise<SweepCursor | null> {
+  const row = await db
+    .prepare(
+      `SELECT cursor_key, repo_page, repo_name, pr_page, last_pr_number, updated_at
+       FROM sweep_cursors WHERE cursor_key = ?`
+    )
+    .bind(cursorKey)
+    .first<{
+      cursor_key: string;
+      repo_page: number;
+      repo_name: string | null;
+      pr_page: number;
+      last_pr_number: number | null;
+      updated_at: string;
+    }>();
+  if (!row) return null;
+  const repoPage = Number.isSafeInteger(row.repo_page) && row.repo_page >= 1 ? row.repo_page : 1;
+  const prPage = Number.isSafeInteger(row.pr_page) && row.pr_page >= 1 ? row.pr_page : 1;
+  const lastPrNumber =
+    typeof row.last_pr_number === 'number' && Number.isSafeInteger(row.last_pr_number) && row.last_pr_number > 0
+      ? row.last_pr_number
+      : null;
+  return {
+    cursorKey: row.cursor_key,
+    repoPage,
+    repoName: typeof row.repo_name === 'string' && row.repo_name.length > 0 ? row.repo_name : null,
+    prPage,
+    lastPrNumber,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function upsertSweepCursor(
+  db: D1Like,
+  input: SweepCursor
+): Promise<void> {
+  const repoPage = Number.isSafeInteger(input.repoPage) && input.repoPage >= 1 ? input.repoPage : 1;
+  const prPage = Number.isSafeInteger(input.prPage) && input.prPage >= 1 ? input.prPage : 1;
+  const lastPrNumber =
+    typeof input.lastPrNumber === 'number' && Number.isSafeInteger(input.lastPrNumber) && input.lastPrNumber > 0
+      ? input.lastPrNumber
+      : null;
+  await db
+    .prepare(
+      `INSERT INTO sweep_cursors (cursor_key, repo_page, repo_name, pr_page, last_pr_number, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(cursor_key) DO UPDATE SET
+         repo_page = excluded.repo_page,
+         repo_name = excluded.repo_name,
+         pr_page = excluded.pr_page,
+         last_pr_number = excluded.last_pr_number,
+         updated_at = excluded.updated_at`
+    )
+    .bind(input.cursorKey, repoPage, input.repoName, prPage, lastPrNumber, input.updatedAt)
+    .run();
+}
+
+export async function resetSweepCursor(
+  db: D1Like,
+  cursorKey: string,
+  updatedAt: string
+): Promise<void> {
+  await upsertSweepCursor(db, {
+    cursorKey,
+    repoPage: 1,
+    repoName: null,
+    prPage: 1,
+    lastPrNumber: null,
+    updatedAt,
+  });
+}

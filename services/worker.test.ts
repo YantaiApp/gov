@@ -30,6 +30,7 @@ import {
   acquireRepoLease,
   completeDeliveryProcessing,
   getLatestRevocationAt,
+  getSweepCursor,
   isAutomationEnabled,
   markManualDeliveriesAlerted,
   markOutboxEnqueueFailed,
@@ -39,6 +40,7 @@ import {
   recordRevocation,
   releaseRepoLease,
   setAutomationControl,
+  upsertSweepCursor,
   type D1Like,
   type D1PreparedStatementLike,
 } from './db.ts';
@@ -67,6 +69,8 @@ import {
   DEPENDENCY_MAX_OPEN_PRS_PER_REPO,
   DEPENDENCY_MAX_PR_REEVALS_PER_EVENT,
   DEPENDENCY_MAX_TARGET_REPOS,
+  SubrequestBudgetExceededError,
+  WORKER_SUBREQUEST_HARD_LIMIT,
   handleQueueEvent,
   processPullRequest,
   runConsumerPatchSync,
@@ -4973,7 +4977,8 @@ test('Issue 依赖变化（#59 AC-2）：大规模查询边界、租约忙延后
     logger: (_l, m) => logs.push(m),
   });
 
-  // 1. 同一 Issue 关联 3 个开放 PR -> 受 PR 上限（2）约束仅重评前 2 个并记录脱敏日志，交由 */15 巡检兜底。
+  // 1. 同一 Issue 关联 3 个开放 PR：
+  //    a) 无真实计数器时按保守预估 + 46 次硬上限在 PR #11 后因 subrequest-budget 延后 #12/#13 并记录脱敏日志。
   const envMsg = await signQueueEnvelope(QUEUE_SECRET, {
     deliveryId: 'scale-3prs',
     event: 'issue_dependencies',
@@ -4987,7 +4992,36 @@ test('Issue 依赖变化（#59 AC-2）：大规模查询边界、租约忙延后
   await worker.queue({ messages: [{ body: envMsg, ack: () => { acked++; }, retry: () => {} }] }, env);
   assert.equal(acked, 1);
   assert.equal(DEPENDENCY_MAX_PR_REEVALS_PER_EVENT, 2);
-  assert.ok(logs.some((m) => m.includes('dependency_reeval_incomplete') && m.includes('pr-eval-limit') && m.includes('fallback=cron:*/15')));
+  assert.ok(logs.some((m) => m.includes('dependency_reeval_incomplete') && m.includes('subrequest-budget') && m.includes('fallback=cron:*/15')));
+  assert.equal(
+    (fake.checkRuns.get(`${repo.name}@${pr13.headSha}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).length,
+    0
+  );
+
+  //    b) 预算充足时仍受单次事件最多重评 2 个 PR（pr-eval-limit）硬边界约束，#13 延后。
+  const prLimitOutcome = await handleQueueEvent(
+    {
+      db,
+      gh: fake.gh,
+      adminAppId: ADMIN_APP_ID,
+      reviewerAppId: REVIEWER_APP_ID,
+      now,
+      getSubrequestCount: () => 0,
+    },
+    {
+      deliveryId: 'scale-pr-limit',
+      event: 'issue_dependencies',
+      action: 'blocked_by_added',
+      repository: repo.name,
+      repositoryId: repo.id,
+      issueNumber: 10,
+      receivedAt: now(),
+    }
+  );
+  assert.equal(
+    prLimitOutcome,
+    `dependency:partial:${repo.name}#11:blocked,${repo.name}#12:blocked|deferred=1|reasons=pr-eval-limit`
+  );
   assert.equal(
     (fake.checkRuns.get(`${repo.name}@${pr13.headSha}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).length,
     0
@@ -5268,5 +5302,289 @@ test('Issue 依赖变化（#59 AC-2）：大规模查询边界、租约忙延后
   );
   assert.ok(
     logs.some((m) => m.includes('scale-real-budget') && m.includes('subrequest-budget') && m.includes('fallback=cron:*/15'))
+  );
+});
+
+test('PR 巡检续跑游标与硬预算熔断（#59 复审）：跨页可达、半途中止续跑、单 PR 满预算跳过、删仓/空页复位与 fetch 46 次硬拦截', async () => {
+  // 1. 验证 createGitHubGateway.listOrgRepos / listOpenPullRequests 支持分页与 sort=created&direction=asc。
+  const pem = await generateEphemeralPkcs8Pem();
+  const gwCreds: FourAppCredentials = {
+    admin: { appId: ADMIN_APP_ID, installationId: 1, privateKeyPem: pem },
+    writer: { appId: 103, installationId: 2, privateKeyPem: pem },
+    reviewer: { appId: REVIEWER_APP_ID, installationId: 3, privateKeyPem: pem },
+    merger: { appId: 104, installationId: 4, privateKeyPem: pem },
+  };
+  const seenUrls: string[] = [];
+  const pageGw = createGitHubGateway(gwCreds, {
+    fetchImpl: async (input) => {
+      const url = new URL(String(input));
+      seenUrls.push(url.pathname + url.search);
+      if (url.pathname.endsWith('/access_tokens')) {
+        return new Response(JSON.stringify({ token: 'tok-page' }), { status: 201 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    },
+  });
+  await pageGw.listOrgRepos(2, 100);
+  await pageGw.listOpenPullRequests('yantai-p2', 2, 100);
+  assert.ok(seenUrls.some((u) => u === `/orgs/${BRAND.orgName}/repos?per_page=100&page=2`));
+  assert.ok(
+    seenUrls.some(
+      (u) => u === `/repos/${BRAND.orgName}/yantai-p2/pulls?state=open&sort=created&direction=asc&per_page=100&page=2`
+    )
+  );
+
+  // 2. 目标 PR 位于第 2 页（第 1 页满 100 条草稿），runPrSweepCron 跨页到达并处理，完成后归零游标。
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-page2', { id: 3101 });
+  const targetPr = await setupGovernedPrFixture(fake, repo.name, repo.id, { issueNo: 10, prNo: 101 });
+  fake.blockedBy.set(`${repo.name}#10`, [{ number: 50, state: 'open' }]);
+  const page1Drafts: PullRequestDetail[] = Array.from({ length: 100 }, (_, i) => ({
+    number: i + 1,
+    state: 'open',
+    draft: true,
+    title: `feat(core): 草稿 ${i + 1}`,
+    body: 'Refs #10\n',
+    baseRef: 'main',
+    baseSha: 'a'.repeat(64),
+    headRef: `feat/d-${i + 1}`,
+    headSha: sha256Hex(`d-${i + 1}`),
+    authorLogin: 'janssenkm',
+    labels: [],
+  }));
+  const pagedGh: GitHubGateway = {
+    ...fake.gh,
+    listOrgRepos: async (page = 1) => (page === 1 ? [repo] : []),
+    listOpenPullRequests: async (_r, page = 1) => {
+      if (page === 1) return page1Drafts;
+      if (page === 2) return [targetPr.pr];
+      return [];
+    },
+  };
+  const now = () => '2026-12-26T16:00:00.000Z';
+  const p2Res = await runPrSweepCron({
+    db,
+    gh: pagedGh,
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+    now,
+  });
+  assert.deepEqual(p2Res, [`${repo.name}#101:blocked`]);
+  const resetCursor = await getSweepCursor(db, 'pr_sweep');
+  assert.equal(resetCursor?.repoPage, 1);
+  assert.equal(resetCursor?.repoName, null);
+  assert.equal(resetCursor?.prPage, 1);
+  assert.equal(resetCursor?.lastPrNumber, null);
+
+  // 3. 首轮已处理 1 个 PR 后在第 2 个 PR 触及预算 -> 游标停在第 1 个 PR 之后，第 2 轮从第 2 个 PR 续跑完成并归零。
+  const resumeRepo = fake.ensureRepo('yantai-resume', { id: 3102 });
+  const rPr1 = await setupGovernedPrFixture(fake, resumeRepo.name, resumeRepo.id, { issueNo: 10, prNo: 1 });
+  const rPr2 = await setupGovernedPrFixture(fake, resumeRepo.name, resumeRepo.id, { issueNo: 10, prNo: 2 });
+  const rPr3 = await setupGovernedPrFixture(fake, resumeRepo.name, resumeRepo.id, { issueNo: 10, prNo: 3 });
+  fake.blockedBy.set(`${resumeRepo.name}#10`, [{ number: 50, state: 'open' }]);
+  const resumeLogs: string[] = [];
+  let failPr2Once = true;
+  const resumeGh: GitHubGateway = {
+    ...fake.gh,
+    listOrgRepos: async (page = 1) => (page === 1 ? [resumeRepo] : []),
+    listOpenPullRequests: async (_r, page = 1) => (page === 1 ? [rPr1.pr, rPr2.pr, rPr3.pr] : []),
+    getPullRequest: async (r, num) => {
+      if (r === resumeRepo.name && num === 2 && failPr2Once) {
+        failPr2Once = false;
+        throw new SubrequestBudgetExceededError(46, 46);
+      }
+      return fake.gh.getPullRequest(r, num);
+    },
+  };
+  const round1 = await runPrSweepCron({
+    db,
+    gh: resumeGh,
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+    now,
+    logger: (_l, m) => resumeLogs.push(m),
+  });
+  assert.deepEqual(round1, [`${resumeRepo.name}#1:blocked`]);
+  const midCursor = await getSweepCursor(db, 'pr_sweep');
+  assert.equal(midCursor?.repoName, resumeRepo.name);
+  assert.equal(midCursor?.prPage, 1);
+  assert.equal(midCursor?.lastPrNumber, 1);
+  assert.ok(resumeLogs.some((m) => m.includes('pr_sweep_budget_paused') && m.includes('stage=mid-pr')));
+
+  const round2 = await runPrSweepCron({
+    db,
+    gh: resumeGh,
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+    now,
+    logger: (_l, m) => resumeLogs.push(m),
+  });
+  assert.deepEqual(round2, [`${resumeRepo.name}#2:blocked`, `${resumeRepo.name}#3:blocked`]);
+  assert.equal((await getSweepCursor(db, 'pr_sweep'))?.lastPrNumber, null);
+
+  // 4. 单个超大 PR 在 processed === 0 且满预算下触及硬上限 -> 记录告警并跳过该 PR，不永久阻塞后续 PR。
+  const skipLogs: string[] = [];
+  const skipGh: GitHubGateway = {
+    ...fake.gh,
+    listOrgRepos: async (page = 1) => (page === 1 ? [resumeRepo] : []),
+    listOpenPullRequests: async (_r, page = 1) => (page === 1 ? [rPr1.pr, rPr2.pr] : []),
+    getPullRequest: async (r, num) => {
+      if (r === resumeRepo.name && num === 1) {
+        throw new SubrequestBudgetExceededError(46, 46);
+      }
+      return fake.gh.getPullRequest(r, num);
+    },
+  };
+  const skipRound1 = await runPrSweepCron({
+    db,
+    gh: skipGh,
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+    now,
+    logger: (_l, m) => skipLogs.push(m),
+  });
+  assert.deepEqual(skipRound1, [`${resumeRepo.name}#1:budget-skipped`]);
+  assert.ok(skipLogs.some((m) => m.includes('pr_sweep_single_pr_skipped_budget') && m.includes('pr=1')));
+  assert.equal((await getSweepCursor(db, 'pr_sweep'))?.lastPrNumber, 1);
+
+  const skipRound2 = await runPrSweepCron({
+    db,
+    gh: skipGh,
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+    now,
+    logger: (_l, m) => skipLogs.push(m),
+  });
+  assert.deepEqual(skipRound2, [`${resumeRepo.name}#2:blocked`]);
+
+  // 5. 删仓 / 空第 2 页游标安全复位，不卡死巡检。
+  const resetLogs: string[] = [];
+  await upsertSweepCursor(db, {
+    cursorKey: 'pr_sweep',
+    repoPage: 1,
+    repoName: 'yantai-deleted',
+    prPage: 3,
+    lastPrNumber: 42,
+    updatedAt: now(),
+  });
+  const missingRes = await runPrSweepCron({
+    db,
+    gh: {
+      ...fake.gh,
+      listOrgRepos: async (page = 1) => (page === 1 ? [resumeRepo] : []),
+      listOpenPullRequests: async () => [],
+    },
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+    now,
+    logger: (_l, m) => resetLogs.push(m),
+  });
+  assert.deepEqual(missingRes, []);
+  assert.ok(resetLogs.some((m) => m.includes('pr_sweep_cursor_repo_missing') && m.includes('yantai-deleted')));
+  assert.equal((await getSweepCursor(db, 'pr_sweep'))?.repoName, null);
+
+  await upsertSweepCursor(db, {
+    cursorKey: 'pr_sweep',
+    repoPage: 2,
+    repoName: null,
+    prPage: 1,
+    lastPrNumber: null,
+    updatedAt: now(),
+  });
+  await runPrSweepCron({
+    db,
+    gh: {
+      ...fake.gh,
+      listOrgRepos: async () => [],
+    },
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+    now,
+  });
+  assert.equal((await getSweepCursor(db, 'pr_sweep'))?.repoPage, 1);
+
+  // 6. fetch 层硬拦截：真实 Worker 在 WORKER_SUBREQUEST_HARD_LIMIT (46) 处熔断，绝不发出第 47 次 fetch。
+  assert.equal(WORKER_SUBREQUEST_HARD_LIMIT, 46);
+  let actualFetchCalls = 0;
+  const hardLogs: string[] = [];
+  const hardEnv: WorkerEnv = {
+    ...makeEnv(db, []),
+    ADMIN_APP_ID: String(ADMIN_APP_ID),
+    REVIEWER_APP_ID: String(REVIEWER_APP_ID),
+    ADMIN_KEY: pem,
+    WRITER_KEY: pem,
+    REVIEWER_KEY: pem,
+    MERGER_KEY: pem,
+  };
+  const hardWorker = createGovernanceWorker({
+    now,
+    logger: (_l, m) => hardLogs.push(m),
+    fetchImpl: async (input) => {
+      actualFetchCalls += 1;
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/access_tokens')) {
+        return new Response(JSON.stringify({ token: 'tok-hard' }), { status: 201 });
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/yantai-hard`) {
+        return new Response(
+          JSON.stringify({
+            id: 3201,
+            name: 'yantai-hard',
+            owner: { login: BRAND.orgName },
+            private: false,
+            fork: false,
+            archived: false,
+            default_branch: 'main',
+            object_format: 'sha256',
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/yantai-hard/pulls`) {
+        return new Response(
+          JSON.stringify([
+            {
+              number: 1,
+              state: 'open',
+              draft: false,
+              title: 'feat(core): 超大 PR',
+              body: 'Refs #10\n',
+              base: { ref: 'main', sha: 'a'.repeat(64) },
+              head: { ref: 'feat/hard', sha: sha256Hex('hard') },
+              user: { login: 'janssenkm' },
+              labels: [],
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.pathname === `/repos/${BRAND.orgName}/yantai-hard/rulesets`) {
+        // 模拟 45 条摘要规则集，迫使 getRulesets 触发硬上限熔断。
+        return new Response(JSON.stringify(Array.from({ length: 45 }, (_, i) => ({ id: i + 1 }))), { status: 200 });
+      }
+      if (url.pathname.startsWith(`/repos/${BRAND.orgName}/yantai-hard/rulesets/`)) {
+        return new Response(JSON.stringify({ id: 1, conditions: {}, rules: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ number: 1, state: 'open', draft: false, title: 'x', body: 'Refs #10\n', base: { ref: 'main', sha: 'a'.repeat(64) }, head: { ref: 'feat/hard', sha: sha256Hex('hard') }, user: { login: 'janssenkm' }, labels: [] }), { status: 200 });
+    },
+  });
+  const hardMsg = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'hard-limit-46',
+    event: 'issue_dependencies',
+    action: 'blocked_by_added',
+    repository: 'yantai-hard',
+    repositoryId: 3201,
+    issueNumber: 10,
+    receivedAt: now(),
+  });
+  let hardAcked = 0;
+  await hardWorker.queue({ messages: [{ body: hardMsg, ack: () => { hardAcked++; }, retry: () => {} }] }, hardEnv);
+  assert.equal(hardAcked, 1);
+  assert.equal(actualFetchCalls, WORKER_SUBREQUEST_HARD_LIMIT);
+  assert.ok(
+    hardLogs.some(
+      (m) => m.includes('hard-limit-46') && m.includes('subrequest-budget') && m.includes('fallback=cron:*/15')
+    )
   );
 });

@@ -73,7 +73,7 @@ export type PullRequestDetail = PullRequestSnapshot &
   }>;
 
 export type GitHubGateway = Readonly<{
-  listOrgRepos: () => Promise<readonly RepoDetails[]>;
+  listOrgRepos: (page?: number, perPage?: number) => Promise<readonly RepoDetails[]>;
   getRepo: (repo: string) => Promise<RepoDetails>;
   isEmptyRepo: (repo: string) => Promise<boolean>;
   alignRepoSettings: (repo: string) => Promise<void>;
@@ -114,7 +114,7 @@ export type GitHubGateway = Readonly<{
     files: Readonly<Record<string, string>>,
     commitMessage: string
   ) => Promise<string>;
-  listOpenPullRequests: (repo: string) => Promise<readonly PullRequestDetail[]>;
+  listOpenPullRequests: (repo: string, page?: number, perPage?: number) => Promise<readonly PullRequestDetail[]>;
   findPullRequestByHead: (repo: string, headBranch: string, state?: 'open' | 'all') => Promise<PullRequestDetail | null>;
   createPullRequest: (
     repo: string,
@@ -444,11 +444,11 @@ export function createGitHubGateway(
   }
 
   const gateway: GitHubGateway = {
-    listOrgRepos: async () => {
+    listOrgRepos: async (page = 1, perPage = 100) => {
       const rows = await request<Record<string, unknown>[]>(
         'admin',
         BRAND.govRepo,
-        `/orgs/${BRAND.orgName}/repos?per_page=100`
+        `/orgs/${BRAND.orgName}/repos?per_page=${perPage}&page=${page}`
       );
       return rows.map(mapRepo);
     },
@@ -891,11 +891,11 @@ export function createGitHubGateway(
       }
       return commitSha;
     },
-    listOpenPullRequests: async (repo) => {
+    listOpenPullRequests: async (repo, page = 1, perPage = 100) => {
       const rows = await request<Array<Record<string, unknown>>>(
         'admin',
         repo,
-        `/repos/${BRAND.orgName}/${repo}/pulls?state=open&per_page=100`
+        `/repos/${BRAND.orgName}/${repo}/pulls?state=open&sort=created&direction=asc&per_page=${perPage}&page=${page}`
       );
       return rows.map(mapPrDetail);
     },
