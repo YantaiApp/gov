@@ -9,7 +9,8 @@
 - **消费仓 `YantaiApp/<Repo>`**（本地 `<Repo>.git`）：所有业务、工具和文档仓库，远端名称仅允许大驼峰或小写连字符风格，连字符 `-` 最多 2 个，禁止首尾连字符、连续 `--` 和混用风格。
 - 全部文档、Issue、PR、审查意见和汇报均使用自然、准确的中文完整句子（代码标识、命令与提交类型前缀除外）；不写电报体，不使用生造词或生搬硬套的黑话，能用一句话说清楚的内容不拆成两句。
 - 多语言文档采用标准 BCP 47 代码预留（简体中文 `zh-CN`，英文 `en`）：根目录入口文件默认中文不加后缀，预留 `*.en.md`（如 `README.en.md`）；`docs/` 下默认直放简体中文，未来按语言代码建子目录（如 `docs/en/`）镜像同名文件；治理受管核心文件（`AGENTS.md`、`.github/gov/`、`staging/README.md`）仅保留单一权威中文版，不做双语并行维护。
-- **消费仓 `docs/` 推荐骨架（按需创建，不建空壳）**：顶层 `REQUIREMENTS.md`、`ARCHITECTURE.md`、`DECISIONS.md`、`TESTS.md`（或 `REVERSE-TESTS.md`）、`OPERATIONS.md`，多篇子目录 `adr/ADR-<N>-<slug>.md`、`poc/POC-<N>-<slug>.md`、`rfc/RFC-<N>-<slug>.md`、`incidents/INC-<N>-<slug>.md`；业务专题目录可自由扩展并在 `PROJECT.md` 登记，详见 [FILE-SKELETON.md](FILE-SKELETON.md)。
+- **消费仓 `docs/` 推荐骨架（按需创建，不建空壳）**：顶层 `REQUIREMENTS.md`、`ARCHITECTURE.md`、`DECISIONS.md`、`TESTS.md`（或 `REVERSE-TESTS.md`）、`OPERATIONS.md`，多篇子目录 `adr/ADR-<N>-<slug>.md`、`poc/POC-<N>-<slug>.md`、`rfc/RFC-<N>-<slug>.md`、`incidents/INC-<N>-<slug>.md` 及 `references/`（本地化外部参考文献快照，优先级低于本仓权威文档，不做 `docs/en/` 镜像，严禁凭据或超大二进制，建议注明来源与日期）；业务专题目录可自由扩展并在 `PROJECT.md` 登记，详见 [FILE-SKELETON.md](FILE-SKELETON.md)。
+- **仓外知识文件禁令与文档冲突前置校验**：严禁引用仓库目录之外的本地知识/业务/源码/个人文件（仅豁免 `../.config/`、`../.worktrees/` 与 `/tmp/` 或 `%TEMP%` 这 3 类基础设施路径），确需参考须建议用户脱敏后拷入 `docs/references/`。治理仓经授权修订 `AGENTS.md` 前须整篇排查矛盾并提方案经确认后写入；消费仓与默认仓修改 `PROJECT.md`、`.github/gov-ext/`、`docs/` 等延伸文档前须核对与 `AGENTS.md` 的一致性，确需改 `AGENTS.md` 须回 `YantaiApp/gov` 建单修订再经 `M0.x` 补丁同步。
 
 ## Issue 生命周期与模板
 

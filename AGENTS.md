@@ -19,6 +19,8 @@
   1. **报告、总结、汇总与方案对比**：默认**仅输出在屏幕**；仅在获得用户**显式同意**后才可落盘至合规位置（长期文档进 `docs/`，单 Issue 过程材料进 `staging/issue-<N>/notes/`），且**落盘前必须先设计并确认规范的文件骨架**；
   2. **确需落盘的极短命临时文件**（大体积日志、一次性调试脚本等）：先写入**系统临时目录**（Linux/macOS 为 `/tmp/`，Windows 为 `%TEMP%`），写前同样先设计清晰命名骨架（如 `/tmp/yantai-gov-<issue>/`）；
   3. **规范预先授权的运行状态文件**：仅限实施 Sub-Agent 滚动更新的 `staging/issue-<N>/notes/checkpoint.md`（关键节点或跨机切换前同步推送分支并在关联 Issue 留简短进展评论兜底）与审查提交器所需的 `staging/issue-<N>/review/pr-<M>.json`。除此以外，严禁未经用户显式同意擅自在仓库内新建任何报告、汇总或草稿文件。
+- **禁止引用仓外本地知识文件**：代码、文档、配置与 AI 任务严禁引用仓库目录之外的本地参考资料、业务输入文档、外部源码或宿主机个人文件；确需参考此类仓外资料时，须先建议用户脱敏并确认无凭据或版权风险后拷入本仓 `docs/references/`。仅 3 类基础设施运行路径豁免（非知识引用）：工作区外层凭据目录 `../.config/`（仅签名脚本按相对路径读取，AI 严禁读取或拷入仓库）、外层 Git Worktree 目录 `../.worktrees/`、系统临时目录（`/tmp/` 或 `%TEMP%`）中的极短命临时文件。
+- **基线与延伸文档冲突前置校验**：每次在治理仓提出对 `AGENTS.md` 的修订时，必须先整篇审视新要求与现有全部条款是否存在矛盾、重复或不一致，提出整篇修正方案并经用户确认后再写入（同步更新 `packages/core/files.ts`）；编写或修订 `PROJECT.md`、`docs/` 等延伸文档前，同样必须核对是否与 `AGENTS.md` 冲突或不一致，发现冲突须先修正后再写入。
 
 ## 3. 工程实践五原则（参考 Andrej Karpathy）
 
@@ -54,12 +56,12 @@
 | 消费仓受管模板与同步代码 | `packages/core/files.ts`、`packages/hooks/scripts/`、`services/` | 已上线运行，改规则须同步测试与 [REVERSE-TESTS.md](docs/REVERSE-TESTS.md) |
 | 临时目录骨架说明 | [staging/README.md](staging/README.md) | `staging/` 下唯一入仓文件 |
 | 局部受管配置 | `.claude/settings.json`（仅 `attribution`）、`.gitignore`（`/.config/`、`/.worktrees/`、`/staging/*`、`!/staging/README.md`）、`.gitattributes`（受管 `eol=lf` 区块） | **局部受管**，区块/受管字段外自由维护 |
-| 组织默认 Issue/PR 模板与社区健康文件 | `YantaiApp/.github`（本地 `../github.git`） | 经 GitHub 原生机制全组织继承 |
+| 组织默认 Issue/PR 模板与社区健康文件 | `YantaiApp/.github` | 经 GitHub 原生机制全组织继承 |
 | 本地独立审查签名提交器与凭据 | `scripts/submit-review.ts`；私钥位于外层 `../.config/review/verifier.pkcs8.pem` | `0600`，不入仓且排除云同步，严禁读取 |
 
 ### 5.2 目录约定与统一编号体系
 
-- **`docs/` 目录规范**：本仓顶层核心文档使用全大写英文名，多语言镜像预留 `docs/en/`；消费仓推荐按需创建同名核心文档及 `adr/ADR-<N>-<slug>.md`、`poc/POC-<N>-<slug>.md`、`rfc/RFC-<N>-<slug>.md`、`incidents/INC-<N>-<slug>.md` 子目录。
+- **`docs/` 目录规范**：本仓顶层核心文档使用全大写英文名，多语言镜像预留 `docs/en/`；参考文献区设 `docs/references/`（按需创建，存放为开发检索而本地化的外部知识与规范快照，属于参考输入且优先级低于本仓权威文档，默认不做 `docs/en/` 多语言镜像，严禁存放明文凭据或超大二进制文件，建议注明来源与日期）。消费仓推荐按需创建同名核心文档及 `adr/ADR-<N>-<slug>.md`、`poc/POC-<N>-<slug>.md`、`rfc/RFC-<N>-<slug>.md`、`incidents/INC-<N>-<slug>.md`、`references/` 子目录。
 - **`staging/` 骨架**：详见 [staging/README.md](staging/README.md)；Issue 关闭并归档脱敏证据后删除对应 `staging/issue-<N>/`。
 - **统一编号体系（严格不补 0）**：采用 `<PREFIX>-<N>`（单调递增、永久不复用，不与 `#<N>` 和 `M<N>` 重复），推荐 12 类前缀：需求与规格（`REQ`、`NFR`、`US`）、设计与探索（`ADR`、`POC`、`RFC`）、验证与风险（`AC` 为 Issue 内局部编号，跨单写 `#12/AC-1`；`TC`、`RT`、`RISK`）、演练与运维（`DRILL`、`INC`）。本仓既有 `R-01` 至 `R-13` 反向测试编号保持不变，消费仓与新增反向测试统一使用 `RT-1` 体系。
 
