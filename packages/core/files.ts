@@ -144,7 +144,7 @@ function agentsMarkdown(repo: string): string {
   const body = `# 仓库治理基线与 AI 协作入口（${full}）
 
 > **置顶硬禁令（必读）**
-> 严禁任何 AI 工具（含 \`/init\`、自动记忆写入、文档整理任务）直接修改、追加或覆盖本文件（\`AGENTS.md\`）及其他治理受管文件；本仓一切项目自定义规则、架构说明、命令与加严约定**只能在 \`PROJECT.md\`**（及受控扩展区 \`${BRAND.extDir}/\`）中维护。如需调整组织级治理基线，请提交至 \`${BRAND.orgName}/${BRAND.govRepo}\`。
+> 严禁任何 AI 工具（含 \`/init\`、自动记忆写入、文档整理任务）直接修改、追加或覆盖本文件（\`AGENTS.md\`）及其他治理受管文件；本仓项目专属 AI 指令、命令入口与加严约定**只能在 \`PROJECT.md\`**（及受控扩展区 \`${BRAND.extDir}/\`）中维护，详细架构设计、需求与决策文档按 \`docs/\` 骨架管理。如需调整组织级治理基线，请提交至 \`${BRAND.orgName}/${BRAND.govRepo}\`。
 
 ## 1. 启动自检与中断恢复（进入仓库自动执行）
 
