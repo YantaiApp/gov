@@ -148,6 +148,7 @@ export function createStatefulGitHubMock() {
       state: input.state ?? 'open',
       title: input.title ?? '默认任务',
       body: input.body ?? '交付目标说明。',
+      user: { login: input.authorLogin ?? 'alice' },
       type: input.type === null ? null : { name: input.type ?? 'Task' },
       labels: (input.labels ?? []).map((name) => ({ name })),
       milestone: ms ? { number: ms.number, title: ms.title, state: ms.state } : null,
@@ -285,7 +286,10 @@ export function createStatefulGitHubMock() {
     // Milestones
     if (sub === '/milestones' && method === 'GET') return jsonResp(paginate(milestones.get(repoName) ?? [], url));
     if (sub === '/milestones' && method === 'POST') {
-      const m = { number: nextMilestoneNo++, title: bodyObj.title, description: bodyObj.description ?? '', state: 'open' };
+      const m = {
+        number: nextMilestoneNo++, title: bodyObj.title, description: bodyObj.description ?? '',
+        state: 'open', creator: { login: `${BRAND.appSlugs.admin}[bot]` },
+      };
       ensureMap(milestones, repoName, () => []).push(m);
       return jsonResp(m, 201);
     }
@@ -301,7 +305,10 @@ export function createStatefulGitHubMock() {
     // Issues, comments, labels, blocked_by
     if (sub === '/issues' && method === 'GET') {
       const state = url.searchParams.get('state') ?? 'open';
-      const list = (issues.get(repoName) ?? []).filter((i) => state === 'all' || i.state === state);
+      const milestone = url.searchParams.get('milestone');
+      const list = (issues.get(repoName) ?? []).filter((i) =>
+        (state === 'all' || i.state === state) && (milestone === null || i.milestone?.number === Number(milestone))
+      );
       return jsonResp(paginate(list, url));
     }
     if (sub === '/issues' && method === 'POST') {
@@ -311,6 +318,7 @@ export function createStatefulGitHubMock() {
         type: bodyObj.type,
         labels: bodyObj.labels,
         milestone: bodyObj.milestone,
+        authorLogin: `${BRAND.appSlugs.admin}[bot]`,
       });
       return jsonResp(created, 201);
     }
@@ -387,6 +395,12 @@ export function createStatefulGitHubMock() {
     }
 
     // Git refs / commits / trees
+    if (sub === '/git/matching-refs/' && method === 'GET') {
+      return jsonResp([...(refs.get(repoName) ?? [])].map(([name, sha]) => ({
+        ref: name.startsWith('refs/') ? name : `refs/heads/${name}`,
+        object: { sha },
+      })));
+    }
     const gitRefGetMatch = /^\/git\/ref\/heads\/(.+)$/.exec(sub);
     if (gitRefGetMatch && method === 'GET') {
       const sha = (refs.get(repoName) ?? new Map()).get(decodeURIComponent(gitRefGetMatch[1]));

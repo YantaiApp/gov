@@ -235,7 +235,9 @@ function makeFakeGitHub() {
     },
     listMilestones: async (name) => milestones.get(name) ?? [],
     createMilestone: async (name, title, description) => {
-      const m: MilestoneSummary = { number: nextMilestoneNo++, title, state: 'open', description };
+      const m: MilestoneSummary = {
+        number: nextMilestoneNo++, title, state: 'open', description, creatorLogin: `${BRAND.appSlugs.admin}[bot]`,
+      };
       const arr = milestones.get(name) ?? [];
       arr.push(m);
       milestones.set(name, arr);
@@ -248,8 +250,10 @@ function makeFakeGitHub() {
       if (m) arr[arr.indexOf(m)] = { ...m, state: 'closed' };
       actions.push(`milestone:close:${name}#${num}`);
     },
-    listIssues: async (name, state) =>
-      (issues.get(name) ?? []).filter((i) => state === 'all' || i.state === 'open'),
+    listIssues: async (name, state, milestoneNumber) =>
+      (issues.get(name) ?? []).filter((i) =>
+        (state === 'all' || i.state === 'open') && (milestoneNumber === undefined || i.milestoneNumber === milestoneNumber)
+      ),
     createIssue: async (name, input) => {
       const item: OpenIssueSummary = {
         number: nextIssueNo++,
@@ -257,6 +261,8 @@ function makeFakeGitHub() {
         state: 'open',
         milestoneNumber: input.milestoneNumber ?? null,
         body: input.body,
+        authorLogin: `${BRAND.appSlugs.admin}[bot]`,
+        type: input.type ?? null,
       };
       const arr = issues.get(name) ?? [];
       arr.push(item);
@@ -942,7 +948,7 @@ test('生产部署就绪：内置钩子包与源码逐字节一致、Shell 权�
         { status: 200 }
       );
     }
-    const refMatch = /^\/repos\/YantaiApp\/([^/]+)\/git\/ref\/heads\/main$/.exec(url.pathname);
+    const refMatch = /^\/repos\/YantaiApp\/([^/]+)\/git\/(?:ref\/heads\/main|matching-refs\/)$/.exec(url.pathname);
     if (refMatch && method === 'GET') {
       if (refMatch[1] === 'repo-tree') {
         return new Response(JSON.stringify({ object: { sha: 'c'.repeat(64) } }), { status: 200 });
@@ -2264,8 +2270,10 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
         { status: 200 }
       );
     }
-    const refMatch = /^\/repos\/YantaiApp\/([^/]+)\/git\/ref\/heads\/main$/.exec(url.pathname);
+    const refMatch = /^\/repos\/YantaiApp\/([^/]+)\/git\/(?:ref\/heads\/main|matching-refs\/)$/.exec(url.pathname);
     if (refMatch && method === 'GET') {
+      if (refMatch[1] === 'repo-no-content') return new Response(null, { status: 204 });
+      if (refMatch[1] === 'repo-malformed-refs') return new Response('null', { status: 200 });
       if (refMatch[1] === 'repo-empty-409') {
         return new Response(JSON.stringify({ message: 'Git Repository is empty.', status: '409' }), { status: 409 });
       }
@@ -2330,6 +2338,9 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
   await assert.rejects(() => gw.isEmptyRepo('repo-html-409'), /HTTP 409/);
   await assert.rejects(() => gw.getRepo('repo-cross-409'), /HTTP 409/);
   await assert.rejects(() => gw.isEmptyRepo('repo-cross-409'), /HTTP 409/);
+  await assert.rejects(() => gw.isEmptyRepo('repo-missing-refs'), /HTTP 404/);
+  await assert.rejects(() => gw.isEmptyRepo('repo-no-content'), /未返回可核验的 Git 引用列表/);
+  await assert.rejects(() => gw.isEmptyRepo('repo-malformed-refs'), /未返回可核验的 Git 引用列表/);
 
   // 2. deleteBranch 对精确文案的 HTTP 422 视为幂等成功，对其他 422 必须抛错。
   await gw.deleteBranch('repo-empty-409', 'missing-422');
@@ -2340,7 +2351,7 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
   await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'html-422'), /HTTP 422/);
   await assert.rejects(() => gw.deleteBranch('repo-empty-409', 'cross-422'), /HTTP 422/);
 
-  // 3. runEmptyRepoOnboarding：objectFormat=empty 时跳过冗余 isEmptyRepo，并由 GitHub 原生自动删分支。
+  // 3. runEmptyRepoOnboarding：首次写入前校验所有 Git 引用，并由 GitHub 原生自动删分支。
   const { db } = createSqliteD1();
   await setAutomationControl(db, {
     controlKey: 'onboarding_enabled',
@@ -2369,7 +2380,7 @@ test('空仓探测 409 与删分支 422 精确容错（fail-closed）及 M0 接�
   assert.equal((await runEmptyRepoOnboarding(ctx, 'yantai-onboard-opt', 'holder-opt')).action, 'finalizing');
   const onboarded = await runEmptyRepoOnboarding(ctx, 'yantai-onboard-opt', 'holder-opt');
   assert.equal(onboarded.action, 'onboarded');
-  assert.equal(isEmptyCalls, 0);
+  assert.equal(isEmptyCalls, 1);
   assert.equal(deleteCalls, 0);
 
   const rulesetNames = (fake.rulesets.get('yantai-onboard-opt') ?? []).map(

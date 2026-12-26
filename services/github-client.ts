@@ -37,6 +37,7 @@ export type MilestoneSummary = Readonly<{
   title: string;
   state: string;
   description: string;
+  creatorLogin: string;
 }>;
 
 export type OpenIssueSummary = Readonly<{
@@ -45,6 +46,8 @@ export type OpenIssueSummary = Readonly<{
   state: string;
   milestoneNumber: number | null;
   body: string;
+  authorLogin: string;
+  type: string | null;
 }>;
 
 export type ClosedIssueSummary = Readonly<{
@@ -80,7 +83,7 @@ export type GitHubGateway = Readonly<{
   listMilestones: (repo: string) => Promise<readonly MilestoneSummary[]>;
   createMilestone: (repo: string, title: string, description: string) => Promise<MilestoneSummary>;
   closeMilestone: (repo: string, milestoneNumber: number) => Promise<void>;
-  listIssues: (repo: string, state: 'open' | 'all') => Promise<readonly OpenIssueSummary[]>;
+  listIssues: (repo: string, state: 'open' | 'all', milestoneNumber?: number) => Promise<readonly OpenIssueSummary[]>;
   createIssue: (
     repo: string,
     input: { title: string; body: string; milestoneNumber?: number; labels?: readonly string[]; type?: string }
@@ -278,6 +281,32 @@ function mapRepo(raw: Record<string, unknown>): RepoDetails {
   };
 }
 
+function mapIssueSummary(item: Record<string, unknown>): OpenIssueSummary {
+  const milestone = item.milestone as Record<string, unknown> | null | undefined;
+  const author = item.user as Record<string, unknown> | null | undefined;
+  const type = item.type as Record<string, unknown> | null | undefined;
+  return {
+    number: Number(item.number ?? 0),
+    title: String(item.title ?? ''),
+    state: String(item.state ?? 'open'),
+    milestoneNumber: typeof milestone?.number === 'number' ? milestone.number : null,
+    body: String(item.body ?? ''),
+    authorLogin: String(author?.login ?? ''),
+    type: typeof type?.name === 'string' ? type.name : null,
+  };
+}
+
+function mapMilestone(item: Record<string, unknown>): MilestoneSummary {
+  const creator = item.creator as Record<string, unknown> | null | undefined;
+  return {
+    number: Number(item.number ?? 0),
+    title: String(item.title ?? ''),
+    state: String(item.state ?? 'open'),
+    description: String(item.description ?? ''),
+    creatorLogin: String(creator?.login ?? ''),
+  };
+}
+
 function mapPrDetail(raw: Record<string, unknown>): PullRequestDetail {
   const base = raw.base as Record<string, unknown> | undefined;
   const head = raw.head as Record<string, unknown> | undefined;
@@ -339,7 +368,7 @@ export function createGitHubGateway(
       body?: unknown;
       allow404?: boolean;
       allowConflict409?: boolean;
-      allowEmpty409?: boolean;
+      allowEmpty409?: 'null' | 'empty-array';
       allowMissingRef422?: boolean;
     } = {}
   ): Promise<T> {
@@ -359,7 +388,9 @@ export function createGitHubGateway(
     if (init.allowConflict409 && res.status === 409) return CONFLICT_409 as T;
     if (init.allowEmpty409 && res.status === 409) {
       const message = await readGitHubErrorMessage(res);
-      if (normalizeGitHubErrorMessage(message) === 'git repository is empty') return null as T;
+      if (normalizeGitHubErrorMessage(message) === 'git repository is empty') {
+        return (init.allowEmpty409 === 'empty-array' ? [] : null) as T;
+      }
     }
     if (init.allowMissingRef422 && res.status === 422) {
       const message = await readGitHubErrorMessage(res);
@@ -399,7 +430,7 @@ export function createGitHubGateway(
         'admin',
         repo,
         `/repos/${BRAND.orgName}/${repo}/git/ref/heads/${encodeURIComponent(mapped.defaultBranch)}`,
-        { allow404: true, allowEmpty409: true }
+        { allow404: true, allowEmpty409: 'null' }
       );
       if (ref === null) {
         return { ...mapped, objectFormat: 'empty' };
@@ -407,13 +438,12 @@ export function createGitHubGateway(
       return { ...mapped, objectFormat: classifyObjectFormatFromSha(ref.object?.sha) };
     },
     isEmptyRepo: async (repo) => {
-      const ref = await request<Record<string, unknown> | null>(
-        'admin',
-        repo,
-        `/repos/${BRAND.orgName}/${repo}/git/ref/heads/main`,
-        { allow404: true, allowEmpty409: true }
+      const refs = await request<unknown>(
+        'admin', repo, `/repos/${BRAND.orgName}/${repo}/git/matching-refs/`,
+        { allowEmpty409: 'empty-array' }
       );
-      return ref === null;
+      if (!Array.isArray(refs)) throw new Error('GitHub 未返回可核验的 Git 引用列表');
+      return refs.length === 0;
     },
     alignRepoSettings: async (repo) => {
       repoSecurityCache.delete(repo.toLowerCase());
@@ -646,24 +676,14 @@ export function createGitHubGateway(
         repo,
         `/repos/${BRAND.orgName}/${repo}/milestones?state=all&per_page=100`
       );
-      return rows.map((m) => ({
-        number: Number(m.number ?? 0),
-        title: String(m.title ?? ''),
-        state: String(m.state ?? 'open'),
-        description: String(m.description ?? ''),
-      }));
+      return rows.map(mapMilestone);
     },
     createMilestone: async (repo, title, description) => {
       const m = await request<Record<string, unknown>>('admin', repo, `/repos/${BRAND.orgName}/${repo}/milestones`, {
         method: 'POST',
         body: { title, description },
       });
-      return {
-        number: Number(m.number ?? 0),
-        title: String(m.title ?? ''),
-        state: String(m.state ?? 'open'),
-        description: String(m.description ?? ''),
-      };
+      return mapMilestone(m);
     },
     closeMilestone: async (repo, milestoneNumber) => {
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/milestones/${milestoneNumber}`, {
@@ -671,24 +691,14 @@ export function createGitHubGateway(
         body: { state: 'closed' },
       });
     },
-    listIssues: async (repo, state) => {
+    listIssues: async (repo, state, milestoneNumber) => {
       const rows = await request<Array<Record<string, unknown>>>(
         'admin',
         repo,
-        `/repos/${BRAND.orgName}/${repo}/issues?state=${state}&per_page=100`
+        `/repos/${BRAND.orgName}/${repo}/issues?state=${state}&per_page=100` +
+          (milestoneNumber === undefined ? '' : `&milestone=${milestoneNumber}`)
       );
-      return rows
-        .filter((item) => !item.pull_request)
-        .map((item) => {
-          const milestone = item.milestone as Record<string, unknown> | null | undefined;
-          return {
-            number: Number(item.number ?? 0),
-            title: String(item.title ?? ''),
-            state: String(item.state ?? 'open'),
-            milestoneNumber: typeof milestone?.number === 'number' ? milestone.number : null,
-            body: String(item.body ?? ''),
-          };
-        });
+      return rows.filter((item) => !item.pull_request).map(mapIssueSummary);
     },
     createIssue: async (repo, input) => {
       const item = await request<Record<string, unknown>>('admin', repo, `/repos/${BRAND.orgName}/${repo}/issues`, {
@@ -701,14 +711,7 @@ export function createGitHubGateway(
           ...(input.type ? { type: input.type } : {}),
         },
       });
-      const milestone = item.milestone as Record<string, unknown> | null | undefined;
-      return {
-        number: Number(item.number ?? 0),
-        title: String(item.title ?? ''),
-        state: String(item.state ?? 'open'),
-        milestoneNumber: typeof milestone?.number === 'number' ? milestone.number : null,
-        body: String(item.body ?? ''),
-      };
+      return mapIssueSummary(item);
     },
     closeIssue: async (repo, issueNumber) => {
       const item = await request<Record<string, unknown>>(
@@ -776,7 +779,7 @@ export function createGitHubGateway(
     getBranchHead: async (repo, branch) => {
       const ref = await request<{ object?: { sha?: string } } | null>(
         'admin', repo, `/repos/${BRAND.orgName}/${repo}/git/ref/heads/${branch.split('/').map(encodeURIComponent).join('/')}`,
-        { allow404: true, allowEmpty409: true }
+        { allow404: true, allowEmpty409: 'null' }
       );
       if (ref === null) return null;
       if (!ref.object?.sha) throw new Error('GitHub 分支引用未返回提交 SHA');

@@ -1055,6 +1055,62 @@ test('RT-1 M0 接入在写入失败、回包丢失及主分支变更后恢复或
     assert.deepEqual({ ...await delivery() }, { status: 'done', error_summary: 'onboarding:onboarded' });
   });
 
+  await t.test('半接入遇到普通用户创建的同名接入单立即停止', async () => {
+    const { db } = createOfflineD1();
+    const mock = createStatefulGitHubMock();
+    const repo = mock.addRepo('yantai-resume');
+    const blueprint = buildM0OnboardingBlueprint(repo.name);
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled', enabled: true, changedAt: '2026-12-25T10:00:00Z',
+      changedBy: 'test', reason: '核验恢复时的接入单归属',
+    });
+    let interrupted = false;
+    const fetchImpl = (url, init) => {
+      if (!interrupted && init.method === 'POST' && new URL(url).pathname.endsWith('/issues')) {
+        interrupted = true;
+        throw new Error('模拟接入单创建失败');
+      }
+      return mock.fetchImpl(url, init);
+    };
+    const run = () => runEmptyRepoOnboarding({
+      db, gh: createGitHubGateway(makeCredentials(), { fetchImpl }),
+      adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID,
+    }, repo.name, 'same-delivery', repo.id);
+
+    await assert.rejects(run, /模拟接入单创建失败/);
+    const milestone = mock.milestones.get(repo.name)[0];
+    const ordinary = mock.addIssue(repo.name, {
+      title: blueprint.issue.title, body: blueprint.issue.body,
+      milestone: milestone.number, type: 'Task', authorLogin: 'alice',
+    });
+    const writes = mock.writeRequests.length;
+    assert.equal((await run()).action, 'manual-required');
+    assert.equal(mock.writeRequests.length, writes);
+    assert.equal(ordinary.state, 'open');
+    assert.equal(mock.pulls.get(repo.name).length, 0);
+  });
+
+  for (const ref of ['refs/heads/business', 'refs/tags/v1']) {
+    await t.test(`main 缺失但存在 ${ref} 时零写入`, async () => {
+      const { db } = createOfflineD1();
+      const mock = createStatefulGitHubMock();
+      const repo = mock.addRepo('yantai-resume');
+      const sha = 'c'.repeat(64);
+      const refs = mock.refs.get(repo.name);
+      refs.set(ref, sha);
+      await setAutomationControl(db, {
+        controlKey: 'onboarding_enabled', enabled: true, changedAt: '2026-12-25T10:00:00Z',
+        changedBy: 'test', reason: '核验缺少 main 时的接入边界',
+      });
+      const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
+      const ctx = { db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+      assert.equal((await runEmptyRepoOnboarding(ctx, repo.name, 'missing-main', repo.id)).action, 'manual-required');
+      assert.equal(mock.writeRequests.length, 0);
+      assert.equal(refs.get(ref), sha);
+      assert.equal(await db.prepare('SELECT 1 FROM repository_onboarding').first(), null);
+    });
+  }
+
   await t.test('旧接入证据不足、仓库 ID 失配及业务分支变更零写入', async () => {
     const { db } = createOfflineD1();
     const mock = createStatefulGitHubMock();

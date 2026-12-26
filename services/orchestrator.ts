@@ -45,7 +45,7 @@ import {
   saveOnboardingProgress,
   type D1Like,
 } from './db.ts';
-import type { GitHubGateway, RepoDetails } from './github-client.ts';
+import type { GitHubGateway, MilestoneSummary, OpenIssueSummary, RepoDetails } from './github-client.ts';
 import type { QueueEventPayload } from './security.ts';
 
 export type OrchestratorContext = Readonly<{
@@ -208,15 +208,23 @@ export async function runEmptyRepoOnboarding(
 
     let main = await ctx.gh.getBranchHead(repo.name, 'main');
     const m0Blueprint = buildM0OnboardingBlueprint(repo.name);
-    let m0 = (await ctx.gh.listMilestones(repo.name)).find((m) => m.title === m0Blueprint.milestone.title);
+    const knownMilestones = (await ctx.gh.listMilestones(repo.name))
+      .filter((m) => m.title === m0Blueprint.milestone.title);
+    let [m0] = knownMilestones;
+    if (!progress && m0?.state === 'closed') {
+      return { action: 'skipped', reason: '已有已关闭的 M0，请使用 M0.x 同步' };
+    }
+    if (!progress && (main || m0)) {
+      return { action: 'manual-required', reason: '已有提交或 M0 记录，缺少可信接入进度，请人工核验' };
+    }
+    // 主分支缺失并不能证明空仓。首次写入前须排除已有的其他分支、标签和引用。
+    if (!main && !progress?.root_sha && !(await ctx.gh.isEmptyRepo(repo.name))) {
+      return { action: 'manual-required', reason: 'main 缺失，但仓库仍存在其他 Git 引用' };
+    }
     if (!progress) {
-      if (m0?.state === 'closed') {
-        return { action: 'skipped', reason: '已有已关闭的 M0，请使用 M0.x 同步' };
-      }
-      if (main || m0) {
-        return { action: 'manual-required', reason: '已有提交或 M0 记录，缺少可信接入进度，请人工核验' };
-      }
-      progress = { root_sha: null, branch_sha: null, pr_number: null, completed: 0 };
+      progress = {
+        root_sha: null, branch_sha: null, milestone_number: null, issue_number: null, pr_number: null, completed: 0,
+      };
       await saveOnboardingProgress(ctx.db, repo.id, progress);
     }
 
@@ -241,7 +249,18 @@ export async function runEmptyRepoOnboarding(
       return { action: 'manual-required', reason: 'main 已变更，已停止 M0 自动接入' };
     }
 
-    if (!pr?.mergeSha) {
+    const adminLogin = `${BRAND.appSlugs.admin}[bot]`;
+    const trustedMilestone = (item: MilestoneSummary) =>
+      item.title === m0Blueprint.milestone.title && item.description === m0Blueprint.milestone.description &&
+      item.creatorLogin === adminLogin && Number.isSafeInteger(item.number) && item.number > 0;
+
+    if (knownMilestones.length > 1 || (m0 && !trustedMilestone(m0)) ||
+        (progress.milestone_number !== null && m0?.number !== progress.milestone_number)) {
+      return { action: 'manual-required', reason: 'M0 里程碑与可信接入记录不符' };
+    }
+
+    if (!m0 && !pr?.mergeSha) {
+      // 先对齐设置、标签与基线规则，再创建接入里程碑。恢复时避免重复写入。
       await ctx.gh.alignRepoSettings(repo.name);
       await ctx.gh.reconcileRepoLabels(repo.name);
       await ctx.gh.ensureRuleset(repo.name, desiredBaselineRuleset());
@@ -249,17 +268,44 @@ export async function runEmptyRepoOnboarding(
 
     if (!m0) {
       m0 = await ctx.gh.createMilestone(repo.name, m0Blueprint.milestone.title, m0Blueprint.milestone.description);
+      if (!trustedMilestone(m0)) {
+        return { action: 'manual-required', reason: 'GitHub 未确认 M0 里程碑由治理 App 创建' };
+      }
     }
-    const issues = await ctx.gh.listIssues(repo.name, 'all');
-    let m0Issue = issues.find((i) => i.milestoneNumber === m0.number && i.title.includes('初始化治理基线'));
-    if (!m0Issue) {
-      m0Issue = await ctx.gh.createIssue(repo.name, {
+    if (progress.milestone_number === null) {
+      progress.milestone_number = m0.number;
+      await saveOnboardingProgress(ctx.db, repo.id, progress);
+    }
+
+    const milestoneNumber = m0.number;
+    const isTrustedIssue = (item: OpenIssueSummary) =>
+      Number.isSafeInteger(item.number) && item.number > 0 && item.milestoneNumber === milestoneNumber &&
+      item.authorLogin === adminLogin && item.type === m0Blueprint.issue.type &&
+      item.title === m0Blueprint.issue.title && item.body === m0Blueprint.issue.body;
+    const issues = await ctx.gh.listIssues(repo.name, 'all', milestoneNumber);
+    let m0Issue: OpenIssueSummary | undefined;
+    if (progress.issue_number !== null) {
+      m0Issue = issues.find((issue) => issue.number === progress.issue_number);
+      if (!m0Issue || !isTrustedIssue(m0Issue)) {
+        return { action: 'manual-required', reason: 'M0 接入单与可信接入记录不符' };
+      }
+    } else {
+      const candidates = issues.filter((issue) => issue.title === m0Blueprint.issue.title || issue.body === m0Blueprint.issue.body);
+      if (candidates.length > 1 || (candidates[0] && !isTrustedIssue(candidates[0]))) {
+        return { action: 'manual-required', reason: '发现同名或同内容 Issue，无法唯一确认治理 App 的接入单' };
+      }
+      m0Issue = candidates[0] ?? await ctx.gh.createIssue(repo.name, {
         title: m0Blueprint.issue.title,
         body: m0Blueprint.issue.body,
-        milestoneNumber: m0.number,
+        milestoneNumber,
         labels: m0Blueprint.issue.labels,
         type: m0Blueprint.issue.type,
       });
+      if (!isTrustedIssue(m0Issue)) {
+        return { action: 'manual-required', reason: 'GitHub 未确认 M0 接入单由治理 App 创建' };
+      }
+      progress.issue_number = m0Issue.number;
+      await saveOnboardingProgress(ctx.db, repo.id, progress);
     }
 
     if (!progress.branch_sha) {
@@ -324,10 +370,12 @@ export async function runEmptyRepoOnboarding(
     if (m0Issue.state !== 'closed') await ctx.gh.closeIssue(repo.name, m0Issue.number);
     if (m0.state !== 'closed') await ctx.gh.closeMilestone(repo.name, m0.number);
 
-    const finalIssue = (await ctx.gh.listIssues(repo.name, 'all')).find((item) => item.number === m0Issue.number);
+    const finalIssue = (await ctx.gh.listIssues(repo.name, 'all', milestoneNumber))
+      .find((item) => item.number === m0Issue.number);
     const finalMilestones = await ctx.gh.listMilestones(repo.name);
-    if (finalIssue?.state !== 'closed' || finalIssue.milestoneNumber !== m0.number ||
-        finalMilestones.find((item) => item.number === m0.number)?.state !== 'closed') {
+    const finalMilestone = finalMilestones.find((item) => item.number === milestoneNumber);
+    if (finalIssue?.state !== 'closed' || !isTrustedIssue(finalIssue) ||
+        finalMilestone?.state !== 'closed' || !trustedMilestone(finalMilestone)) {
       throw new Error('M0 接入单和里程碑尚未确认关闭');
     }
 
