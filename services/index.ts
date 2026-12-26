@@ -369,6 +369,7 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
               repositoryId,
               receivedAt: contReceivedAt,
             });
+            // 调用前已将 stage 持久化为 issue_ready；即使 send 瞬时失败触发重试，下轮也会直接跳过 Phase 1 完成 Phase 2，不会静默丢单。
             await env.GOVERNANCE_QUEUE.send(envelope);
           },
         };

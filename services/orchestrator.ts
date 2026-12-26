@@ -260,6 +260,7 @@ export async function runEmptyRepoOnboarding(
       Boolean(c.authorLogin && isWriterBot(c.authorLogin));
 
     let rootSha: string | null = existingRun?.rootCommitSha ?? null;
+    let existingM0Branch: { name: string; sha: string } | null = null;
     let openPr: PullRequestDetail | null = null;
     let mergedPr: PullRequestDetail | null = null;
 
@@ -295,6 +296,7 @@ export async function runEmptyRepoOnboarding(
             `中断恢复期间检测到非受管分支（${unexpectedBranches.map((b) => b.name).join('、')}），已停止自动覆盖`
           );
         }
+        existingM0Branch = branches.find((b) => b.name === branch) ?? null;
       }
 
       const resolvedPrs = ctx.gh.findPullRequestsByHead
@@ -349,13 +351,14 @@ export async function runEmptyRepoOnboarding(
         }
       }
       if (openPr) {
-        const prCommits = await ctx.gh.listPullCommits(repo.name, openPr.number, 1, 10);
+        const prCommits = await ctx.gh.listPullCommits(repo.name, openPr.number, 1, 100);
         if (
           prCommits.length === 0 ||
+          prCommits.length >= 100 ||
           prCommits.some((c) => !c.authorLogin || !isWriterBot(c.authorLogin))
         ) {
           return markManualRequired(
-            `开放的 M0 PR #${openPr.number} 存在非 ${BRAND.appSlugs.writer}[bot] 提交或提交为空，已停止自动合并`
+            `开放的 M0 PR #${openPr.number} 提交为空、超过 100 条核验上限或存在非 ${BRAND.appSlugs.writer}[bot] 提交，已停止自动合并`
           );
         }
       }
@@ -504,16 +507,37 @@ export async function runEmptyRepoOnboarding(
       let pr = openPr;
       let headSha: string;
       if (!pr) {
-        headSha = await ctx.gh.upsertBranchWithFiles(
-          repo.name,
-          branch,
-          'main',
-          bundle,
-          `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`,
-          rootSha ? { knownBaseSha: rootSha, assumeNewBranch: true } : undefined
-        );
+        const expectedBranchCommitMsg = `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`;
+        if (existingM0Branch) {
+          // 建分支已成功但 createPullRequest 瞬时失败的孤立分支：仅在可信核验后直接复用建 PR，严禁重复 POST /git/refs。
+          if (!ctx.gh.listCommits) {
+            return markManualRequired(`已存在孤立分支 ${branch} 但无法核验提交归属，已停止自动建 PR`);
+          }
+          const branchCommits = await ctx.gh.listCommits(repo.name, branch, 5);
+          if (
+            branchCommits.length === 0 ||
+            branchCommits.length >= 5 ||
+            branchCommits[0].sha !== existingM0Branch.sha ||
+            branchCommits[0].message.trim() !== expectedBranchCommitMsg ||
+            branchCommits.some((c) => !c.authorLogin || !isWriterBot(c.authorLogin))
+          ) {
+            return markManualRequired(
+              `孤立分支 ${branch} 提交无法核验为纯 ${BRAND.appSlugs.writer}[bot] 初始化提交，请人工核验`
+            );
+          }
+          headSha = existingM0Branch.sha;
+        } else {
+          headSha = await ctx.gh.upsertBranchWithFiles(
+            repo.name,
+            branch,
+            'main',
+            bundle,
+            expectedBranchCommitMsg,
+            rootSha ? { knownBaseSha: rootSha, assumeNewBranch: true } : undefined
+          );
+        }
         pr = await ctx.gh.createPullRequest(repo.name, {
-          title: `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`,
+          title: expectedBranchCommitMsg,
           body: `本 PR 完成新消费仓首次全自动 M0 治理基线接入。\n\nCloses #${m0Issue.number}\n`,
           head: branch,
           base: 'main',

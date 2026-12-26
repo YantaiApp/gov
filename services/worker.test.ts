@@ -3767,5 +3767,86 @@ test('M0 接入断点恢复、历史半成品隔离、repository_id 区分与 AC
       nowIso: '2026-12-26T08:05:00Z',
     });
     assert.equal((await getOnboardingRun(db, 9399))?.completedAt, null);
+
+    // 7e: 建分支成功但 createPullRequest 瞬时失败后重试，应复用孤立分支建 PR 而不触发 422 死循环。
+    const orphanRepo = fake.ensureRepo('yantai-orphan-br', { id: 9304 });
+    fake.rulesets.set(orphanRepo.name, [
+      { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${orphanRepo.name}` },
+    ]);
+    const orphanSha = 'b'.repeat(64);
+    const rootShaOrphan = 'a'.repeat(64);
+    await upsertOnboardingRun(db, {
+      repositoryId: orphanRepo.id,
+      repositoryName: orphanRepo.name,
+      status: 'in_progress',
+      stage: 'issue_ready',
+      rootCommitSha: rootShaOrphan,
+      nowIso: '2026-12-26T08:00:00Z',
+    });
+    let branchCreated = false;
+    let failPrCreateOnce = true;
+    let upsertCalls = 0;
+    const orphanGh: GitHubGateway = {
+      ...fake.gh,
+      listBranches: async () =>
+        branchCreated
+          ? [
+              { name: 'main', sha: rootShaOrphan },
+              { name: 'chore/gov-sync-m0', sha: orphanSha },
+            ]
+          : [{ name: 'main', sha: rootShaOrphan }],
+      listCommits: async (_repo, sha) => {
+        if (sha === 'chore/gov-sync-m0') {
+          return [
+            {
+              sha: orphanSha,
+              message: `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`,
+              authorLogin: `${BRAND.appSlugs.writer}[bot]`,
+            },
+            {
+              sha: rootShaOrphan,
+              message: 'chore(gov): 初始化仓库 README.md',
+              authorLogin: `${BRAND.appSlugs.writer}[bot]`,
+            },
+          ];
+        }
+        return [
+          {
+            sha: rootShaOrphan,
+            message: 'chore(gov): 初始化仓库 README.md',
+            authorLogin: `${BRAND.appSlugs.writer}[bot]`,
+          },
+        ];
+      },
+      upsertBranchWithFiles: async (name, br, base, map, msg, opts) => {
+        upsertCalls += 1;
+        if (branchCreated) {
+          throw new Error('HTTP 422 Reference already exists');
+        }
+        branchCreated = true;
+        await fake.gh.upsertBranchWithFiles(name, br, base, map, msg, opts);
+        return orphanSha;
+      },
+      createPullRequest: async (name, input) => {
+        if (failPrCreateOnce) {
+          failPrCreateOnce = false;
+          throw new Error('模拟建 PR 瞬时失败');
+        }
+        const created = await fake.gh.createPullRequest(name, input);
+        return { ...created, headSha: orphanSha };
+      },
+      squashMergePullRequest: async (name, num, headSha, title) => {
+        const mergeSha = 'c'.repeat(64);
+        await fake.gh.squashMergePullRequest(name, num, headSha, title);
+        return mergeSha;
+      },
+    };
+    const orphanCtx = { db, gh: orphanGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+    await assert.rejects(() => runEmptyRepoOnboarding(orphanCtx, orphanRepo.name, 'h-o1'), /建 PR 瞬时失败/);
+    assert.equal(upsertCalls, 1);
+    const orphanRecovered = await runEmptyRepoOnboarding(orphanCtx, orphanRepo.name, 'h-o2');
+    assert.equal(orphanRecovered.action, 'onboarded');
+    assert.equal(upsertCalls, 1);
+    assert.equal((await getOnboardingRun(db, orphanRepo.id))?.status, 'completed');
   }
 });
