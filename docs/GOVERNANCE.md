@@ -64,7 +64,7 @@
 
 ### 每次克隆初始化及本地钩子与远端门禁分工
 
-- **每次克隆先自检再启用**：Git 不会自动启用仓库内的钩子配置。每个消费仓新克隆应先运行只读自检 `node .github/gov/hooks/doctor.ts`（治理仓为 `node packages/hooks/scripts/doctor.ts`），确认 Node.js >= 24、Git >= 2.40、SHA-256、SSH 提交签名与钩子路径状态后，再运行 `--init`（或 `--enable-hooks`）仅在目标仓本地写入 `core.hooksPath`，重复执行结果幂等且不会修改全局 Git 配置；若仓库本地已有自定义非受管 `core.hooksPath`，工具会拒绝静默覆盖并给出安全提示，仅在人工确认后追加 `--force` 才替换。
+- **每次克隆先自检再启用**：Git 不会自动启用仓库内的钩子配置。每个消费仓新克隆应先运行只读自检 `node .github/gov/hooks/doctor.ts`（治理仓为 `node packages/hooks/scripts/doctor.ts`），确认 Node.js >= 24、Git >= 2.40、SHA-256、SSH 提交签名、`core.hooksPath` 实际生效路径以及受管钩子文件完整性与可执行权限（`pre-commit`、`commit-msg`、`pre-push` 与 `hook-runner.ts`）后，再运行 `--init`（或 `--enable-hooks`）仅在目标仓本地写入 `core.hooksPath`，重复执行结果幂等且不会修改全局 Git 配置；写入后会回读实际生效路径，若发现受管文件缺失/不可执行、本地已有自定义非受管 `core.hooksPath` 或被更高优先级的 `worktree` 级/命令行配置覆盖，工具会拒绝静默覆盖或误报启用并给出安全提示（仅本地自定义路径在人工确认后追加 `--force` 才替换）。独立克隆各有独立的 `.git/config`，需分别启用；linked worktree 默认共享主仓 `local` 配置，启用 `extensions.worktreeConfig=true` 时 `worktree` 级配置优先级高于 `local`，需由使用者显式管理。
 - **本地钩子（快速护栏，可被 `--no-verify` 跳过）**：`pre-commit` 在提交前离线拦截 `main` 直提、受管只读文件或局部受管区块篡改、`staging/` 临时文件、`.config/` 与疑似敏感凭据、非 `.github` 仓模板路径以及缺失 SHA-256 或未开启提交签名；`commit-msg` 离线校验 Conventional Commits 英文类型与中文摘要并拦截 AI 署名和提前关闭指令；`pre-push` 联网拦截向 `main` 推送/强推/删除、不合规分支名和落后于远端的过期提交。
 - **远端门禁（不可绕过的最终权威门禁）**：即使本地新克隆尚未启用钩子或提交时使用 `--no-verify` 跳过本地检查，GitHub Rulesets、`yantai/governance` 确定性规则检查、`yantai/auto-review` Ed25519 本地独立审查、仓库自有 CI（若有）与活跃组织管理员审批仍会在远端完整执行并阻断不合规合入。
 

@@ -52,6 +52,10 @@ function initConsumerFixture(): { root: string; remote: string; cleanup: () => v
   writeFiles(root, seedFiles('yantai-core'));
 
   assert.equal(run('git', ['add', '-A'], root).status, 0);
+  // 显式在 Git 索引中锁定受管钩子入口 100755 可执行位（与 Worker 树模式一致），确保新克隆测试无需手动 chmod。
+  for (const hook of ['pre-commit', 'commit-msg', 'pre-push']) {
+    assert.equal(run('git', ['update-index', '--chmod=+x', `${BRAND.hooksPath}/${hook}`], root).status, 0);
+  }
   assert.equal(run('git', ['commit', '-m', 'chore: 初始化消费仓夹具'], root).status, 0);
   assert.equal(run('git', ['push', '-u', 'origin', 'main'], root).status, 0);
 
@@ -353,12 +357,6 @@ test('AC-1：两个独立新克隆均检测到未启用钩子，确认后仅改�
     const cloneB = join(base, 'clone-b');
     assert.equal(run('git', ['clone', fx.remote, cloneA], base, isoEnv).status, 0);
     assert.equal(run('git', ['clone', fx.remote, cloneB], base, isoEnv).status, 0);
-    // 确保克隆自带可执行位，避免因文件权限导致测试波动。
-    for (const clone of [cloneA, cloneB]) {
-      for (const hook of ['pre-commit', 'commit-msg', 'pre-push']) {
-        chmodSync(join(clone, BRAND.hooksPath, hook), 0o755);
-      }
-    }
     const globalBefore = readFileSync(globalCfg, 'utf8');
 
     const doctorA = join(cloneA, BRAND.hooksPath, 'doctor.ts');
@@ -604,9 +602,6 @@ test('AC-3：离线临时仓开启钩子后真实 SSH 签名合规提交通过�
 
     const clone = join(base, 'offline-clone');
     assert.equal(run('git', ['clone', fx.remote, clone], base, isoEnv).status, 0);
-    for (const hook of ['pre-commit', 'commit-msg', 'pre-push']) {
-      chmodSync(join(clone, BRAND.hooksPath, hook), 0o755);
-    }
 
     assert.equal(run('git', ['config', '--local', 'user.name', 'Test User'], clone, isoEnv).status, 0);
     assert.equal(run('git', ['config', '--local', 'user.email', 'test@example.com'], clone, isoEnv).status, 0);
@@ -656,6 +651,169 @@ test('AC-3：离线临时仓开启钩子后真实 SSH 签名合规提交通过�
     assert.equal(okCommit.status, 0, okCommit.stderr);
     const verify = run('git', ['verify-commit', 'HEAD'], clone, isoEnv);
     assert.equal(verify.status, 0, verify.stderr);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('worktree 配置覆盖与命令行覆盖时不得误报启用，受管钩子缺文件或不可执行时拒绝启用', () => {
+  const fx = initConsumerFixture();
+  const base = dirname(fx.root);
+  const globalCfg = join(base, 'global.gitconfig');
+  writeFileSync(globalCfg, '', 'utf8');
+  const isoEnv = {
+    GIT_CONFIG_GLOBAL: globalCfg,
+    GIT_CONFIG_NOSYSTEM: '1',
+    HOME: base,
+    XDG_CONFIG_HOME: join(base, 'xdg'),
+  };
+
+  try {
+    // 1. 真实 linked worktree + extensions.worktreeConfig=true 覆盖 core.hooksPath。
+    const mainClone = join(base, 'main-clone');
+    const linkedWt = join(base, 'linked-wt');
+    assert.equal(run('git', ['clone', fx.remote, mainClone], base, isoEnv).status, 0);
+    assert.equal(run('git', ['config', '--local', 'extensions.worktreeConfig', 'true'], mainClone, isoEnv).status, 0);
+    assert.equal(run('git', ['worktree', 'add', '-b', 'feat/60-wt', linkedWt], mainClone, isoEnv).status, 0);
+    assert.equal(run('git', ['config', '--worktree', 'core.hooksPath', '.custom-wt-hooks'], linkedWt, isoEnv).status, 0);
+
+    const wtDoctor = join(linkedWt, BRAND.hooksPath, 'doctor.ts');
+
+    // 1a. local 未设置但 worktree 覆盖为自定义路径：只读失败且 --init 返回 conflict，不写 local 也不改 worktree。
+    const wtCheck1 = JSON.parse(run(process.execPath, [wtDoctor, '--json'], linkedWt, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string; suggestion?: string }>;
+    };
+    const wtHooks1 = wtCheck1.checks.find((c) => c.id === 'core-hooks-path');
+    assert.equal(wtHooks1?.ok, false);
+    assert.match(wtHooks1?.detail ?? '', /worktree/);
+    assert.match(wtHooks1?.detail ?? '', /\.custom-wt-hooks/);
+    assert.match(wtHooks1?.suggestion ?? '', /--worktree/);
+
+    const wtInit1 = run(process.execPath, [wtDoctor, '--init', '--json'], linkedWt, isoEnv);
+    assert.equal(wtInit1.status, 1);
+    const wtInit1Json = JSON.parse(wtInit1.stdout) as {
+      ok: boolean;
+      init: { status: string; ok: boolean; effectiveHooksPath: string; effectiveScope: string };
+    };
+    assert.equal(wtInit1Json.ok, false);
+    assert.equal(wtInit1Json.init.ok, false);
+    assert.equal(wtInit1Json.init.status, 'conflict');
+    assert.equal(wtInit1Json.init.effectiveHooksPath, '.custom-wt-hooks');
+    assert.equal(wtInit1Json.init.effectiveScope, 'worktree');
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], linkedWt, isoEnv).stdout.trim(), '');
+    assert.equal(run('git', ['config', '--worktree', '--get', 'core.hooksPath'], linkedWt, isoEnv).stdout.trim(), '.custom-wt-hooks');
+
+    // 1b. 即使 local 已设为受管路径，被 worktree 覆盖时仍不得误报 unchanged 或自检通过。
+    assert.equal(run('git', ['config', '--local', 'core.hooksPath', BRAND.hooksPath], linkedWt, isoEnv).status, 0);
+    const wtCheck2 = JSON.parse(run(process.execPath, [wtDoctor, '--json'], linkedWt, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    assert.equal(wtCheck2.checks.find((c) => c.id === 'core-hooks-path')?.ok, false);
+    assert.match(wtCheck2.checks.find((c) => c.id === 'core-hooks-path')?.detail ?? '', /worktree/);
+
+    const wtInit2 = run(process.execPath, [wtDoctor, '--init', '--force', '--json'], linkedWt, isoEnv);
+    assert.equal(wtInit2.status, 1);
+    const wtInit2Json = JSON.parse(wtInit2.stdout) as { init: { status: string; ok: boolean } };
+    assert.equal(wtInit2Json.init.ok, false);
+    assert.equal(wtInit2Json.init.status, 'conflict');
+    assert.equal(run('git', ['config', '--worktree', '--get', 'core.hooksPath'], linkedWt, isoEnv).stdout.trim(), '.custom-wt-hooks');
+
+    // 1c. worktree 级配置指向受管路径时，识别为实际生效且 --init 幂等。
+    assert.equal(run('git', ['config', '--worktree', 'core.hooksPath', BRAND.hooksPath], linkedWt, isoEnv).status, 0);
+    const wtCheck3 = JSON.parse(run(process.execPath, [wtDoctor, '--json'], linkedWt, isoEnv).stdout) as {
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    assert.equal(wtCheck3.checks.find((c) => c.id === 'core-hooks-path')?.ok, true);
+    assert.match(wtCheck3.checks.find((c) => c.id === 'core-hooks-path')?.detail ?? '', /worktree/);
+    const wtInit3 = JSON.parse(run(process.execPath, [wtDoctor, '--init', '--json'], linkedWt, isoEnv).stdout) as {
+      init: { status: string; ok: boolean; effectiveScope: string };
+    };
+    assert.equal(wtInit3.init.ok, true);
+    assert.equal(wtInit3.init.status, 'unchanged');
+    assert.equal(wtInit3.init.effectiveScope, 'worktree');
+
+    // 1d. 命令行临时覆盖（GIT_CONFIG_COUNT）也必须阻止误报启用。
+    const cmdEnv = {
+      ...isoEnv,
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: '.cmd-override-hooks',
+    };
+    const cmdInit = run(process.execPath, [wtDoctor, '--init', '--json'], linkedWt, cmdEnv);
+    assert.equal(cmdInit.status, 1);
+    const cmdInitJson = JSON.parse(cmdInit.stdout) as {
+      init: { status: string; ok: boolean; effectiveScope: string };
+      checks: Array<{ id: string; ok: boolean }>;
+    };
+    assert.equal(cmdInitJson.init.ok, false);
+    assert.equal(cmdInitJson.init.status, 'conflict');
+    assert.equal(cmdInitJson.init.effectiveScope, 'command');
+    assert.equal(cmdInitJson.checks.find((c) => c.id === 'core-hooks-path')?.ok, false);
+
+    // 2. 受管钩子文件缺失或不可执行时，自检报告缺失且 --init 拒绝写入 core.hooksPath。
+    const brokenClone = join(base, 'broken-clone');
+    assert.equal(run('git', ['clone', fx.remote, brokenClone], base, isoEnv).status, 0);
+    const brokenDoctor = join(brokenClone, BRAND.hooksPath, 'doctor.ts');
+
+    // 2a. 缺失 hook-runner.ts
+    const runnerPath = join(brokenClone, BRAND.hooksPath, 'hook-runner.ts');
+    const runnerBackup = readFileSync(runnerPath, 'utf8');
+    rmSync(runnerPath);
+    const missRunnerRes = run(process.execPath, [brokenDoctor, '--init', '--json'], brokenClone, isoEnv);
+    assert.equal(missRunnerRes.status, 1);
+    const missRunnerJson = JSON.parse(missRunnerRes.stdout) as {
+      init: { status: string; ok: boolean; message: string };
+      checks: Array<{ id: string; ok: boolean; detail: string }>;
+    };
+    assert.equal(missRunnerJson.init.ok, false);
+    assert.equal(missRunnerJson.init.status, 'incomplete-hooks');
+    assert.match(missRunnerJson.init.message, /hook-runner\.ts/);
+    assert.equal(missRunnerJson.checks.find((c) => c.id === 'managed-hooks-files')?.ok, false);
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], brokenClone, isoEnv).stdout.trim(), '');
+    writeFileSync(runnerPath, runnerBackup, 'utf8');
+
+    // 2b. 缺失入口 pre-commit
+    const preCommitPath = join(brokenClone, BRAND.hooksPath, 'pre-commit');
+    const preCommitBackup = readFileSync(preCommitPath, 'utf8');
+    rmSync(preCommitPath);
+    const missEntryRes = run(process.execPath, [brokenDoctor, '--init', '--json'], brokenClone, isoEnv);
+    assert.equal(missEntryRes.status, 1);
+    const missEntryJson = JSON.parse(missEntryRes.stdout) as {
+      init: { status: string; ok: boolean; message: string };
+      checks: Array<{ id: string; ok: boolean }>;
+    };
+    assert.equal(missEntryJson.init.status, 'incomplete-hooks');
+    assert.match(missEntryJson.init.message, /pre-commit/);
+    assert.equal(missEntryJson.checks.find((c) => c.id === 'managed-hooks-files')?.ok, false);
+    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], brokenClone, isoEnv).stdout.trim(), '');
+    writeFileSync(preCommitPath, preCommitBackup, 'utf8');
+    chmodSync(preCommitPath, 0o755);
+
+    // 2c. 非 Windows 平台入口缺少可执行权限（0644）
+    if (process.platform !== 'win32') {
+      const commitMsgPath = join(brokenClone, BRAND.hooksPath, 'commit-msg');
+      chmodSync(commitMsgPath, 0o644);
+      const nonExecRes = run(process.execPath, [brokenDoctor, '--init', '--json'], brokenClone, isoEnv);
+      assert.equal(nonExecRes.status, 1);
+      const nonExecJson = JSON.parse(nonExecRes.stdout) as {
+        init: { status: string; ok: boolean; message: string };
+        checks: Array<{ id: string; ok: boolean; detail: string }>;
+      };
+      assert.equal(nonExecJson.init.status, 'incomplete-hooks');
+      assert.match(nonExecJson.init.message, /commit-msg/);
+      assert.equal(nonExecJson.checks.find((c) => c.id === 'managed-hooks-files')?.ok, false);
+      assert.match(nonExecJson.checks.find((c) => c.id === 'managed-hooks-files')?.detail ?? '', /可执行权限/);
+      assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], brokenClone, isoEnv).stdout.trim(), '');
+
+      chmodSync(commitMsgPath, 0o755);
+      const fixedRes = JSON.parse(run(process.execPath, [brokenDoctor, '--init', '--json'], brokenClone, isoEnv).stdout) as {
+        init: { status: string; ok: boolean };
+        checks: Array<{ id: string; ok: boolean }>;
+      };
+      assert.equal(fixedRes.init.ok, true);
+      assert.equal(fixedRes.init.status, 'enabled');
+      assert.equal(fixedRes.checks.find((c) => c.id === 'managed-hooks-files')?.ok, true);
+    }
   } finally {
     fx.cleanup();
   }

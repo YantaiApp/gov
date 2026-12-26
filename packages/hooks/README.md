@@ -9,7 +9,7 @@
   - `pre-commit`（不联网）：拦截 `main` 直提、未授权修改受管只读文件与局部受管区块（区块外改动不误报）、`staging/` 临时文件、明文密钥文件、非 SHA-256 或未开启提交签名，并串联 `.github/gov-ext/hooks/pre-commit.ts`。
   - `commit-msg`：校验 Conventional Commits 英文类型加中文摘要、拦截全 AI 工具署名（含 Unicode 归一化与同形字绕过）及提交说明中的关闭指令，并串联扩展钩子。
   - `pre-push`（联网）：拦截向 `main` 推送/强推/删除、不合规分支名以及落后于远端的过期提交，并串联扩展钩子。
-- `scripts/doctor.ts`：环境自检与本地钩子初始化脚本，默认无参数时严格只读，支持 `--json` 输出；校验 Node.js >= 24、Git >= 2.40、SHA-256 对象格式、Git 作者身份与 SSH 提交签名（及 Windows 下的 `gpg.ssh.program`）、`core.hooksPath` 与 `gh` 登录状态，绝不读取私钥内容。显式传入 `--init`（或别名 `--enable-hooks`）时仅更改当前仓库本地 `core.hooksPath` 且幂等，不修改全局 Git 配置；检测到已有自定义非受管本地 `core.hooksPath` 时拒绝静默覆盖并给出安全提示，仅在显式追加 `--force` 时才覆盖。
+- `scripts/doctor.ts`：环境自检与本地钩子初始化脚本，默认无参数时严格只读，支持 `--json` 输出；校验 Node.js >= 24、Git >= 2.40、SHA-256 对象格式、Git 作者身份与 SSH 提交签名（及 Windows 下的 `gpg.ssh.program`）、`core.hooksPath` 实际生效路径与作用域、受管钩子文件完整性与可执行权限（`pre-commit`、`commit-msg`、`pre-push` 与 `hook-runner.ts`，非 Windows 平台校验入口可执行位）以及 `gh` 登录状态，绝不读取私钥内容。显式传入 `--init`（或别名 `--enable-hooks`）时仅更改当前仓库本地 `core.hooksPath` 且幂等，不修改全局 Git 配置；写入后会回读实际生效路径，检测到自定义非受管本地路径、更高优先级覆盖（如 `extensions.worktreeConfig=true` 下的 `worktree` 级或命令行临时覆盖）或受管钩子文件缺失/不可执行时均拒绝静默覆盖或误报启用并给出安全提示（仅本地自定义路径允许显式追加 `--force` 覆盖）。
 - `index.ts`：导出 `loadHookFiles()`，供受管文件生成器将钩子脚本纳入 `.github/gov/MANIFEST.json`。
 
 ## 每次新克隆初始化与自检
@@ -24,6 +24,8 @@
   2. 确认后启用（仅改本仓本地配置，可重复运行）：`node packages/hooks/scripts/doctor.ts --init`（等效于 `git config --local core.hooksPath packages/hooks/scripts`）
 
 如果当前仓库本地已配置自定义非受管 `core.hooksPath`，`doctor.ts --init` 会拒绝静默覆盖并保持原配置不变；请先检查既有钩子脚本（消费仓如需保留可迁移至 `.github/gov-ext/hooks/`），确认替换后再显式执行 `--init --force`。如果仅全局配置了其他 `core.hooksPath`，`--init` 只会写入当前仓库本地配置进行覆盖，不会修改全局 Git 配置。
+
+**独立 clone 与 linked worktree 的配置作用域差异**：独立克隆各自拥有独立的 `.git/config`，需分别执行初始化；linked worktree 默认与主仓库共享同一份 `local`（`.git/config`）配置，但当仓库启用了 `extensions.worktreeConfig=true` 且设置了 `git config --worktree core.hooksPath` 时，`worktree` 级配置优先级高于 `local`。`doctor.ts` 会通过 `git config --show-scope` 核对实际生效作用域，不会静默修改 `worktree` 级配置，也不会在被更高优先级覆盖时误报启用成功。
 
 ## 本地钩子与远端门禁的分工
 
