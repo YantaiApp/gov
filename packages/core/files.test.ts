@@ -69,16 +69,25 @@ test('受管文件包含完整三端自动引入入口且 MANIFEST.json 不包�
   assert.ok(files['AGENTS.md'].includes('checkpoint.md'));
   assert.ok(files['AGENTS.md'].includes('awaiting-auto-review'));
   assert.ok(files['AGENTS.md'].includes('合理推测与失败阻塞项'));
+  assert.ok(files['AGENTS.md'].includes('仅实施'));
+  assert.ok(files['AGENTS.md'].includes('只读审查'));
+  assert.ok(files['AGENTS.md'].includes('1–2 分钟'));
+  assert.ok(files['AGENTS.md'].includes('自主评估修正'));
   assert.ok(files[STAGING_README_PATH].includes('checkpoint.md'));
   assert.ok(files[STAGING_README_PATH].includes('跨设备兜底'));
+  assert.ok(files[STAGING_README_PATH].includes('仅**实施 Sub-Agent**'));
+  assert.ok(files[STAGING_README_PATH].includes('只读审查 Worktree'));
   for (const prefix of ['REQ', 'NFR', 'US', 'ADR', 'POC', 'RFC', 'AC', 'TC', 'RT', 'RISK', 'DRILL', 'INC']) {
     assert.ok(files['AGENTS.md'].includes(`\`${prefix}\``), `AGENTS.md 缺少编号前缀 ${prefix}`);
   }
   assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('严格不补 0'));
   assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('awaiting-auto-review'));
   assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('checkpoint.md'));
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('1–2 分钟'));
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('自主评估修正'));
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('显式禁止清单'));
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('合理推测与失败阻塞项'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('只读审查 Worktree'));
 });
 
 test('mergeManagedFile 拒绝篡改受管文件并保留局部受管块外的自定义配置', () => {
@@ -102,6 +111,19 @@ test('mergeManagedFile 拒绝篡改受管文件并保留局部受管块外的自
     mergeManagedFile('AGENTS.md', unknownVersion, desired['AGENTS.md'], 'yantai-core').action,
     'conflict'
   );
+
+  // 存量消费仓 staging/README.md 迁移双场景：无旧文件时创建，已有无自校验头旧文件时 fail-closed 返回 conflict。
+  assert.equal(
+    mergeManagedFile(STAGING_README_PATH, null, desired[STAGING_README_PATH], 'yantai-core').action,
+    'create'
+  );
+  const legacyStagingConflict = mergeManagedFile(
+    STAGING_README_PATH,
+    '# 本仓自建的旧 staging 说明\n',
+    desired[STAGING_README_PATH],
+    'yantai-core'
+  );
+  assert.equal(legacyStagingConflict.action, 'conflict');
 
   const settingsMerged = mergeManagedFile(
     MANAGED_SETTINGS_PATH,

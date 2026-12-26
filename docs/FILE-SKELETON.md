@@ -79,9 +79,11 @@ docs/
 └── en/                          # 多语言预留（BCP 47 目录，镜像同名文件）
 ```
 
-### 6.2 消费仓本地 `staging/` 骨架（不入仓）
+### 6.2 消费仓本地 `staging/` 骨架与存量迁移（不入仓）
 
-除受管的 `staging/README.md` 外全部忽略：按 `staging/issue-<N>/{notes,review,evidence,tmp}` 与 `staging/scratch/` 组织；约定 `staging/issue-<N>/notes/checkpoint.md` 为滚动检查点（每完成子阶段、通过 `AC-*` 或遇阻塞时立即原地更新，新会话启动交叉校准后自动接力；跨设备通过远端分支与 Issue 评论兜底）。严禁存放私钥、API Key 或明文 Secret；Issue 关闭并归档脱敏证据后删除对应目录。
+除受管的 `staging/README.md` 外全部忽略：按 `staging/issue-<N>/{notes,review,evidence,tmp}` 与 `staging/scratch/` 组织；约定 `staging/issue-<N>/notes/checkpoint.md` 为绑定 Issue、角色、分支与授权范围的滚动检查点（仅实施 Sub-Agent 可续跑与更新，主会话仅调度汇报，全新独立只读审查 Worktree 严禁接续实施；跨设备通过远端分支与 Issue 评论兜底）。严禁存放私钥、API Key 或明文 Secret；Issue 关闭并归档脱敏证据后删除对应目录。
+
+**存量消费仓已有非受管 `staging/README.md` 时的迁移路径**：`mergeManagedFile` 对缺少 `yantai:managed-file` 自校验头的既有 `staging/README.md` 按 fail-closed 返回 `conflict` 并零写入中止（防止静默覆盖用户自定义说明）。人工迁移步骤为：（1）将原文件中的项目说明备份至 `PROJECT.md` 或 `docs/`；（2）通过常规 PR 删除旧的非受管 `staging/README.md`；（3）合并后由管理员评论 `/yantai sync` 生成 `M0.x` 补丁 PR 接入受管 `staging/README.md`。
 
 ### 6.3 工作区外层 `.config/` 与 `.worktrees/`（不入任何 Git 仓库）
 

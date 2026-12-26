@@ -98,4 +98,5 @@ gh pr comment <pr号> -R YantaiApp/<repo> --body "/yantai revoke"
 - **Webhook 丢事件或限流**：核对 GitHub App 投递记录与 Cloudflare 队列积压/死信队列；必要时重投原事件或在 Issue 评论 `/yantai sync`，或等待下一轮定时巡检。
 - **本地审查提交返回 `401`/`409`**：核对本机私钥与 Worker `REVIEW_VERIFIER_PUBLIC_KEY` 是否匹配、系统时钟是否准确、`headSha` 是否已因新提交过期、是否触发撤销需重新签发，或 `nonce` 是否重复使用。严禁移除 `yantai/auto-review` 或 `yantai/governance` 必需检查强行放行。
 - **配置漂移**：定时巡检检出非受管漂移时会输出脱敏日志并幂等维护唯一告警 Issue；核实原因后通过 `/yantai sync` 或审批后的回退 PR 恢复。
+- **存量仓非受管 `staging/README.md` 同步冲突**：若旧消费仓此前已自建无 `yantai:managed-file` 自校验头的 `staging/README.md`，`/yantai sync` 会按 fail-closed 返回 `conflict` 且零写入中止。人工迁移步骤为：（1）将原文件中的自定义说明备份至 `PROJECT.md` 或 `docs/`；（2）通过常规 PR 删除旧的 `staging/README.md`；（3）合并后由管理员评论 `/yantai sync` 生成 `M0.x` 补丁 PR 接入受管 `staging/README.md`。
 - **凭据疑似泄露**：立即在 Cloudflare 侧关闭熔断开关停用自动合并，吊销并轮换受影响 App 私钥或 Webhook/队列密钥及本地审查 Ed25519 密钥对，审计受影响时间窗内的提交与合并记录后重新验收。
