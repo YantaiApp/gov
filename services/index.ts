@@ -20,11 +20,13 @@ import {
   markOutboxInvalidPayload,
   prepareWebhookDeliveryForEnqueue,
   pruneExpiredDeliveries,
+  reconcileTerminalOutboxWithDeliveries,
   recordDelivery,
   requeueDeliveryProcessing,
   type D1Like,
   type EscalatedDelivery,
   type RetryableOutboxEntry,
+  type UnalertedManualDelivery,
 } from './db.ts';
 import { createGitHubGateway, type FourAppCredentials, type GitHubGateway } from './github-client.ts';
 import { DEFAULT_HOOK_FILES } from './hook-bundle.ts';
@@ -264,6 +266,11 @@ export type DeliveryCompensationSummary = Readonly<{
   alertsCreated: number;
 }>;
 
+function formatDeliveryAlertMarker(item: UnalertedManualDelivery): string {
+  const version = item.fenceToken ? item.fenceToken.slice(0, 12) : item.updatedAt;
+  return `<!-- yantai:delivery-alert:${item.deliveryId}@${version} -->`;
+}
+
 export async function runDeliveryCompensationCron(
   ctx: OrchestratorContext,
   env: Pick<WorkerEnv, 'DB' | 'GOVERNANCE_QUEUE' | 'QUEUE_SECRET'>,
@@ -277,6 +284,7 @@ export async function runDeliveryCompensationCron(
   const log = options.logger ?? ((level, msg) => console[level](msg));
   const secrets = options.secrets ?? [env.QUEUE_SECRET];
 
+  await reconcileTerminalOutboxWithDeliveries(env.DB, nowIso);
   const candidates = await listRetryableOutboxDeliveries(env.DB, nowIso);
   let enqueued = 0;
   let enqueueFailed = 0;
@@ -369,9 +377,10 @@ export async function runDeliveryCompensationCron(
   }
 
   let alertsCreated = 0;
+  let alertAttempts = 0;
   const unalerted = await listUnalertedManualDeliveries(env.DB);
   if (unalerted.length > 0) {
-    const byRepo = new Map<string, EscalatedDelivery[]>();
+    const byRepo = new Map<string, UnalertedManualDelivery[]>();
     for (const item of unalerted) {
       const list = byRepo.get(item.repository) ?? [];
       list.push(item);
@@ -381,15 +390,34 @@ export async function runDeliveryCompensationCron(
     try {
       const openIssues = await ctx.gh.listIssues(BRAND.govRepo, 'open');
       for (const [repoName, items] of byRepo.entries()) {
-        if (alertsCreated >= DELIVERY_ALERT_MAX_ISSUES_PER_RUN) break;
+        if (alertAttempts >= DELIVERY_ALERT_MAX_ISSUES_PER_RUN) break;
         const title = `[投递异常] ${BRAND.orgName}/${repoName}`;
         const existing = openIssues.find((issue) => issue.title === title);
-        const lines = items.map(
-          (item) =>
-            `- \`${item.deliveryId}\` | \`${item.event}:${item.action}\` | \`${item.reason}\` | \`${item.receivedAt}\``
-        );
         try {
           if (existing) {
+            const notInBody = items.filter((item) => !existing.body.includes(formatDeliveryAlertMarker(item)));
+            const alreadyPublished = items.filter((item) => existing.body.includes(formatDeliveryAlertMarker(item)));
+            let toPublish = notInBody;
+            if (notInBody.length > 0) {
+              const comments = await ctx.gh.listPullComments(BRAND.govRepo, existing.number, 1, 100);
+              const nextToPublish: UnalertedManualDelivery[] = [];
+              for (const item of notInBody) {
+                const marker = formatDeliveryAlertMarker(item);
+                if (comments.some((c) => c.body.includes(marker))) {
+                  alreadyPublished.push(item);
+                } else {
+                  nextToPublish.push(item);
+                }
+              }
+              toPublish = nextToPublish;
+            }
+            if (alreadyPublished.length > 0) {
+              await markManualDeliveriesAlerted(env.DB, alreadyPublished, nowIso);
+            }
+            if (toPublish.length === 0) {
+              continue;
+            }
+            if (alertAttempts >= DELIVERY_ALERT_MAX_ISSUES_PER_RUN) break;
             if (!ctx.gh.createIssueComment) {
               log(
                 'error',
@@ -397,18 +425,30 @@ export async function runDeliveryCompensationCron(
               );
               continue;
             }
+            const commentLines = toPublish.map(
+              (item) =>
+                `- \`${item.deliveryId}\` | \`${item.event}:${item.action}\` | \`${item.reason}\` | \`${item.receivedAt}\` ${formatDeliveryAlertMarker(item)}`
+            );
+            alertAttempts += 1;
             await ctx.gh.createIssueComment(
               BRAND.govRepo,
               existing.number,
               [
                 '新增需人工核验的投递异常（仅含脱敏元数据）：',
                 '',
-                ...lines,
+                ...commentLines,
                 '',
                 '请按 `docs/OPERATIONS.md` 第 6 节排查；严禁粘贴原始载荷、评论原文或密钥。',
               ].join('\n')
             );
+            await markManualDeliveriesAlerted(env.DB, toPublish, nowIso);
+            alertsCreated += 1;
           } else {
+            const lines = items.map(
+              (item) =>
+                `- \`${item.deliveryId}\` | \`${item.event}:${item.action}\` | \`${item.reason}\` | \`${item.receivedAt}\` ${formatDeliveryAlertMarker(item)}`
+            );
+            alertAttempts += 1;
             await ctx.gh.createIssue(BRAND.govRepo, {
               title,
               body: [
@@ -431,13 +471,9 @@ export async function runDeliveryCompensationCron(
               labels: ['governance'],
               type: 'Bug',
             });
+            await markManualDeliveriesAlerted(env.DB, items, nowIso);
+            alertsCreated += 1;
           }
-          await markManualDeliveriesAlerted(
-            env.DB,
-            items.map((item) => item.deliveryId),
-            nowIso
-          );
-          alertsCreated += 1;
         } catch (error) {
           const rawMsg = error instanceof Error ? error.message : String(error);
           const safeMsg = redactLogText(rawMsg, secrets).slice(0, 400);

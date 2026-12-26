@@ -31,6 +31,7 @@ import {
   completeDeliveryProcessing,
   getLatestRevocationAt,
   isAutomationEnabled,
+  markManualDeliveriesAlerted,
   markOutboxEnqueueFailed,
   prepareWebhookDeliveryForEnqueue,
   pruneExpiredDeliveries,
@@ -293,6 +294,15 @@ function makeFakeGitHub() {
       const list = issueComments.get(key) ?? [];
       list.push(body);
       issueComments.set(key, list);
+      const prList = prComments.get(key) ?? [];
+      prList.push({
+        id: prList.length + 1,
+        authorLogin: `${BRAND.appSlugs.admin}[bot]`,
+        body,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      prComments.set(key, prList);
       actions.push(`issue:comment:${key}`);
     },
     closeIssue: async (name, issueNumber) => {
@@ -4169,8 +4179,8 @@ test('AC-1/AC-2/AC-3 ChatGPT 复审回归：第 5 次失步宽限、持久化 al
     ).run(id, ts);
   }
 
-  // 3a. 先插入 3 个待告警仓库且 createIssue 正常 -> 单轮严格受限于 DELIVERY_ALERT_MAX_ISSUES_PER_RUN (2)，第 3 仓留待下轮；
-  //     同时覆盖 createIssue 瞬时失败不阻断其他仓库且保留 alerted_at = NULL。
+  // 3a. 4 个待告警仓库且 r1 的 createIssue 瞬时失败 -> 单轮严格按「实际写尝试 <= 2」截断：
+  //     Round 1 尝试 r1（失败）与 r2（成功），alertsCreated = 1，r1/r3/r4 保持 alerted_at = NULL。
   let failR1Create = true;
   const r4 = seedReadyPr(fake, 'yantai-cg4', 24);
   await recordDelivery(db, {
@@ -4196,7 +4206,7 @@ test('AC-1/AC-2/AC-3 ChatGPT 复审回归：第 5 次失步宽限、持久化 al
     },
   };
   const round1 = await runDeliveryCompensationCron({ ...ctx, gh: flakyCreateGh }, baseEnv, { now, logger: (_l, m) => logs.push(m) });
-  assert.equal(round1.alertsCreated, 2, 'r1 瞬时失败不阻断 r2 与 r3，且严格受单轮上限 2 截断');
+  assert.equal(round1.alertsCreated, 1, 'r1 失败计入写尝试预算，Round 1 仅尝试 r1（失败）与 r2（成功）');
   assert.equal(
     (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-fetch-exhaust'`).get() as { alerted_at: string | null }).alerted_at,
     null
@@ -4204,21 +4214,28 @@ test('AC-1/AC-2/AC-3 ChatGPT 复审回归：第 5 次失步宽限、持久化 al
   assert.ok(
     (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-r2-man'`).get() as { alerted_at: string | null }).alerted_at
   );
-  assert.ok(
-    (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-r3-man'`).get() as { alerted_at: string | null }).alerted_at
+  assert.equal(
+    (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-r3-man'`).get() as { alerted_at: string | null }).alerted_at,
+    null,
+    '超出单轮 2 次写尝试预算的 r3 必须保持 alerted_at = NULL 待下轮续跑'
   );
   assert.equal(
     (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-r4-man'`).get() as { alerted_at: string | null }).alerted_at,
     null,
-    '超出单轮 2 仓预算的 r4 必须保持 alerted_at = NULL 待下轮续跑'
+    '超出单轮 2 次写尝试预算的 r4 必须保持 alerted_at = NULL 待下轮续跑'
   );
 
-  // 3b. 下一轮自动补齐 r1 与 r4 的 Issue 并写入 alerted_at。
+  // 3b. Round 2 自动补齐 r1 与 r3 的 Issue（alertsCreated = 2）；Round 3 补齐 r4（alertsCreated = 1）。
   const round2 = await runDeliveryCompensationCron(ctx, baseEnv, { now, logger: (_l, m) => logs.push(m) });
   assert.equal(round2.alertsCreated, 2);
   assert.ok(
     (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-fetch-exhaust'`).get() as { alerted_at: string | null }).alerted_at
   );
+  assert.ok(
+    (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-r3-man'`).get() as { alerted_at: string | null }).alerted_at
+  );
+  const round3Budget = await runDeliveryCompensationCron(ctx, baseEnv, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal(round3Budget.alertsCreated, 1);
   assert.ok(
     (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-r4-man'`).get() as { alerted_at: string | null }).alerted_at
   );
@@ -4235,8 +4252,8 @@ test('AC-1/AC-2/AC-3 ChatGPT 复审回归：第 5 次失步宽限、持久化 al
   });
   raw.prepare(`UPDATE deliveries SET status = 'failed' WHERE delivery_id = 'cg-r1-new-man'`).run();
   raw.prepare(
-    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, alerted_at, updated_at, last_error)
-     VALUES ('cg-r1-new-man', 'manual_required', NULL, 5, NULL, ?, 'processing_timeout:expired')`
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, fence_token, alerted_at, updated_at, last_error)
+     VALUES ('cg-r1-new-man', 'manual_required', NULL, 5, 'fence-new-1234', NULL, ?, 'processing_timeout:expired')`
   ).run(now());
   const round3 = await runDeliveryCompensationCron(ctx, baseEnv, { now, logger: (_l, m) => logs.push(m) });
   assert.equal(round3.alertsCreated, 1);
@@ -4247,24 +4264,124 @@ test('AC-1/AC-2/AC-3 ChatGPT 复审回归：第 5 次失步宽限、持久化 al
   const appendedComments = fake.issueComments.get(`${BRAND.govRepo}#${r1AlertIssue.number}`) ?? [];
   assert.equal(appendedComments.length, 1);
   assert.ok(appendedComments[0].includes('cg-r1-new-man'));
+  assert.ok(appendedComments[0].includes('yantai:delivery-alert:cg-r1-new-man@fence-new-12'));
   assert.ok(
     (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-r1-new-man'`).get() as { alerted_at: string | null }).alerted_at
   );
 
+  // 3d. 跨系统幂等：
+  //     - 建 Issue 成功但 D1 markManualDeliveriesAlerted 失败 -> 下轮命中 existing.body 稳定标记补确认，零重复建单/评论；
+  //     - 追加评论成功但 D1 markManualDeliveriesAlerted 失败 -> 下轮命中 listPullComments 稳定标记补确认，零重复评论；
+  //     - 版本绑定：旧 fenceToken 不能确认新版本的 manual_required 记录。
+  const r5 = seedReadyPr(fake, 'yantai-cg5', 25);
+  await recordDelivery(db, {
+    deliveryId: 'cg-r5-idem',
+    event: 'pull_request',
+    action: 'opened',
+    repository: r5.name,
+    receivedAt: now(),
+  });
+  raw.prepare(`UPDATE deliveries SET status = 'failed' WHERE delivery_id = 'cg-r5-idem'`).run();
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, fence_token, alerted_at, updated_at, last_error)
+     VALUES ('cg-r5-idem', 'manual_required', NULL, 5, 'fence-r5-aaaa', NULL, ?, 'enqueue_retries_exhausted:exhausted')`
+  ).run(now());
+  const failAlertAckDb: D1Like = {
+    prepare: (sql) => db.prepare(sql),
+    batch: async () => {
+      throw new Error('simulated alerted_at write failure');
+    },
+  };
+  const idemIssueFail = await runDeliveryCompensationCron(ctx, { ...baseEnv, DB: failAlertAckDb }, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal(idemIssueFail.alertsCreated, 0);
+  const r5IssuesAfterFail = (fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === `[投递异常] YantaiApp/${r5.name}`);
+  assert.equal(r5IssuesAfterFail.length, 1);
+  assert.equal(
+    (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-r5-idem'`).get() as { alerted_at: string | null }).alerted_at,
+    null
+  );
+  const idemIssueRecover = await runDeliveryCompensationCron(ctx, baseEnv, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal(idemIssueRecover.alertsCreated, 0, '已由 existing.body 标记补确认，零新 GitHub 写请求');
+  assert.equal(
+    (fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === `[投递异常] YantaiApp/${r5.name}`).length,
+    1
+  );
+  assert.equal((fake.issueComments.get(`${BRAND.govRepo}#${r5IssuesAfterFail[0].number}`) ?? []).length, 0);
+  assert.ok(
+    (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-r5-idem'`).get() as { alerted_at: string | null }).alerted_at
+  );
+
+  await recordDelivery(db, {
+    deliveryId: 'cg-r5-cmt-idem',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: r5.name,
+    receivedAt: now(),
+  });
+  raw.prepare(`UPDATE deliveries SET status = 'failed' WHERE delivery_id = 'cg-r5-cmt-idem'`).run();
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, fence_token, alerted_at, updated_at, last_error)
+     VALUES ('cg-r5-cmt-idem', 'manual_required', NULL, 5, 'fence-r5-bbbb', NULL, ?, 'processing_timeout:expired')`
+  ).run(now());
+  await runDeliveryCompensationCron(ctx, { ...baseEnv, DB: failAlertAckDb }, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal((fake.issueComments.get(`${BRAND.govRepo}#${r5IssuesAfterFail[0].number}`) ?? []).length, 1);
+  assert.equal(
+    (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-r5-cmt-idem'`).get() as { alerted_at: string | null }).alerted_at,
+    null
+  );
+  const idemCmtRecover = await runDeliveryCompensationCron(ctx, baseEnv, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal(idemCmtRecover.alertsCreated, 0);
+  assert.equal((fake.issueComments.get(`${BRAND.govRepo}#${r5IssuesAfterFail[0].number}`) ?? []).length, 1);
+  assert.ok(
+    (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-r5-cmt-idem'`).get() as { alerted_at: string | null }).alerted_at
+  );
+
+  // 版本绑定断言：旧 fenceToken 不得确认新版本 manual_required。
+  await recordDelivery(db, {
+    deliveryId: 'cg-version-bind',
+    event: 'pull_request',
+    action: 'opened',
+    repository: r5.name,
+    receivedAt: now(),
+  });
+  raw.prepare(`UPDATE deliveries SET status = 'failed' WHERE delivery_id = 'cg-version-bind'`).run();
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, fence_token, alerted_at, updated_at, last_error)
+     VALUES ('cg-version-bind', 'manual_required', NULL, 5, 'fence-current-999', NULL, ?, 'enqueue_retries_exhausted:exhausted')`
+  ).run(now());
+  const wrongFenceConfirmed = await markManualDeliveriesAlerted(
+    db,
+    [{ deliveryId: 'cg-version-bind', fenceToken: 'fence-stale-000', updatedAt: now() }],
+    now()
+  );
+  assert.equal(wrongFenceConfirmed, 0);
+  assert.equal(
+    (raw.prepare(`SELECT alerted_at FROM delivery_outbox WHERE delivery_id = 'cg-version-bind'`).get() as { alerted_at: string | null }).alerted_at,
+    null
+  );
+  const rightFenceConfirmed = await markManualDeliveriesAlerted(
+    db,
+    [{ deliveryId: 'cg-version-bind', fenceToken: 'fence-current-999', updatedAt: now() }],
+    now()
+  );
+  assert.equal(rightFenceConfirmed, 1);
+
   // 4. 新版→旧版→新版账本对齐回归：
-  // 4a. 旧版期间已将 deliveries 标为 done（未同步 delivery_outbox）-> 切回新版后重复消息与同 ID HTTP 重投均零副作用。
+  // 4a. 旧版期间已将 deliveries 标为 done（未同步 delivery_outbox）-> 切回新版后重复消息与同 ID HTTP 重投均零副作用，
+  //     且将 delivery_outbox 收敛为 done、清空 payload_json 并对齐终态时间，可被 30 天保留策略正常回收。
+  const oldDoneTs = '2026-10-01T00:00:00.000Z';
   await recordDelivery(db, {
     deliveryId: 'cg-rollback-done',
     event: 'pull_request',
     action: 'opened',
     repository: r1.name,
-    receivedAt: '2026-12-26T13:30:00.000Z',
+    receivedAt: oldDoneTs,
   });
   raw.prepare(
     `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, updated_at)
-     VALUES ('cg-rollback-done', 'enqueued', '{"k":"v"}', 1, '2026-12-26T13:30:00.000Z')`
-  ).run();
-  raw.prepare(`UPDATE deliveries SET status = 'done' WHERE delivery_id = 'cg-rollback-done'`).run();
+     VALUES ('cg-rollback-done', 'enqueued', '{"k":"v"}', 1, ?)`
+  ).run(now());
+  raw.prepare(`UPDATE deliveries SET status = 'done', processed_at = ? WHERE delivery_id = 'cg-rollback-done'`).run(oldDoneTs);
   const checksBefore = fake.actions.filter((a) => a.startsWith('check:')).length;
   const rbDupEnv = await signQueueEnvelope(QUEUE_SECRET, {
     deliveryId: 'cg-rollback-done',
@@ -4273,14 +4390,54 @@ test('AC-1/AC-2/AC-3 ChatGPT 复审回归：第 5 次失步宽限、持久化 al
     repository: r1.name,
     repositoryId: r1.id,
     prNumber: 21,
-    receivedAt: '2026-12-26T13:30:00.000Z',
+    receivedAt: oldDoneTs,
   });
   let rbAcked = false;
   await worker.queue({ messages: [{ body: rbDupEnv, ack: () => { rbAcked = true; }, retry: () => {} }] }, baseEnv);
   assert.equal(rbAcked, true);
   assert.equal(fake.actions.filter((a) => a.startsWith('check:')).length, checksBefore);
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT state, payload_json, updated_at FROM delivery_outbox WHERE delivery_id = 'cg-rollback-done'`).get() as object) },
+    { state: 'done', payload_json: null, updated_at: oldDoneTs }
+  );
+  const prunedRb = await pruneExpiredDeliveries(db, '2026-11-26T00:00:00.000Z');
+  assert.ok(prunedRb >= 1);
+  assert.equal(raw.prepare(`SELECT 1 FROM deliveries WHERE delivery_id = 'cg-rollback-done'`).get(), undefined);
+  assert.equal(raw.prepare(`SELECT 1 FROM delivery_outbox WHERE delivery_id = 'cg-rollback-done'`).get(), undefined);
+
+  // 4c. 定时补偿也会收敛旧版已 done 但 outbox 仍滞留 enqueued 的记录。
+  await recordDelivery(db, {
+    deliveryId: 'cg-rollback-cron',
+    event: 'pull_request',
+    action: 'opened',
+    repository: r1.name,
+    receivedAt: oldDoneTs,
+  });
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, updated_at)
+     VALUES ('cg-rollback-cron', 'enqueued', '{"legacy":"payload"}', 1, ?)`
+  ).run(now());
+  raw.prepare(`UPDATE deliveries SET status = 'done', processed_at = ? WHERE delivery_id = 'cg-rollback-cron'`).run(oldDoneTs);
+  await runDeliveryCompensationCron(ctx, baseEnv, { now, logger: (_l, m) => logs.push(m) });
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT state, payload_json, updated_at FROM delivery_outbox WHERE delivery_id = 'cg-rollback-cron'`).get() as object) },
+    { state: 'done', payload_json: null, updated_at: oldDoneTs }
+  );
+
+  await recordDelivery(db, {
+    deliveryId: 'cg-rollback-http',
+    event: 'pull_request',
+    action: 'opened',
+    repository: r1.name,
+    receivedAt: oldDoneTs,
+  });
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, updated_at)
+     VALUES ('cg-rollback-http', 'enqueued', '{"k":"v"}', 1, ?)`
+  ).run(now());
+  raw.prepare(`UPDATE deliveries SET status = 'done', processed_at = ? WHERE delivery_id = 'cg-rollback-http'`).run(oldDoneTs);
   const rbHttp = await worker.fetch(
-    await makeSignedWebhookRequest('pull_request', 'cg-rollback-done', {
+    await makeSignedWebhookRequest('pull_request', 'cg-rollback-http', {
       action: 'opened',
       repository: { id: r1.id, name: r1.name },
       pull_request: { number: 21 },
@@ -4289,6 +4446,10 @@ test('AC-1/AC-2/AC-3 ChatGPT 复审回归：第 5 次失步宽限、持久化 al
   );
   assert.equal(rbHttp.status, 202);
   assert.equal((await rbHttp.json() as { duplicate?: boolean }).duplicate, true);
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT state, payload_json, updated_at FROM delivery_outbox WHERE delivery_id = 'cg-rollback-http'`).get() as object) },
+    { state: 'done', payload_json: null, updated_at: oldDoneTs }
+  );
 
   // 4b. 旧版期间新增的 queued 行（无 outbox）-> 切回新版后可经同 ID 验签重投补齐并正常完成。
   await recordDelivery(db, {

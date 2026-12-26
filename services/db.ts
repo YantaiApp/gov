@@ -47,6 +47,12 @@ export type EscalatedDelivery = Readonly<{
   detail: string;
 }>;
 
+export type UnalertedManualDelivery = EscalatedDelivery &
+  Readonly<{
+    fenceToken: string | null;
+    updatedAt: string;
+  }>;
+
 export type RetryableOutboxEntry = Readonly<{
   deliveryId: string;
   event: string;
@@ -268,6 +274,9 @@ export async function prepareWebhookDeliveryForEnqueue(
     .first<OutboxRow>();
 
   if (existingDelivery.status === 'done' || existingOutbox?.state === 'done') {
+    if (existingDelivery.status === 'done' && existingOutbox && existingOutbox.state !== 'done') {
+      await convergeOutboxIfDeliveryDone(db, input.deliveryId, input.nowIso);
+    }
     return { action: 'duplicate' };
   }
 
@@ -631,6 +640,9 @@ async function resolveClaimConflict(
     .first<{ state: DeliveryOutboxState; claim_expires_at: string | null }>();
 
   if (delivery?.status === 'done' || outbox?.state === 'done') {
+    if (delivery?.status === 'done' && outbox && outbox.state !== 'done') {
+      await convergeOutboxIfDeliveryDone(db, deliveryId, nowIso);
+    }
     return { claimed: false, reason: 'already_done' };
   }
   if (outbox?.state === 'manual_required') {
@@ -674,6 +686,9 @@ export async function claimDeliveryForProcessing(
     .first<{ state: DeliveryOutboxState; claim_expires_at: string | null }>();
 
   if (delivery?.status === 'done' || outbox?.state === 'done') {
+    if (delivery?.status === 'done' && outbox && outbox.state !== 'done') {
+      await convergeOutboxIfDeliveryDone(db, input.deliveryId, input.nowIso);
+    }
     return { claimed: false, reason: 'already_done' };
   }
   if (outbox?.state === 'manual_required') {
@@ -1030,7 +1045,7 @@ export async function escalateStuckAndUnrecoverableDeliveries(
         `SELECT o.delivery_id, d.event, d.action, d.repository, d.received_at
          FROM delivery_outbox o
          INNER JOIN deliveries d ON d.delivery_id = o.delivery_id
-         WHERE o.state = 'processing' AND o.claim_expires_at <= ?
+         WHERE o.state = 'processing' AND o.claim_expires_at <= ? AND d.status != 'done'
          ORDER BY o.updated_at ASC
          LIMIT ?`
       )
@@ -1211,7 +1226,7 @@ export async function escalateStuckAndUnrecoverableDeliveries(
         `SELECT o.delivery_id, d.event, d.action, d.repository, d.received_at
          FROM delivery_outbox o
          INNER JOIN deliveries d ON d.delivery_id = o.delivery_id
-         WHERE o.state = 'failed' AND o.updated_at <= ?
+         WHERE o.state = 'failed' AND o.updated_at <= ? AND d.status != 'done'
          ORDER BY o.updated_at ASC
          LIMIT ?`
       )
@@ -1274,7 +1289,8 @@ export async function escalateStuckAndUnrecoverableDeliveries(
         `SELECT o.delivery_id, d.event, d.action, d.repository, d.received_at
          FROM delivery_outbox o
          INNER JOIN deliveries d ON d.delivery_id = o.delivery_id
-         WHERE (
+         WHERE d.status != 'done'
+           AND (
              (o.state IN ('pending', 'enqueued') AND o.payload_json IS NULL)
              OR (
                o.state = 'pending' AND o.attempt_count >= ?
@@ -1381,22 +1397,82 @@ function parseEscalationReason(lastError: string | null): DeliveryEscalationReas
   return 'invalid_payload';
 }
 
+export async function convergeOutboxIfDeliveryDone(
+  db: D1Like,
+  deliveryId: string,
+  nowIso: string
+): Promise<boolean> {
+  const fenceToken = crypto.randomUUID();
+  const res = await db
+    .prepare(
+      `UPDATE delivery_outbox
+       SET state = 'done',
+           payload_json = NULL,
+           claim_token = NULL,
+           claim_expires_at = NULL,
+           fence_token = ?,
+           next_retry_at = NULL,
+           last_error = NULL,
+           updated_at = COALESCE(
+             (SELECT COALESCE(processed_at, received_at) FROM deliveries WHERE delivery_id = ?),
+             ?
+           )
+       WHERE delivery_id = ?
+         AND state != 'done'
+         AND EXISTS (SELECT 1 FROM deliveries WHERE delivery_id = ? AND status = 'done')`
+    )
+    .bind(fenceToken, deliveryId, nowIso, deliveryId, deliveryId)
+    .run();
+  return (res.meta?.changes ?? 0) === 1;
+}
+
+export async function reconcileTerminalOutboxWithDeliveries(
+  db: D1Like,
+  nowIso: string
+): Promise<number> {
+  const fenceToken = crypto.randomUUID();
+  const res = await db
+    .prepare(
+      `UPDATE delivery_outbox
+       SET state = 'done',
+           payload_json = NULL,
+           claim_token = NULL,
+           claim_expires_at = NULL,
+           fence_token = ?,
+           next_retry_at = NULL,
+           last_error = NULL,
+           updated_at = COALESCE(
+             (SELECT COALESCE(d.processed_at, d.received_at) FROM deliveries d WHERE d.delivery_id = delivery_outbox.delivery_id),
+             ?
+           )
+       WHERE state != 'done'
+         AND EXISTS (
+           SELECT 1 FROM deliveries d
+           WHERE d.delivery_id = delivery_outbox.delivery_id AND d.status = 'done'
+         )`
+    )
+    .bind(fenceToken, nowIso)
+    .run();
+  return res.meta?.changes ?? 0;
+}
+
 export async function listUnalertedManualDeliveries(
   db: D1Like,
   limit = DELIVERY_COMPENSATION_BATCH_LIMIT
-): Promise<readonly EscalatedDelivery[]> {
+): Promise<readonly UnalertedManualDelivery[]> {
   const { results } = await db
     .prepare(
-      `SELECT o.delivery_id, d.event, d.action, d.repository, d.received_at, o.last_error
+      `SELECT o.delivery_id, d.event, d.action, d.repository, d.received_at, o.last_error, o.fence_token, o.updated_at
        FROM delivery_outbox o
        INNER JOIN deliveries d ON d.delivery_id = o.delivery_id
        WHERE o.state = 'manual_required'
          AND o.alerted_at IS NULL
+         AND d.status != 'done'
        ORDER BY o.updated_at ASC
        LIMIT ?`
     )
     .bind(limit)
-    .all<EscalationCandidateRow & { last_error: string | null }>();
+    .all<EscalationCandidateRow & { last_error: string | null; fence_token: string | null; updated_at: string }>();
 
   return results.map((row) => {
     const reason = parseEscalationReason(row.last_error);
@@ -1408,27 +1484,36 @@ export async function listUnalertedManualDeliveries(
       receivedAt: row.received_at,
       reason,
       detail: row.last_error ?? reason,
+      fenceToken: row.fence_token ?? null,
+      updatedAt: row.updated_at,
     };
   });
 }
 
 export async function markManualDeliveriesAlerted(
   db: D1Like,
-  deliveryIds: readonly string[],
+  items: readonly Pick<UnalertedManualDelivery, 'deliveryId' | 'fenceToken' | 'updatedAt'>[],
   nowIso: string
-): Promise<void> {
-  if (deliveryIds.length === 0) return;
-  await db.batch(
-    deliveryIds.map((id) =>
+): Promise<number> {
+  if (items.length === 0) return 0;
+  const results = await db.batch(
+    items.map((item) =>
       db
         .prepare(
           `UPDATE delivery_outbox
            SET alerted_at = ?
-           WHERE delivery_id = ? AND state = 'manual_required' AND alerted_at IS NULL`
+           WHERE delivery_id = ?
+             AND state = 'manual_required'
+             AND alerted_at IS NULL
+             AND (
+               (? IS NOT NULL AND fence_token = ?)
+               OR (? IS NULL AND fence_token IS NULL AND updated_at = ?)
+             )`
         )
-        .bind(nowIso, id)
+        .bind(nowIso, item.deliveryId, item.fenceToken, item.fenceToken, item.fenceToken, item.updatedAt)
     )
   );
+  return results.reduce((sum, r) => sum + (r.meta?.changes ?? 0), 0);
 }
 
 export async function pruneExpiredDeliveries(db: D1Like, cutoffIso: string): Promise<number> {
