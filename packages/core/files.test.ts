@@ -51,7 +51,10 @@ test('受管文件包含完整三端自动引入入口且 MANIFEST.json 不包�
     assert.ok(files[entry].includes(`${BRAND.managedDir}/GOVERNANCE.md`));
     assert.ok(files[entry].includes(`${BRAND.managedDir}/AGENTS-POLICY.md`));
   }
-  assert.ok(files['AGENTS.md'].includes('核心开发理念与启动自检'));
+  assert.ok(files['AGENTS.md'].includes('置顶硬禁令'));
+  assert.ok(files['AGENTS.md'].includes('只能在 `PROJECT.md`'));
+  assert.ok(files['AGENTS.md'].includes('1. 启动自检与中断恢复'));
+  assert.ok(files['AGENTS.md'].includes('6. Issue-Driven 端到端流程与不可突破红线'));
   assert.ok(files['AGENTS.md'].includes('Karpathy'));
   assert.equal(Object.hasOwn(files, STAGING_README_PATH), true);
   assert.equal(isManagedPath(STAGING_README_PATH), true);
@@ -60,12 +63,15 @@ test('受管文件包含完整三端自动引入入口且 MANIFEST.json 不包�
   assert.ok(MANAGED_GITIGNORE_BLOCK.includes('/.worktrees/'));
   assert.ok(MANAGED_GITIGNORE_BLOCK.includes('/staging/*'));
   assert.ok(MANAGED_GITIGNORE_BLOCK.includes('!/staging/README.md'));
-  assert.ok(files['AGENTS.md'].includes('治理内容来源索引'));
+  assert.ok(files['AGENTS.md'].includes('治理内容来源与文件权限总表'));
   assert.ok(files['AGENTS.md'].includes('显式禁止清单'));
   assert.ok(files['AGENTS.md'].includes('docs/'));
   assert.ok(files['AGENTS.md'].includes('staging/README.md'));
-  assert.ok(files['AGENTS.md'].includes('端到端 Issue-Driven 开发流程'));
-  assert.ok(files['AGENTS.md'].includes('客观据实、不迎合不臆断'));
+  assert.ok(files['AGENTS.md'].includes('先评估再处理、不迎合不吹捧'));
+  assert.ok(files['AGENTS.md'].includes('显式同意'));
+  assert.ok(files['AGENTS.md'].includes('/tmp/'));
+  assert.ok(files['AGENTS.md'].includes('%TEMP%'));
+  assert.ok(files['AGENTS.md'].includes('文件骨架'));
   assert.ok(files['AGENTS.md'].includes('checkpoint.md'));
   assert.ok(files['AGENTS.md'].includes('awaiting-auto-review'));
   assert.ok(files['AGENTS.md'].includes('合理推测与失败阻塞项'));
@@ -88,6 +94,9 @@ test('受管文件包含完整三端自动引入入口且 MANIFEST.json 不包�
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('显式禁止清单'));
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('合理推测与失败阻塞项'));
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('只读审查 Worktree'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('先评估再处理'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('/tmp/'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('%TEMP%'));
 });
 
 test('mergeManagedFile 拒绝篡改受管文件并保留局部受管块外的自定义配置', () => {
