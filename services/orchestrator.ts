@@ -31,6 +31,7 @@ import {
   evaluateGovernance,
   formatCheckRunActionId,
   parseApprovalComment,
+  parsePrIssueReferences,
   type ButtonApprovalInput,
   type GovernanceEvaluation,
   type ReviewSubmissionPayload,
@@ -39,14 +40,32 @@ import {
   acquireRepoLease,
   getLatestRevocationAt,
   getOnboardingProgress,
+  getSweepCursor,
   isAutomationEnabled,
   recordRevocation,
   releaseRepoLease,
+  resetSweepCursor,
   saveOnboardingProgress,
+  upsertSweepCursor,
   type D1Like,
 } from './db.ts';
-import type { GitHubGateway, MilestoneSummary, OpenIssueSummary, RepoDetails } from './github-client.ts';
+import type { GitHubGateway, MilestoneSummary, OpenIssueSummary, PullRequestDetail, RepoDetails } from './github-client.ts';
 import type { QueueEventPayload } from './security.ts';
+
+export const WORKER_SUBREQUEST_HARD_LIMIT = 46;
+export const MERGE_FINALIZE_RESERVE = 8;
+
+export class SubrequestBudgetExceededError extends Error {
+  readonly used: number;
+  readonly limit: number;
+
+  constructor(used: number, limit: number) {
+    super(`单次调用子请求已达硬上限 ${used}/${limit}，已主动熔断并留待下轮续跑`);
+    this.name = 'SubrequestBudgetExceededError';
+    this.used = used;
+    this.limit = limit;
+  }
+}
 
 export type OrchestratorContext = Readonly<{
   db: D1Like;
@@ -55,6 +74,9 @@ export type OrchestratorContext = Readonly<{
   reviewerAppId: number;
   hookFiles?: Readonly<Record<string, string>>;
   now?: () => string;
+  getSubrequestCount?: () => number;
+  subrequestHardLimit?: number;
+  logger?: (level: 'info' | 'error', message: string) => void;
 }>;
 
 export type OnboardingResult = Readonly<{
@@ -107,9 +129,21 @@ export type SubmitReviewResult =
 const AWAITING_APPROVAL_LABEL = BRAND.labelAwaitingApproval;
 const SYNC_CMD_RE = /^\/yantai\s+sync$/;
 const M0_PATCH_RE = /^M0\.(\d+)\b/;
+const LEASE_BUSY_REASON = '仓库当前正由其他任务持有租约';
 // 单轮 /yantai sync 标签写入预算：为鉴权、安全/Actions 对齐、Ruleset 详情/更新、文件读取与回读预留安全余量，避免触及 50 次 subrequest 上限。
 const CONSUMER_SYNC_LABEL_MAX_WRITES = 6;
 const GOV_SYNC_LABEL_MAX_WRITES = 20;
+// 单次依赖变化事件的有界查询与重评预算：超出安全边界时停止扩展并记录脱敏日志，交由 */15 * * * * PR 巡检兜底。
+export const DEPENDENCY_MAX_BLOCKING_ISSUES = 100;
+export const DEPENDENCY_MAX_TARGET_REPOS = 5;
+export const DEPENDENCY_MAX_OPEN_PRS_PER_REPO = 100;
+export const DEPENDENCY_MAX_PR_REEVALS_PER_EVENT = 2;
+export const DEPENDENCY_EVENT_SUBREQUEST_BUDGET = WORKER_SUBREQUEST_HARD_LIMIT;
+export const DEPENDENCY_PR_REEVAL_RESERVE = 30;
+const PR_SWEEP_CURSOR_KEY = 'pr_sweep';
+const SWEEP_PAGE_SIZE = 100;
+const SWEEP_PR_RESERVE = 30;
+const SWEEP_CLEAN_START_MAX_USED = 6;
 
 function summarizeConfigReconcile(labelRes: ReconcileLabelsResult): {
   configReconciled: boolean;
@@ -692,7 +726,7 @@ export async function processPullRequest(
     if (options?.retryOnLeaseBusy) {
       throw new Error(`仓库 ${repo.name} 正由其他任务持有租约，等待队列重试`);
     }
-    return { action: 'skipped', reason: '仓库当前正由其他任务持有租约' };
+    return { action: 'skipped', reason: LEASE_BUSY_REASON };
   }
 
   try {
@@ -836,29 +870,221 @@ async function processPullRequestLocked(
     return { action: 'blocked', evaluation, reason: '缺少有效的 headSha' };
   }
 
-  const mergeSha = await ctx.gh.squashMergePullRequest(repoName, prNumber, evaluation.headSha, pr.title);
-  try {
-    await ctx.gh.deleteBranch(repoName, pr.headRef);
-  } catch {
-    // 删除源分支瞬时失败不得阻断已合入 PR 的显式关单，且仓库已启用 delete_branch_on_merge。
-  }
-  // yantai-merger 按四权分立不具备 issues:write，合并成功后由 yantai-admin 显式关闭 Closes 关联单与开放的 M0.x 补丁里程碑。
-  if (
-    evaluation.issueRef &&
-    evaluation.issueRef.closesIssue &&
-    evaluation.issueRef.repo.toLowerCase() === repoName.toLowerCase()
-  ) {
-    const closed = await ctx.gh.closeIssue(repoName, evaluation.issueRef.number);
-    // 按治理规范每个 M0.x 补丁里程碑仅包含单张补丁单，补丁单关闭后即可关闭该里程碑。
-    if (
-      closed.milestone &&
-      closed.milestone.state !== 'closed' &&
-      M0_PATCH_RE.test(closed.milestone.title)
-    ) {
-      await ctx.gh.closeMilestone(repoName, closed.milestone.number);
+  const shouldCloseIssue =
+    Boolean(evaluation.issueRef) &&
+    evaluation.issueRef!.closesIssue &&
+    evaluation.issueRef!.repo.toLowerCase() === repoName.toLowerCase();
+
+  // 合并前末段预算准入预留：剩余硬预算不足以完成合并 + 删分支 + 关单/关里程碑时绝不发起不可逆合并。
+  if (ctx.getSubrequestCount) {
+    const hardLimit = ctx.subrequestHardLimit ?? WORKER_SUBREQUEST_HARD_LIMIT;
+    const used = ctx.getSubrequestCount();
+    if (hardLimit - used < MERGE_FINALIZE_RESERVE) {
+      throw new SubrequestBudgetExceededError(used, hardLimit);
     }
   }
+
+  const mergeSha = await ctx.gh.squashMergePullRequest(repoName, prNumber, evaluation.headSha, pr.title);
+  const log = ctx.logger ?? ((level, msg) => console[level](msg));
+  try {
+    try {
+      await ctx.gh.deleteBranch(repoName, pr.headRef);
+    } catch (error) {
+      if (error instanceof SubrequestBudgetExceededError) throw error;
+      // 删除源分支瞬时失败不得阻断已合入 PR 的显式关单，且仓库已启用 delete_branch_on_merge。
+    }
+    // yantai-merger 按四权分立不具备 issues:write，合并成功后由 yantai-admin 显式关闭 Closes 关联单与开放的 M0.x 补丁里程碑。
+    if (shouldCloseIssue && evaluation.issueRef) {
+      const closed = await ctx.gh.closeIssue(repoName, evaluation.issueRef.number);
+      // 按治理规范每个 M0.x 补丁里程碑仅包含单张补丁单，补丁单关闭后即可关闭该里程碑。
+      if (
+        closed.milestone &&
+        closed.milestone.state !== 'closed' &&
+        M0_PATCH_RE.test(closed.milestone.title)
+      ) {
+        await ctx.gh.closeMilestone(repoName, closed.milestone.number);
+      }
+    }
+  } catch (error) {
+    if (error instanceof SubrequestBudgetExceededError) {
+      const issueLabel =
+        shouldCloseIssue && evaluation.issueRef ? `${repoName}#${evaluation.issueRef.number}` : 'none';
+      log(
+        'error',
+        `[yantai-worker] merge_finalize_budget_interrupted repo=${repoName} pr=${prNumber} issue=${issueLabel} merge_sha=${mergeSha} used=${error.used} limit=${error.limit}`
+      );
+      return {
+        action: 'merged',
+        evaluation,
+        mergeSha,
+        reason: '合并已完成，但收尾阶段触及子请求硬预算，请人工核验关单与里程碑',
+      };
+    }
+    throw error;
+  }
   return { action: 'merged', evaluation, mergeSha };
+}
+
+function estimatePrSubrequests(action: PrProcessResult['action']): number {
+  if (action === 'blocked') return 14;
+  if (action === 'awaiting-human') return 24;
+  if (action === 'merged' || action === 'merge-disabled') return 30;
+  return 3;
+}
+
+async function handleDependencyChangeEvent(
+  ctx: OrchestratorContext,
+  payload: QueueEventPayload
+): Promise<string> {
+  if (
+    typeof payload.issueNumber !== 'number' ||
+    !Number.isSafeInteger(payload.issueNumber) ||
+    payload.issueNumber <= 0
+  ) {
+    return 'dependency:ignored';
+  }
+
+  const eventRepo = await ctx.gh.getRepo(payload.repository);
+  if (payload.repositoryId > 0 && payload.repositoryId !== eventRepo.id) {
+    return 'dependency:ignored';
+  }
+  const check = isCompliantPublicRepo(eventRepo, true);
+  if (!check.ok) {
+    return 'dependency:skipped';
+  }
+
+  const reasons: string[] = [];
+  const addReason = (reason: string) => {
+    if (!reasons.includes(reason)) reasons.push(reason);
+  };
+
+  const targets = new Map<string, { repo: string; issueKeys: Set<string> }>();
+  const addTarget = (repoName: string, issueNum: number) => {
+    const repoKey = repoName.toLowerCase();
+    let entry = targets.get(repoKey);
+    if (!entry) {
+      entry = { repo: repoName, issueKeys: new Set<string>() };
+      targets.set(repoKey, entry);
+    }
+    entry.issueKeys.add(`${repoKey}#${issueNum}`);
+  };
+  addTarget(eventRepo.name, payload.issueNumber);
+
+  const hardLimit = ctx.subrequestHardLimit ?? DEPENDENCY_EVENT_SUBREQUEST_BUDGET;
+  let estimatedSubrequests = 3 + (payload.event === 'issues' ? 1 : 0);
+  const remainingBudget = (): number =>
+    hardLimit - (ctx.getSubrequestCount ? ctx.getSubrequestCount() : estimatedSubrequests);
+
+  const evaluated: string[] = [];
+  let deferred = 0;
+
+  try {
+    // 阻塞单关闭或重开时，通过原生 dependencies/blocking 反查本仓及跨仓被阻塞的 Issue（有界单页）。
+    if (payload.event === 'issues' && ctx.gh.listBlocking) {
+      const blocking = await ctx.gh.listBlocking(
+        BRAND.orgName,
+        eventRepo.name,
+        payload.issueNumber,
+        1,
+        DEPENDENCY_MAX_BLOCKING_ISSUES
+      );
+      if (blocking.length >= DEPENDENCY_MAX_BLOCKING_ISSUES) {
+        addReason('blocking-limit-reached');
+      }
+      for (const item of blocking) {
+        if (item.inaccessible || item.isPullRequest || !item.owner || !item.repo || !item.number) {
+          continue;
+        }
+        if (item.owner.toLowerCase() !== BRAND.orgName.toLowerCase()) continue;
+        if (!Number.isSafeInteger(item.number) || item.number <= 0) continue;
+        if (!validateRepoName(item.repo).ok) continue;
+        addTarget(item.repo, item.number);
+      }
+    }
+
+    const eventRepoKey = eventRepo.name.toLowerCase();
+    const orderedRepoKeys = [...targets.keys()].sort((a, b) => {
+      if (a === eventRepoKey) return -1;
+      if (b === eventRepoKey) return 1;
+      return a.localeCompare(b);
+    });
+    if (orderedRepoKeys.length > DEPENDENCY_MAX_TARGET_REPOS) {
+      addReason('target-repo-limit');
+    }
+    const selectedRepoKeys = orderedRepoKeys.slice(0, DEPENDENCY_MAX_TARGET_REPOS);
+
+    for (let repoIdx = 0; repoIdx < selectedRepoKeys.length; repoIdx++) {
+      if (evaluated.length >= DEPENDENCY_MAX_PR_REEVALS_PER_EVENT) {
+        addReason('pr-eval-limit');
+        deferred += selectedRepoKeys.length - repoIdx;
+        break;
+      }
+      if (remainingBudget() < DEPENDENCY_PR_REEVAL_RESERVE + 2) {
+        addReason('subrequest-budget');
+        deferred += selectedRepoKeys.length - repoIdx;
+        break;
+      }
+
+      const target = targets.get(selectedRepoKeys[repoIdx])!;
+      const openPrs = await ctx.gh.listOpenPullRequests(target.repo, 1, DEPENDENCY_MAX_OPEN_PRS_PER_REPO);
+      estimatedSubrequests += selectedRepoKeys[repoIdx] === eventRepoKey ? 1 : 2;
+      if (openPrs.length >= DEPENDENCY_MAX_OPEN_PRS_PER_REPO) {
+        addReason('open-prs-page-limit');
+      }
+
+      const matchedPrs = openPrs
+        .filter((pr) => {
+          if (pr.state !== 'open' || pr.draft) return false;
+          const parsed = parsePrIssueReferences(pr.title, pr.body, BRAND.orgName, target.repo);
+          if (!parsed.ok || !parsed.primary) return false;
+          if (parsed.primary.owner.toLowerCase() !== BRAND.orgName.toLowerCase()) return false;
+          return target.issueKeys.has(`${parsed.primary.repo.toLowerCase()}#${parsed.primary.number}`);
+        })
+        .sort((a, b) => a.number - b.number);
+
+      for (const pr of matchedPrs) {
+        if (evaluated.length >= DEPENDENCY_MAX_PR_REEVALS_PER_EVENT) {
+          addReason('pr-eval-limit');
+          deferred += 1;
+          continue;
+        }
+        if (remainingBudget() < DEPENDENCY_PR_REEVAL_RESERVE) {
+          addReason('subrequest-budget');
+          deferred += 1;
+          continue;
+        }
+        const res = await processPullRequest(ctx, target.repo, pr.number, undefined, {
+          leaseHolder: `dependency:${payload.deliveryId}`,
+          retryOnLeaseBusy: false,
+        });
+        estimatedSubrequests += estimatePrSubrequests(res.action);
+        if (res.action === 'skipped' && res.reason === LEASE_BUSY_REASON) {
+          addReason('lease-busy');
+          deferred += 1;
+          continue;
+        }
+        evaluated.push(`${target.repo}#${pr.number}:${res.action}`);
+      }
+    }
+  } catch (error) {
+    if (error instanceof SubrequestBudgetExceededError) {
+      addReason('subrequest-budget');
+      deferred += 1;
+    } else {
+      throw error;
+    }
+  }
+
+  if (reasons.length > 0) {
+    if (evaluated.length > 0) {
+      return `dependency:partial:${evaluated.join(',')}|deferred=${deferred}|reasons=${reasons.join(',')}`;
+    }
+    return `dependency:deferred:deferred=${deferred}|reasons=${reasons.join(',')}`;
+  }
+  if (evaluated.length === 0) {
+    return 'dependency:no-pr';
+  }
+  return `dependency:reeval:${evaluated.join(',')}`;
 }
 
 export async function handleQueueEvent(
@@ -879,6 +1105,14 @@ export async function handleQueueEvent(
       return `pr:${res.action}`;
     }
     return 'pr:ignored';
+  }
+
+  if (
+    (payload.event === 'issue_dependencies' &&
+      (payload.action === 'blocked_by_added' || payload.action === 'blocked_by_removed')) ||
+    (payload.event === 'issues' && (payload.action === 'closed' || payload.action === 'reopened'))
+  ) {
+    return handleDependencyChangeEvent(ctx, payload);
   }
 
   if (payload.event === 'issue_comment' && payload.action === 'created' && payload.commentAuthor && payload.commentBody) {
@@ -967,11 +1201,77 @@ export async function handleQueueEvent(
   return 'event:ignored';
 }
 
-export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly string[]> {
+export type RunPrSweepOptions = Readonly<{
+  hasCleanBudget?: boolean;
+}>;
+
+export async function runPrSweepCron(
+  ctx: OrchestratorContext,
+  options: RunPrSweepOptions = {}
+): Promise<readonly string[]> {
   const results: string[] = [];
   const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
-  const repos = await ctx.gh.listOrgRepos();
-  for (const listed of repos) {
+  const log = ctx.logger ?? ((level, msg) => console[level](msg));
+  const hardLimit = ctx.subrequestHardLimit ?? WORKER_SUBREQUEST_HARD_LIMIT;
+  const sweepStartUsed = ctx.getSubrequestCount ? ctx.getSubrequestCount() : 0;
+  const hasCleanBudget = options.hasCleanBudget ?? (ctx.getSubrequestCount ? sweepStartUsed === 0 : true);
+  const remainingBudget = (): number =>
+    ctx.getSubrequestCount ? hardLimit - ctx.getSubrequestCount() : hardLimit;
+
+  const saved = await getSweepCursor(ctx.db, PR_SWEEP_CURSOR_KEY);
+  const repoPage = saved?.repoPage ?? 1;
+  let resumeRepoName = saved?.repoName ?? null;
+  let resumePrPage = saved?.prPage ?? 1;
+  let resumeLastPrNumber = saved?.lastPrNumber ?? null;
+
+  let repos: readonly RepoDetails[];
+  try {
+    repos = await ctx.gh.listOrgRepos(repoPage, SWEEP_PAGE_SIZE);
+  } catch (error) {
+    if (error instanceof SubrequestBudgetExceededError) {
+      log(
+        'info',
+        `[yantai-worker] pr_sweep_budget_paused stage=list-repos repo_page=${repoPage} used=${error.used} limit=${error.limit}`
+      );
+      return results;
+    }
+    throw error;
+  }
+
+  if (repos.length === 0) {
+    if (repoPage > 1) {
+      await resetSweepCursor(ctx.db, PR_SWEEP_CURSOR_KEY, nowIso);
+    }
+    return results;
+  }
+
+  let startRepoIdx = 0;
+  if (resumeRepoName !== null) {
+    const foundIdx = repos.findIndex((r) => r.name.toLowerCase() === resumeRepoName!.toLowerCase());
+    if (foundIdx >= 0) {
+      startRepoIdx = foundIdx;
+    } else {
+      log(
+        'info',
+        `[yantai-worker] pr_sweep_cursor_repo_missing repo_page=${repoPage} missing_repo=${resumeRepoName}`
+      );
+      resumeRepoName = null;
+      resumePrPage = 1;
+      resumeLastPrNumber = null;
+    }
+  }
+
+  let processed = 0;
+
+  for (let rIdx = startRepoIdx; rIdx < repos.length; rIdx++) {
+    const listed = repos[rIdx];
+    const isResumedRepo =
+      rIdx === startRepoIdx &&
+      resumeRepoName !== null &&
+      listed.name.toLowerCase() === resumeRepoName.toLowerCase();
+    let prPage = isResumedRepo ? resumePrPage : 1;
+    let lastPrNumber = isResumedRepo ? resumeLastPrNumber : null;
+
     if (
       listed.owner.toLowerCase() !== BRAND.orgName.toLowerCase() ||
       listed.private ||
@@ -981,18 +1281,205 @@ export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly
     ) {
       continue;
     }
-    const repo = listed.objectFormat.toLowerCase() === 'unknown' ? await ctx.gh.getRepo(listed.name) : listed;
+
+    if (ctx.getSubrequestCount && remainingBudget() < SWEEP_PR_RESERVE + 2) {
+      await upsertSweepCursor(ctx.db, {
+        cursorKey: PR_SWEEP_CURSOR_KEY,
+        repoPage,
+        repoName: listed.name,
+        prPage,
+        lastPrNumber,
+        updatedAt: nowIso,
+      });
+      log(
+        'info',
+        `[yantai-worker] pr_sweep_budget_paused stage=before-repo repo_page=${repoPage} repo=${listed.name} pr_page=${prPage} last_pr=${lastPrNumber ?? 'none'}`
+      );
+      return results;
+    }
+
+    let repo: RepoDetails;
+    try {
+      repo = listed.objectFormat.toLowerCase() === 'unknown' ? await ctx.gh.getRepo(listed.name) : listed;
+    } catch (error) {
+      if (error instanceof SubrequestBudgetExceededError) {
+        await upsertSweepCursor(ctx.db, {
+          cursorKey: PR_SWEEP_CURSOR_KEY,
+          repoPage,
+          repoName: listed.name,
+          prPage,
+          lastPrNumber,
+          updatedAt: nowIso,
+        });
+        log(
+          'info',
+          `[yantai-worker] pr_sweep_budget_paused stage=get-repo repo_page=${repoPage} repo=${listed.name} used=${error.used} limit=${error.limit}`
+        );
+        return results;
+      }
+      throw error;
+    }
     const check = isCompliantPublicRepo(repo, true);
     if (!check.ok) continue;
-    const prs = await ctx.gh.listOpenPullRequests(repo.name);
-    for (const pr of prs) {
-      if (pr.draft) continue;
-      const res = await processPullRequest(ctx, repo.name, pr.number, undefined, {
-        leaseHolder: `cron:pr-sweep:${nowIso}`,
-        retryOnLeaseBusy: false,
+
+    for (;;) {
+      let prs: readonly PullRequestDetail[];
+      try {
+        prs = await ctx.gh.listOpenPullRequests(repo.name, prPage, SWEEP_PAGE_SIZE);
+      } catch (error) {
+        if (error instanceof SubrequestBudgetExceededError) {
+          await upsertSweepCursor(ctx.db, {
+            cursorKey: PR_SWEEP_CURSOR_KEY,
+            repoPage,
+            repoName: repo.name,
+            prPage,
+            lastPrNumber,
+            updatedAt: nowIso,
+          });
+          log(
+            'info',
+            `[yantai-worker] pr_sweep_budget_paused stage=list-prs repo_page=${repoPage} repo=${repo.name} pr_page=${prPage} last_pr=${lastPrNumber ?? 'none'} used=${error.used} limit=${error.limit}`
+          );
+          return results;
+        }
+        throw error;
+      }
+      if (prs.length === 0) {
+        break;
+      }
+
+      let startPrIdx = 0;
+      if (lastPrNumber !== null) {
+        const foundPrIdx = prs.findIndex((p) => p.number === lastPrNumber);
+        if (foundPrIdx >= 0) {
+          startPrIdx = foundPrIdx + 1;
+        } else {
+          const nextIdx = prs.findIndex((p) => p.number > lastPrNumber!);
+          startPrIdx = nextIdx === -1 ? prs.length : nextIdx;
+        }
+      }
+
+      for (let pIdx = startPrIdx; pIdx < prs.length; pIdx++) {
+        const pr = prs[pIdx];
+        if (pr.draft) {
+          lastPrNumber = pr.number;
+          continue;
+        }
+        const attemptRemaining = remainingBudget();
+        if (ctx.getSubrequestCount && attemptRemaining < SWEEP_PR_RESERVE) {
+          await upsertSweepCursor(ctx.db, {
+            cursorKey: PR_SWEEP_CURSOR_KEY,
+            repoPage,
+            repoName: repo.name,
+            prPage,
+            lastPrNumber,
+            updatedAt: nowIso,
+          });
+          log(
+            'info',
+            `[yantai-worker] pr_sweep_budget_paused stage=before-pr repo_page=${repoPage} repo=${repo.name} pr_page=${prPage} last_pr=${lastPrNumber ?? 'none'}`
+          );
+          return results;
+        }
+
+        const usedBeforePr = ctx.getSubrequestCount ? ctx.getSubrequestCount() : 0;
+        const usedInSweepBeforePr = usedBeforePr - sweepStartUsed;
+        // 仅在真正拥有干净独立预算（前置补偿未占用且本轮探测消耗未超上限）时才允许跳过极端超大 PR。
+        const attemptHasCleanFullBudget =
+          !ctx.getSubrequestCount ||
+          (hasCleanBudget && sweepStartUsed === 0 && usedInSweepBeforePr <= SWEEP_CLEAN_START_MAX_USED);
+        try {
+          const res = await processPullRequest(ctx, repo.name, pr.number, undefined, {
+            leaseHolder: `cron:pr-sweep:${nowIso}`,
+            retryOnLeaseBusy: false,
+          });
+          results.push(`${repo.name}#${pr.number}:${res.action}`);
+          processed += 1;
+          lastPrNumber = pr.number;
+          await upsertSweepCursor(ctx.db, {
+            cursorKey: PR_SWEEP_CURSOR_KEY,
+            repoPage,
+            repoName: repo.name,
+            prPage,
+            lastPrNumber,
+            updatedAt: nowIso,
+          });
+        } catch (error) {
+          if (error instanceof SubrequestBudgetExceededError) {
+            if (processed === 0 && attemptHasCleanFullBudget) {
+              // 单个超大 PR 在干净满预算下仍触及硬上限，记录高可见告警并推进游标跳过，避免永久阻塞后续 PR。
+              lastPrNumber = pr.number;
+              await upsertSweepCursor(ctx.db, {
+                cursorKey: PR_SWEEP_CURSOR_KEY,
+                repoPage,
+                repoName: repo.name,
+                prPage,
+                lastPrNumber,
+                updatedAt: nowIso,
+              });
+              log(
+                'error',
+                `[yantai-worker] pr_sweep_single_pr_skipped_budget repo_page=${repoPage} repo=${repo.name} pr=${pr.number} pr_page=${prPage} used=${error.used} limit=${error.limit} action=manual-followup-required`
+              );
+              results.push(`${repo.name}#${pr.number}:budget-skipped`);
+              return results;
+            }
+            await upsertSweepCursor(ctx.db, {
+              cursorKey: PR_SWEEP_CURSOR_KEY,
+              repoPage,
+              repoName: repo.name,
+              prPage,
+              lastPrNumber,
+              updatedAt: nowIso,
+            });
+            log(
+              'info',
+              `[yantai-worker] pr_sweep_budget_paused stage=mid-pr repo_page=${repoPage} repo=${repo.name} pr_page=${prPage} last_pr=${lastPrNumber ?? 'none'} used=${error.used} limit=${error.limit} clean_budget=${attemptHasCleanFullBudget}`
+            );
+            return results;
+          }
+          throw error;
+        }
+      }
+
+      if (prs.length < SWEEP_PAGE_SIZE) {
+        break;
+      }
+      prPage += 1;
+      lastPrNumber = null;
+      await upsertSweepCursor(ctx.db, {
+        cursorKey: PR_SWEEP_CURSOR_KEY,
+        repoPage,
+        repoName: repo.name,
+        prPage,
+        lastPrNumber: null,
+        updatedAt: nowIso,
       });
-      results.push(`${repo.name}#${pr.number}:${res.action}`);
     }
+
+    if (rIdx + 1 < repos.length) {
+      await upsertSweepCursor(ctx.db, {
+        cursorKey: PR_SWEEP_CURSOR_KEY,
+        repoPage,
+        repoName: repos[rIdx + 1].name,
+        prPage: 1,
+        lastPrNumber: null,
+        updatedAt: nowIso,
+      });
+    }
+  }
+
+  if (repos.length < SWEEP_PAGE_SIZE) {
+    await resetSweepCursor(ctx.db, PR_SWEEP_CURSOR_KEY, nowIso);
+  } else {
+    await upsertSweepCursor(ctx.db, {
+      cursorKey: PR_SWEEP_CURSOR_KEY,
+      repoPage: repoPage + 1,
+      repoName: null,
+      prPage: 1,
+      lastPrNumber: null,
+      updatedAt: nowIso,
+    });
   }
   return results;
 }

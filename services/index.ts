@@ -30,7 +30,15 @@ import {
 } from './db.ts';
 import { createGitHubGateway, type FourAppCredentials, type GitHubGateway } from './github-client.ts';
 import { DEFAULT_HOOK_FILES } from './hook-bundle.ts';
-import { handleQueueEvent, runDriftAuditCron, runPrSweepCron, submitExternalReview, type OrchestratorContext } from './orchestrator.ts';
+import {
+  SubrequestBudgetExceededError,
+  WORKER_SUBREQUEST_HARD_LIMIT,
+  handleQueueEvent,
+  runDriftAuditCron,
+  runPrSweepCron,
+  submitExternalReview,
+  type OrchestratorContext,
+} from './orchestrator.ts';
 import {
   MAX_REVIEW_BODY_BYTES,
   MAX_WEBHOOK_BODY_BYTES,
@@ -92,6 +100,7 @@ export type WorkerDeps = Readonly<{
   hookFiles?: Readonly<Record<string, string>>;
   now?: () => string;
   logger?: (level: 'info' | 'error', message: string) => void;
+  subrequestHardLimit?: number;
 }>;
 
 function loadCredentials(env: WorkerEnv): FourAppCredentials {
@@ -138,12 +147,23 @@ function buildMinimalProjection(
 ): QueueEventPayload | null {
   const action = typeof raw.action === 'string' ? raw.action : '';
   const repoObj = raw.repository as Record<string, unknown> | undefined;
+  const repoOwnerObj = repoObj?.owner as Record<string, unknown> | undefined;
   const repoName = typeof repoObj?.name === 'string' ? repoObj.name : '';
   const repoId = typeof repoObj?.id === 'number' ? repoObj.id : 0;
   if (!repoName || repoId <= 0) return null;
+  if (
+    (event === 'issue_dependencies' || event === 'issues') &&
+    typeof repoOwnerObj?.login === 'string' &&
+    repoOwnerObj.login.toLowerCase() !== BRAND.orgName.toLowerCase()
+  ) {
+    return null;
+  }
 
   const prObj = raw.pull_request as Record<string, unknown> | undefined;
   const issueObj = raw.issue as Record<string, unknown> | undefined;
+  const blockedIssueObj = raw.blocked_issue as Record<string, unknown> | undefined;
+  const blockedIssueRepoObj = raw.blocked_issue_repo as Record<string, unknown> | undefined;
+  const blockedIssueRepoOwner = blockedIssueRepoObj?.owner as Record<string, unknown> | undefined;
   const commentObj = raw.comment as Record<string, unknown> | undefined;
   const commentUser = commentObj?.user as Record<string, unknown> | undefined;
   const checkRunObj = raw.check_run as Record<string, unknown> | undefined;
@@ -155,6 +175,45 @@ function buildMinimalProjection(
   const requestedAction = raw.requested_action as Record<string, unknown> | undefined;
   const senderObj = raw.sender as Record<string, unknown> | undefined;
   const isPrComment = Boolean(issueObj?.pull_request);
+  let targetIssueNumber: number | undefined;
+  if (event === 'issue_dependencies') {
+    if (
+      typeof blockedIssueRepoOwner?.login === 'string' &&
+      blockedIssueRepoOwner.login.toLowerCase() !== BRAND.orgName.toLowerCase()
+    ) {
+      return null;
+    }
+    if (
+      typeof blockedIssueRepoObj?.name === 'string' &&
+      blockedIssueRepoObj.name.toLowerCase() !== repoName.toLowerCase()
+    ) {
+      return null;
+    }
+    const targetIssue = blockedIssueObj ?? issueObj;
+    if (
+      !targetIssue ||
+      Boolean(targetIssue.pull_request) ||
+      typeof targetIssue.number !== 'number' ||
+      !Number.isSafeInteger(targetIssue.number) ||
+      targetIssue.number <= 0
+    ) {
+      return null;
+    }
+    targetIssueNumber = targetIssue.number;
+  } else if (event === 'issues') {
+    if (
+      !issueObj ||
+      Boolean(issueObj.pull_request) ||
+      typeof issueObj.number !== 'number' ||
+      !Number.isSafeInteger(issueObj.number) ||
+      issueObj.number <= 0
+    ) {
+      return null;
+    }
+    targetIssueNumber = issueObj.number;
+  } else if (!isPrComment && typeof issueObj?.number === 'number') {
+    targetIssueNumber = issueObj.number;
+  }
   let canonicalCommentBody: string | undefined;
   if (event === 'issue_comment') {
     const rawBody = typeof commentObj?.body === 'string' ? commentObj.body : '';
@@ -187,7 +246,7 @@ function buildMinimalProjection(
         : checkRunPrNo !== undefined
           ? { prNumber: checkRunPrNo }
           : {}),
-    ...(!isPrComment && typeof issueObj?.number === 'number' ? { issueNumber: issueObj.number } : {}),
+    ...(targetIssueNumber !== undefined ? { issueNumber: targetIssueNumber } : {}),
     ...(typeof commentObj?.id === 'number' ? { commentId: commentObj.id } : {}),
     ...(canonicalCommentBody !== undefined ? { commentBody: canonicalCommentBody } : {}),
     ...(typeof commentUser?.login === 'string' ? { commentAuthor: commentUser.login } : {}),
@@ -502,6 +561,10 @@ const ALLOWED_WEBHOOK_ACTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Ma
   ['pull_request', new Set(['opened', 'reopened', 'synchronize', 'ready_for_review', 'edited'])],
   ['issue_comment', new Set(['created'])],
   ['check_run', new Set(['requested_action'])],
+  // 组织全仓安装下，blocked_by_* 已唯一覆盖每条本仓/跨仓依赖边，忽略镜像事件 blocking_* 避免重复投递与租约争用。
+  ['issue_dependencies', new Set(['blocked_by_added', 'blocked_by_removed'])],
+  // 阻塞单关闭或重开不会触发 issue_dependencies，仅放行 closed/reopened 以控制事件噪音。
+  ['issues', new Set(['closed', 'reopened'])],
 ]);
 
 export function createGovernanceWorker(deps: WorkerDeps = {}) {
@@ -509,17 +572,40 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
   const log = deps.logger ?? ((level, msg) => console[level](msg));
 
   function buildOrchestratorCtx(env: WorkerEnv) {
+    const hardLimit = deps.subrequestHardLimit ?? WORKER_SUBREQUEST_HARD_LIMIT;
+    let subrequestCount = 0;
+    let activeHardLimit: number | null = null;
+    const baseFetch = deps.fetchImpl ?? globalThis.fetch;
+    const countingFetch: typeof fetch = (input, init) => {
+      // 硬熔断：仅对启用预算守卫的依赖事件与 */15 定时巡检生效，在发起超限 fetch 前抛错避开平台 50 次硬杀线。
+      if (activeHardLimit !== null && subrequestCount >= activeHardLimit) {
+        throw new SubrequestBudgetExceededError(subrequestCount, activeHardLimit);
+      }
+      subrequestCount += 1;
+      return baseFetch(input, init);
+    };
     const credentials = loadCredentials(env);
+    const secrets = collectSecrets(env);
     const gh = deps.ghFactory
       ? deps.ghFactory(credentials)
-      : createGitHubGateway(credentials, { fetchImpl: deps.fetchImpl });
+      : createGitHubGateway(credentials, { fetchImpl: countingFetch });
     return {
-      db: env.DB,
-      gh,
-      adminAppId: credentials.admin.appId,
-      reviewerAppId: credentials.reviewer.appId,
-      hookFiles: deps.hookFiles ?? DEFAULT_HOOK_FILES,
-      now,
+      ctx: {
+        db: env.DB,
+        gh,
+        adminAppId: credentials.admin.appId,
+        reviewerAppId: credentials.reviewer.appId,
+        hookFiles: deps.hookFiles ?? DEFAULT_HOOK_FILES,
+        now,
+        ...(deps.ghFactory ? {} : { getSubrequestCount: () => subrequestCount }),
+        subrequestHardLimit: hardLimit,
+        logger: (level: 'info' | 'error', message: string) => log(level, redactLogText(message, secrets)),
+      },
+      resetSubrequestCount: (limit: number | null = null) => {
+        subrequestCount = 0;
+        activeHardLimit = limit;
+      },
+      hardLimit,
     };
   }
 
@@ -573,7 +659,7 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         }
         await markDeliveryStatus(env.DB, deliveryId, 'processing', now(), null);
         try {
-          const ctx = buildOrchestratorCtx(env);
+          const { ctx } = buildOrchestratorCtx(env);
           const result = await submitExternalReview(ctx, submission, deliveryId);
           if (!result.ok) {
             await markDeliveryStatus(env.DB, deliveryId, 'done', now(), `review-submit:${result.code}`);
@@ -630,7 +716,7 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         return jsonResponse({ error: 'invalid_payload' }, 400);
       }
 
-      // 边缘硬过滤：按事件与动作白名单过滤无关事件（如 issues、issue_dependencies、非按钮 check_run），零入队、零 D1 写入。
+      // 边缘硬过滤：按事件与动作白名单过滤无关事件（如 blocking_* 镜像边事件、issues:edited/labeled、非按钮 check_run），零入队、零 D1 写入。
       const rawAction = typeof rawPayload.action === 'string' ? rawPayload.action : '';
       if (!ALLOWED_WEBHOOK_ACTIONS.get(event)?.has(rawAction)) {
         return jsonResponse({ ok: true, ignored: true }, 200);
@@ -639,7 +725,10 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
       const receivedAt = now();
       const projection = buildMinimalProjection(deliveryId, event, rawPayload, receivedAt);
       if (!projection) {
-        return jsonResponse({ ok: true, ignored: true }, event === 'issue_comment' ? 200 : 202);
+        return jsonResponse(
+          { ok: true, ignored: true },
+          event === 'issue_comment' || event === 'issue_dependencies' || event === 'issues' ? 200 : 202
+        );
       }
 
       const claimToken = crypto.randomUUID();
@@ -731,9 +820,10 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
 
     async queue(batch: QueueBatchLike, env: WorkerEnv): Promise<void> {
       const secrets = collectSecrets(env);
-      const ctx = buildOrchestratorCtx(env);
+      const { ctx, resetSubrequestCount, hardLimit } = buildOrchestratorCtx(env);
 
       for (const message of batch.messages) {
+        resetSubrequestCount(null);
         const verified = await verifyQueueEnvelope(env.QUEUE_SECRET, message.body);
         if (!verified) {
           // 篡改或未签名消息直接拒绝丢弃，零写入。
@@ -763,7 +853,16 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         }
 
         try {
+          if (verified.event === 'issue_dependencies' || verified.event === 'issues') {
+            resetSubrequestCount(hardLimit);
+          }
           const outcome = await handleQueueEvent(ctx, verified);
+          if (outcome.startsWith('dependency:partial:') || outcome.startsWith('dependency:deferred:')) {
+            log(
+              'info',
+              `[yantai-worker] dependency_reeval_incomplete delivery_id=${verified.deliveryId} repo=${verified.repository} event=${verified.event}:${verified.action} outcome=${redactLogText(outcome, secrets)} fallback=cron:*/15`
+            );
+          }
           if (outcome === 'onboarding:finalizing' || outcome === 'onboarding:lease-busy') {
             const delay = outcome === 'onboarding:lease-busy' ? DEFAULT_REPO_LEASE_TTL_SECONDS : undefined;
             await requeueDeliveryProcessing(env.DB, {
@@ -807,10 +906,11 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         return;
       }
 
-      const ctx = buildOrchestratorCtx(env);
+      const { ctx, resetSubrequestCount, hardLimit } = buildOrchestratorCtx(env);
       try {
         const driftCron = env.DRIFT_AUDIT_CRON?.trim() || '0 */6 * * *';
         if (controller.cron === driftCron) {
+          resetSubrequestCount(null);
           const alerts = await runDriftAuditCron(ctx);
           const cutoffIso = new Date(Date.parse(now()) - 30 * 24 * 60 * 60 * 1000).toISOString();
           const pruned = await pruneExpiredDeliveries(env.DB, cutoffIso);
@@ -819,12 +919,16 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
             `[yantai-worker] 配置漂移巡检完成：${alerts.join(', ') || '无漂移'}；清理过期投递 ${pruned} 条`
           );
         } else {
+          // 投递补偿与 PR 补扫共享同一次 */15 * * * * 调用的 46 次硬预算，期间不重置计数。
+          resetSubrequestCount(hardLimit);
+          const beforeComp = ctx.getSubrequestCount ? ctx.getSubrequestCount() : 0;
           const comp = await runDeliveryCompensationCron(ctx, env, { now, logger: log, secrets });
+          const compUsed = ctx.getSubrequestCount ? ctx.getSubrequestCount() - beforeComp : 0;
           log(
             'info',
             `[yantai-worker] 投递补偿完成：扫描 ${comp.scanned}，补发 ${comp.enqueued}，失败 ${comp.enqueueFailed}，账本待同步 ${comp.ledgerSyncFailed}，升级 ${comp.escalated.length}，告警 ${comp.alertsCreated}`
           );
-          const results = await runPrSweepCron(ctx);
+          const results = await runPrSweepCron(ctx, { hasCleanBudget: compUsed === 0 });
           log('info', `[yantai-worker] PR 定时巡检完成：${results.join(', ') || '无开放 PR'}`);
         }
       } catch (error) {
