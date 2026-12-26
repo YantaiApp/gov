@@ -1059,9 +1059,9 @@ test('RT-1 M0 接入在写入失败、回包丢失及主分支变更后恢复或
     const delivery = () => db.prepare('SELECT status, error_summary FROM deliveries WHERE delivery_id = ?')
       .bind(payload.deliveryId).first();
     assert.deepEqual(await runQueued(worker, env, payload), { acked: false, retried: true });
-    assert.deepEqual({ ...await delivery() }, { status: 'queued', error_summary: 'onboarding:finalizing' });
+    assert.deepEqual({ ...await delivery() }, { status: 'queued', error_summary: 'onboarding:finalizing:admission=in-progress' });
     assert.deepEqual(await runQueued(worker, env, payload), { acked: true, retried: false });
-    assert.deepEqual({ ...await delivery() }, { status: 'done', error_summary: 'onboarding:onboarded' });
+    assert.deepEqual({ ...await delivery() }, { status: 'done', error_summary: 'onboarding:onboarded:admission=onboarded' });
   });
 
   await t.test('M0 遇到活动租约时等待到期，其后续跑并确认完成', async () => {
@@ -1093,14 +1093,14 @@ test('RT-1 M0 接入在写入失败、回包丢失及主分支变更后恢复或
     const first = await deliverQueueEnvelope(worker, env, envelope, (options) => { wait = options; });
     assert.deepEqual(first, { acked: false, retried: true });
     assert.deepEqual(wait, { delaySeconds: 300 });
-    assert.deepEqual({ ...await delivery() }, { status: 'queued', error_summary: 'onboarding:lease-busy' });
+    assert.deepEqual({ ...await delivery() }, { status: 'queued', error_summary: 'onboarding:lease-busy:admission=recoverable-failure' });
     assert.equal(mock.writeRequests.length, 0);
 
     clock += wait.delaySeconds * 1000;
     assert.deepEqual(await deliverQueueEnvelope(worker, env, envelope), { acked: false, retried: true });
-    assert.deepEqual({ ...await delivery() }, { status: 'queued', error_summary: 'onboarding:finalizing' });
+    assert.deepEqual({ ...await delivery() }, { status: 'queued', error_summary: 'onboarding:finalizing:admission=in-progress' });
     assert.deepEqual(await deliverQueueEnvelope(worker, env, envelope), { acked: true, retried: false });
-    assert.deepEqual({ ...await delivery() }, { status: 'done', error_summary: 'onboarding:onboarded' });
+    assert.deepEqual({ ...await delivery() }, { status: 'done', error_summary: 'onboarding:onboarded:admission=onboarded' });
     assert.equal(mock.pulls.get(repo.name).length, 1);
   });
 
@@ -1382,4 +1382,189 @@ test('RT-2 Webhook 入队失败补偿、账本失步去重、并发补偿、旧�
     d1.raw.prepare(`SELECT payload_json FROM delivery_outbox WHERE delivery_id = 'rt2-timeout'`).get().payload_json,
     null
   );
+});
+
+test('RT-3 消费仓建仓准入校验、预置内容保护与未知对象格式 SHA-1 试探隔离', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  await setAutomationControl(d1.db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: '2026-12-26T14:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '启用 RT-3 准入测试',
+  });
+  const now = () => '2026-12-26T14:00:00Z';
+  // 模拟 GitHub REST GET /repos/{o}/{r} 实测省略 object_format 的行为，验证真实回读探测链路。
+  const omitObjectFormatFetch = async (rawUrl, init) => {
+    const res = await mock.fetchImpl(rawUrl, init);
+    const url = new URL(String(rawUrl));
+    if ((init?.method ?? 'GET') === 'GET' && /^\/repos\/[^/]+\/[^/]+$/.test(url.pathname) && res.ok) {
+      const data = await res.json();
+      delete data.object_format;
+      return new Response(JSON.stringify(data), {
+        status: res.status,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return res;
+  };
+  const gh = createGitHubGateway(makeCredentials(), { fetchImpl: omitObjectFormatFetch });
+  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const worker = createGovernanceWorker({ fetchImpl: omitObjectFormatFetch, now });
+  const env = makeWorkerEnv(d1.db, []);
+
+  async function queueRepoCreated(deliveryId, repo) {
+    const payload = {
+      deliveryId,
+      event: 'repository',
+      action: 'created',
+      repository: repo.name,
+      repositoryId: repo.id,
+      receivedAt: now(),
+    };
+    await recordDelivery(d1.db, {
+      deliveryId,
+      event: payload.event,
+      action: payload.action,
+      repository: payload.repository,
+      receivedAt: payload.receivedAt,
+    });
+    await runQueued(worker, env, payload);
+    return d1.raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = ?`).get(deliveryId);
+  }
+
+  // 1. 公开 SHA-256 空仓（REST 省略 object_format）通过队列两轮接入，并在 deliveries.error_summary 写入稳定分类。
+  const okRepo = mock.addRepo('yantai-rt3-ok', { object_format: 'sha256' });
+  const okPayload = {
+    deliveryId: 'rt3-ok',
+    event: 'repository',
+    action: 'created',
+    repository: okRepo.name,
+    repositoryId: okRepo.id,
+    receivedAt: now(),
+  };
+  await recordDelivery(d1.db, {
+    deliveryId: okPayload.deliveryId,
+    event: okPayload.event,
+    action: okPayload.action,
+    repository: okPayload.repository,
+    receivedAt: okPayload.receivedAt,
+  });
+  const okRound1 = await runQueued(worker, env, okPayload);
+  assert.deepEqual(okRound1, { acked: false, retried: true });
+  assert.deepEqual(
+    { ...d1.raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = 'rt3-ok'`).get() },
+    { status: 'queued', error_summary: 'onboarding:finalizing:admission=in-progress' }
+  );
+  const okRound2 = await runQueued(worker, env, okPayload);
+  assert.deepEqual(okRound2, { acked: true, retried: false });
+  assert.deepEqual(
+    { ...d1.raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = 'rt3-ok'`).get() },
+    { status: 'done', error_summary: 'onboarding:onboarded:admission=onboarded' }
+  );
+  assert.equal(
+    d1.raw.prepare(`SELECT completed FROM repository_onboarding WHERE repository_id = ?`).get(okRepo.id).completed,
+    1
+  );
+  const okRetryRow = await queueRepoCreated('rt3-ok-retry', okRepo);
+  assert.deepEqual(
+    { ...okRetryRow },
+    { status: 'done', error_summary: 'onboarding:skipped:admission=onboarded:M0 接入已完成' }
+  );
+
+  // 1b. 可恢复失败（租约忙）在 deliveries.error_summary 写入 admission=recoverable-failure 并延迟重试。
+  const leaseRepo = mock.addRepo('yantai-rt3-lease', { object_format: 'sha256' });
+  assert.equal(await acquireRepoLease(d1.db, leaseRepo.name, 'other-holder', now()), true);
+  const leaseRow = await queueRepoCreated('rt3-lease', leaseRepo);
+  assert.deepEqual(
+    { ...leaseRow },
+    { status: 'queued', error_summary: 'onboarding:lease-busy:admission=recoverable-failure' }
+  );
+
+  // 2. 私有仓、已知 SHA-1、同名已关闭 M0（无可信记录）、预置 README/许可证/.gitignore 仓零写入且绝不误报 M0 已完成。
+  const privRepo = mock.addRepo('yantai-rt3-priv', { private: true });
+  mock.resetWrites();
+  const privRow = await queueRepoCreated('rt3-priv', privRepo);
+  assert.equal(privRow.status, 'done');
+  assert.equal(privRow.error_summary, 'onboarding:skipped:admission=not-admitted:跳过私有仓库');
+  assert.equal(mock.writeRequests.length, 0);
+
+  const knownSha1 = mock.addRepo('yantai-rt3-sha1', { object_format: 'sha1' });
+  mock.setBranchSha(knownSha1.name, 'main', '1'.repeat(40));
+  mock.setFile(knownSha1.name, 'README.md', '# 原有 SHA-1 README\n', 'main');
+  mock.resetWrites();
+  const sha1Row = await queueRepoCreated('rt3-sha1', knownSha1);
+  assert.equal(sha1Row.status, 'done');
+  assert.equal(sha1Row.error_summary, 'onboarding:skipped:admission=not-admitted:对象格式为 sha1，治理要求 sha256');
+  assert.equal(mock.writeRequests.length, 0);
+  assert.equal(mock.files.get(knownSha1.name)?.get('main')?.get('README.md'), '# 原有 SHA-1 README\n');
+
+  const closedM0Repo = mock.addRepo('yantai-rt3-closedm0', { object_format: 'sha256' });
+  mock.milestones.get(closedM0Repo.name).push({
+    number: 1,
+    title: BRAND.m0Title,
+    description: '历史遗留无账本里程碑',
+    state: 'closed',
+    creator: { login: 'alice' },
+  });
+  mock.resetWrites();
+  const closedM0Row = await queueRepoCreated('rt3-closedm0', closedM0Repo);
+  assert.equal(closedM0Row.status, 'done');
+  assert.ok(closedM0Row.error_summary.startsWith('onboarding:manual-required:admission=not-admitted:'));
+  assert.equal(closedM0Row.error_summary.includes('admission=onboarded'), false);
+  assert.equal(mock.writeRequests.length, 0);
+  assert.equal(d1.raw.prepare(`SELECT 1 FROM repository_onboarding WHERE repository_id = ?`).get(closedM0Repo.id), undefined);
+
+  const preseeded = mock.addRepo('yantai-rt3-seeded', { object_format: 'sha256' });
+  mock.setBranchSha(preseeded.name, 'main', '2'.repeat(64));
+  mock.setFile(preseeded.name, 'README.md', '# 预置 README\n', 'main');
+  mock.setFile(preseeded.name, 'LICENSE', 'Apache-2.0\n', 'main');
+  mock.setFile(preseeded.name, '.gitignore', 'dist/\n', 'main');
+  mock.resetWrites();
+  const seededRow = await queueRepoCreated('rt3-seeded', preseeded);
+  assert.equal(seededRow.status, 'done');
+  assert.ok(seededRow.error_summary.startsWith('onboarding:manual-required:admission=not-admitted:'));
+  assert.equal(seededRow.error_summary.includes('已完成'), false);
+  assert.equal(mock.writeRequests.length, 0);
+  assert.equal(d1.raw.prepare(`SELECT 1 FROM repository_onboarding WHERE repository_id = ?`).get(preseeded.id), undefined);
+  assert.equal(mock.files.get(preseeded.name)?.get('main')?.get('README.md'), '# 预置 README\n');
+  assert.equal(mock.files.get(preseeded.name)?.get('main')?.get('LICENSE'), 'Apache-2.0\n');
+  assert.equal(mock.files.get(preseeded.name)?.get('main')?.get('.gitignore'), 'dist/\n');
+
+  // 3. REST 省略 object_format 的实际 SHA-1 空仓：仅允许最小 README.md 试探提交，回读 40 位 SHA-1 后立即隔离。
+  const probeSha1 = mock.addRepo('yantai-rt3-psha1', { object_format: 'sha1' });
+  mock.resetWrites();
+  const probeRow = await queueRepoCreated('rt3-psha1-1', probeSha1);
+  assert.equal(probeRow.status, 'done');
+  assert.ok(probeRow.error_summary.startsWith('onboarding:manual-required:admission=not-admitted:'));
+  assert.ok(probeRow.error_summary.includes('sha1'));
+  assert.equal(probeRow.error_summary.includes('已完成'), false);
+  assert.equal(mock.writeRequests.length, 1);
+  assert.equal(mock.writeRequests[0].method, 'PUT');
+  assert.equal(mock.writeRequests[0].path, `/repos/${BRAND.orgName}/${probeSha1.name}/contents/README.md`);
+  assert.equal((mock.rulesets.get(probeSha1.name) ?? []).length, 0);
+  assert.equal((mock.labels.get(probeSha1.name) ?? []).length, 0);
+  assert.equal((mock.milestones.get(probeSha1.name) ?? []).length, 0);
+  assert.equal((mock.issues.get(probeSha1.name) ?? []).length, 0);
+  assert.equal((mock.pulls.get(probeSha1.name) ?? []).length, 0);
+  assert.deepEqual(
+    { ...d1.raw.prepare(`SELECT root_sha, completed FROM repository_onboarding WHERE repository_id = ?`).get(probeSha1.id) },
+    { root_sha: null, completed: 0 }
+  );
+
+  // 后续重投时 getRepo 通过 main 上的 40 位提交识别为 sha1，零追加写入。
+  mock.resetWrites();
+  const probeRetryRow = await queueRepoCreated('rt3-psha1-2', probeSha1);
+  assert.equal(probeRetryRow.status, 'done');
+  assert.equal(probeRetryRow.error_summary, 'onboarding:skipped:admission=not-admitted:对象格式为 sha1，治理要求 sha256');
+  assert.equal(mock.writeRequests.length, 0);
+
+  // 4. /yantai sync 拒绝尚未确认对象格式的空仓。
+  const emptyForSync = mock.addRepo('yantai-rt3-empty', { object_format: 'sha256' });
+  mock.resetWrites();
+  const syncRes = await runConsumerPatchSync(ctx, emptyForSync.name, 'rt3-sync-empty');
+  assert.equal(syncRes.action, 'skipped');
+  assert.ok(syncRes.reason?.includes('sha256'));
+  assert.equal(mock.writeRequests.length, 0);
 });
