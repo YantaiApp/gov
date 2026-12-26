@@ -41,6 +41,7 @@ import {
   releaseRepoLease,
   requeueDeliveryProcessing,
   setAutomationControl,
+  verifyRepoLease,
   type D1Like,
   type D1PreparedStatementLike,
 } from './db.ts';
@@ -5152,4 +5153,239 @@ test('Issue #54 AC-3：普通 skipped、成功与永久失败分支语义保持�
   assert.ok(nonLeaseEsc);
   assert.equal(nonLeaseEsc.reason, 'enqueue_retries_exhausted');
   assert.equal(nonLeaseEsc.detail, 'compensation_exhausted');
+});
+
+test('Issue #54 P2 回归：旧持有者暂停跨越租约过期并被新任务接管后，恢复执行不得重复写入或误释放新租约', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-stale-holder');
+  fake.rulesets.set(repo.name, [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${repo.name}` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${repo.name}` },
+  ]);
+  fake.prs.set(repo.name, [
+    {
+      number: 71,
+      state: 'open',
+      draft: false,
+      title: 'fix(core): 旧持有者失约防护',
+      body: '说明。\n\nRefs #1\n',
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'fix/71-stale-holder',
+      headSha: '9'.repeat(64),
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+
+  let clock = Date.parse('2026-12-26T18:00:00.000Z');
+  const now = () => new Date(clock).toISOString();
+
+  // verifyRepoLease 严格边界：有效期内 true，恰好到期或持有者不匹配 false。
+  assert.equal(await acquireRepoLease(db, repo.name, 'chk-holder', now(), 60), true);
+  assert.equal(await verifyRepoLease(db, repo.name, 'chk-holder', now()), true);
+  assert.equal(await verifyRepoLease(db, repo.name, 'other-holder', now()), false);
+  assert.equal(await verifyRepoLease(db, repo.name, 'chk-holder', new Date(clock + 60_000).toISOString()), false);
+  await releaseRepoLease(db, repo.name, 'chk-holder');
+
+  // 1. runConsumerPatchSync：任务 1 在读取 rulesets 后暂停；租约过期后任务 2 接管完成 M0.1 建单/建 PR；
+  //    任务 3 持有新租约期间任务 1 恢复执行，必须立即返回 lease-busy 且零重复写入、不释放任务 3 的租约。
+  let paused = false;
+  let markPaused!: () => void;
+  const task1Paused = new Promise<void>((resolve) => { markPaused = resolve; });
+  let resumeTask1!: () => void;
+  const origGetRulesets = fake.gh.getRulesets.bind(fake.gh);
+  const pausingGh: GitHubGateway = {
+    ...fake.gh,
+    getRulesets: async (r) => {
+      const res = await origGetRulesets(r);
+      if (!paused) {
+        paused = true;
+        markPaused();
+        await new Promise<void>((done) => { resumeTask1 = done; });
+      }
+      return res;
+    },
+  };
+  const baseCtx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const task1Promise = runConsumerPatchSync({ ...baseCtx, gh: pausingGh }, repo.name, 'sync:old');
+  await task1Paused;
+
+  // 推进至租约恰好过期，任务 2 接管并完成创建单一 M0.1 里程碑、补丁单与 PR。
+  clock += DEFAULT_REPO_LEASE_TTL_SECONDS * 1000;
+  const task2Res = await runConsumerPatchSync(baseCtx, repo.name, 'sync:new');
+  assert.equal(task2Res.action, 'patch-pr-opened');
+  const milestonesAfterTask2 = (fake.milestones.get(repo.name) ?? []).length;
+  const issuesAfterTask2 = (fake.issues.get(repo.name) ?? []).length;
+  const prsAfterTask2 = (fake.prs.get(repo.name) ?? []).length;
+  const actionsAfterTask2 = fake.actions.length;
+  assert.equal(milestonesAfterTask2, 1);
+  assert.equal(issuesAfterTask2, 1);
+  assert.equal(prsAfterTask2, 2); // 原有 #71 + 新建 M0.1 补丁 PR
+
+  // 任务 3 持有活动新租约，验证任务 1 退出 finally 时不得误释放任务 3 的租约。
+  assert.equal(await acquireRepoLease(db, repo.name, 'holder-active-3', now(), DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+  resumeTask1();
+  const task1Res = await task1Promise;
+  assert.equal(task1Res.action, 'lease-busy');
+  assert.equal((fake.milestones.get(repo.name) ?? []).length, milestonesAfterTask2);
+  assert.equal((fake.issues.get(repo.name) ?? []).length, issuesAfterTask2);
+  assert.equal((fake.prs.get(repo.name) ?? []).length, prsAfterTask2);
+  assert.equal(fake.actions.length, actionsAfterTask2);
+  assert.equal(await verifyRepoLease(db, repo.name, 'holder-active-3', now()), true);
+  await releaseRepoLease(db, repo.name, 'holder-active-3');
+
+  // 2. processPullRequest：任务 A 在读取检查期间暂停并失去租约，恢复后不得发布 Check Run 或误释放新租约。
+  let prPaused = false;
+  let markPrPaused!: () => void;
+  const prTaskPaused = new Promise<void>((resolve) => { markPrPaused = resolve; });
+  let resumePrTask!: () => void;
+  const pausingPrGh: GitHubGateway = {
+    ...fake.gh,
+    getRulesets: async (r) => {
+      const res = await origGetRulesets(r);
+      if (!prPaused) {
+        prPaused = true;
+        markPrPaused();
+        await new Promise<void>((done) => { resumePrTask = done; });
+      }
+      return res;
+    },
+  };
+  const checksBefore = fake.actions.filter((a) => a.startsWith('check:')).length;
+  const prTaskPromise = processPullRequest({ ...baseCtx, gh: pausingPrGh }, repo.name, 71, undefined, {
+    leaseHolder: 'delivery:pr-old',
+    retryOnLeaseBusy: true,
+  });
+  await prTaskPaused;
+
+  clock += DEFAULT_REPO_LEASE_TTL_SECONDS * 1000;
+  assert.equal(await acquireRepoLease(db, repo.name, 'delivery:pr-new', now(), DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+  resumePrTask();
+  const prTaskRes = await prTaskPromise;
+  assert.equal(prTaskRes.action, 'lease-busy');
+  assert.equal(fake.actions.filter((a) => a.startsWith('check:')).length, checksBefore);
+  assert.equal(await verifyRepoLease(db, repo.name, 'delivery:pr-new', now()), true);
+});
+
+test('Issue #54 P2 回归：从 HTTP 入口（attempt_count=1）经真实 5 轮重试耗尽→补偿 Cron→告警单→同 ID 重投恢复', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  fake.ensureRepo(BRAND.govRepo);
+  const repo = seedReadyPr(fake, 'yantai-e2e-exh', 72);
+  let clock = Date.parse('2026-12-26T19:00:00.000Z');
+  const now = () => new Date(clock).toISOString();
+  const logs: string[] = [];
+  const queued: unknown[] = [];
+  const env = makeEnv(db, queued);
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: (_level, msg) => logs.push(msg),
+  });
+
+  const deliveryId = 'e2e-lease-exh-1';
+  const webhookPayload = {
+    action: 'created',
+    repository: { id: repo.id, name: repo.name },
+    issue: { number: 1 },
+    comment: { id: 801, body: '/yantai sync', user: { login: 'janssenkm' } },
+  };
+  // 第 1 轮：真实 HTTP 入口验签入队（attempt_count = 1）。
+  const ingressResp = await worker.fetch(
+    await makeSignedWebhookRequest('issue_comment', deliveryId, webhookPayload),
+    env
+  );
+  assert.equal(ingressResp.status, 202);
+  assert.equal(queued.length, 1);
+  assert.equal(
+    (raw.prepare(`SELECT attempt_count FROM delivery_outbox WHERE delivery_id = ?`).get(deliveryId) as { attempt_count: number }).attempt_count,
+    1
+  );
+
+  // 持续持有活动租约，完整跑满第 1..5 轮队列消费与定时补偿补发。
+  for (let round = 1; round <= 5; round++) {
+    assert.equal(
+      await acquireRepoLease(db, repo.name, 'holder-stuck-e2e', now(), DEFAULT_REPO_LEASE_TTL_SECONDS),
+      true
+    );
+    const msg = queued.shift();
+    assert.ok(msg, `第 ${round} 轮应有待消费消息`);
+    let acked = false;
+    let retried = false;
+    let retryOpts: { delaySeconds?: number } | undefined;
+    await worker.queue(
+      {
+        messages: [
+          {
+            body: msg,
+            ack: () => { acked = true; },
+            retry: (opts) => { retried = true; retryOpts = opts; },
+          },
+        ],
+      },
+      env
+    );
+    assert.equal(acked, false, `第 ${round} 轮租约忙不得 ack`);
+    assert.equal(retried, true, `第 ${round} 轮租约忙必须 retry`);
+    assert.deepEqual(retryOpts, { delaySeconds: DEFAULT_REPO_LEASE_TTL_SECONDS });
+
+    const outbox = raw
+      .prepare(`SELECT state, attempt_count, next_retry_at, last_error FROM delivery_outbox WHERE delivery_id = ?`)
+      .get(deliveryId) as { state: string; attempt_count: number; next_retry_at: string; last_error: string };
+    assert.equal(outbox.state, 'enqueued');
+    assert.equal(outbox.attempt_count, round);
+    assert.equal(outbox.last_error, 'sync:lease-busy');
+
+    // 延迟窗口未过期前，定时补偿不得提前补发或误升级。
+    const premature = await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+    assert.equal(premature.enqueued, 0);
+    assert.equal(premature.escalated.some((e) => e.deliveryId === deliveryId), false);
+
+    // 推进至 next_retry_at，模拟队列进入死信后由定时补偿接手。
+    clock = Date.parse(outbox.next_retry_at);
+    const comp = await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+    if (round < 5) {
+      assert.equal(comp.enqueued, 1, `第 ${round} 轮后应补发第 ${round + 1} 次`);
+      assert.equal(comp.escalated.some((e) => e.deliveryId === deliveryId), false);
+    } else {
+      assert.equal(comp.enqueued, 0, '第 5 轮耗尽后不得再自动补发');
+      const esc = comp.escalated.find((e) => e.deliveryId === deliveryId);
+      assert.ok(esc);
+      assert.equal(esc.reason, 'enqueue_retries_exhausted');
+      assert.equal(esc.detail, 'lease_busy_exhausted');
+    }
+  }
+
+  // 验证终态可观测状态与脱敏告警单幂等。
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT state, payload_json, last_error FROM delivery_outbox WHERE delivery_id = ?`).get(deliveryId) as object) },
+    { state: 'manual_required', payload_json: null, last_error: 'enqueue_retries_exhausted:lease_busy_exhausted' }
+  );
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = ?`).get(deliveryId) as object) },
+    { status: 'failed', error_summary: 'manual_required:enqueue_retries_exhausted:lease_busy_exhausted' }
+  );
+  assert.ok(logs.some((m) => m.includes('delivery_manual_required') && m.includes('detail=lease_busy_exhausted') && m.includes(deliveryId)));
+  const alerts1 = (fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === `[投递异常] YantaiApp/${repo.name}`);
+  assert.equal(alerts1.length, 1);
+  await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal((fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === `[投递异常] YantaiApp/${repo.name}`).length, 1);
+
+  // 清除卡住的租约后，同 ID 验签重投恢复并收敛至 done。
+  await releaseRepoLease(db, repo.name, 'holder-stuck-e2e');
+  const redeliverResp = await worker.fetch(
+    await makeSignedWebhookRequest('issue_comment', deliveryId, webhookPayload),
+    env
+  );
+  assert.equal(redeliverResp.status, 202);
+  assert.equal(queued.length, 1);
+  await worker.queue({ messages: [{ body: queued.shift(), ack: () => {}, retry: () => {} }] }, env);
+  assert.equal(
+    (raw.prepare(`SELECT status FROM deliveries WHERE delivery_id = ?`).get(deliveryId) as { status: string }).status,
+    'done'
+  );
 });

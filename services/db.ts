@@ -1583,6 +1583,22 @@ export async function acquireRepoLease(
   return (res.meta?.changes ?? 0) > 0;
 }
 
+export async function verifyRepoLease(
+  db: D1Like,
+  repository: string,
+  holder: string,
+  nowIso: string
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS ok FROM repository_leases
+       WHERE repository = ? AND holder = ? AND expires_at > ?`
+    )
+    .bind(repository, holder, nowIso)
+    .first<{ ok?: number }>();
+  return row?.ok === 1;
+}
+
 export async function releaseRepoLease(db: D1Like, repository: string, holder: string): Promise<void> {
   await db
     .prepare(`DELETE FROM repository_leases WHERE repository = ? AND holder = ?`)
