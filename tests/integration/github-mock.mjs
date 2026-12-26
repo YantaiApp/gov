@@ -148,6 +148,7 @@ export function createStatefulGitHubMock() {
       state: input.state ?? 'open',
       title: input.title ?? '默认任务',
       body: input.body ?? '交付目标说明。',
+      user: { login: input.authorLogin ?? 'alice' },
       type: input.type === null ? null : { name: input.type ?? 'Task' },
       labels: (input.labels ?? []).map((name) => ({ name })),
       milestone: ms ? { number: ms.number, title: ms.title, state: ms.state } : null,
@@ -248,6 +249,10 @@ export function createStatefulGitHubMock() {
       return jsonResp(created, 201);
     }
     const rsIdMatch = /^\/rulesets\/(\d+)$/.exec(sub);
+    if (rsIdMatch && method === 'GET') {
+      const rule = rulesets.get(repoName)?.find((item) => item.id === Number(rsIdMatch[1]));
+      return rule ? jsonResp(rule) : jsonResp({ message: 'not found' }, 404);
+    }
     if (rsIdMatch && method === 'PUT') {
       const id = Number(rsIdMatch[1]);
       const list = ensureMap(rulesets, repoName, () => []);
@@ -281,7 +286,10 @@ export function createStatefulGitHubMock() {
     // Milestones
     if (sub === '/milestones' && method === 'GET') return jsonResp(paginate(milestones.get(repoName) ?? [], url));
     if (sub === '/milestones' && method === 'POST') {
-      const m = { number: nextMilestoneNo++, title: bodyObj.title, description: bodyObj.description ?? '', state: 'open' };
+      const m = {
+        number: nextMilestoneNo++, title: bodyObj.title, description: bodyObj.description ?? '',
+        state: 'open', creator: { login: `${BRAND.appSlugs.admin}[bot]` },
+      };
       ensureMap(milestones, repoName, () => []).push(m);
       return jsonResp(m, 201);
     }
@@ -297,7 +305,10 @@ export function createStatefulGitHubMock() {
     // Issues, comments, labels, blocked_by
     if (sub === '/issues' && method === 'GET') {
       const state = url.searchParams.get('state') ?? 'open';
-      const list = (issues.get(repoName) ?? []).filter((i) => state === 'all' || i.state === state);
+      const milestone = url.searchParams.get('milestone');
+      const list = (issues.get(repoName) ?? []).filter((i) =>
+        (state === 'all' || i.state === state) && (milestone === null || i.milestone?.number === Number(milestone))
+      );
       return jsonResp(paginate(list, url));
     }
     if (sub === '/issues' && method === 'POST') {
@@ -307,6 +318,7 @@ export function createStatefulGitHubMock() {
         type: bodyObj.type,
         labels: bodyObj.labels,
         milestone: bodyObj.milestone,
+        authorLogin: `${BRAND.appSlugs.admin}[bot]`,
       });
       return jsonResp(created, 201);
     }
@@ -373,20 +385,39 @@ export function createStatefulGitHubMock() {
       const repoFiles = ensureMap(files, repoName, () => new Map());
       const bucket = ensureMap(repoFiles, branch, () => new Map());
       bucket.set(filePath, decoded);
-      const sha = String(nextCommitSeq++).padStart(40, '1');
+      const parentSha = refs.get(repoName)?.get(branch) ?? null;
+      const sha = String(nextCommitSeq++).padStart(repo.object_format === 'sha256' ? 64 : 40, '1');
       ensureMap(refs, repoName, () => new Map()).set(branch, sha);
       repoFiles.set(sha, new Map(bucket));
-      commitsMeta.set(sha, { treeSha: sha, parentSha: null });
+      commitsMeta.set(sha, { treeSha: sha, parentSha, message: bodyObj.message });
       trees.set(sha, new Map(bucket));
-      return jsonResp({ commit: { sha } }, 201);
+      return jsonResp({ commit: { sha, parents: parentSha ? [{ sha: parentSha }] : [] } }, 201);
     }
 
     // Git refs / commits / trees
+    if (sub === '/git/matching-refs/' && method === 'GET') {
+      return jsonResp([...(refs.get(repoName) ?? [])].map(([name, sha]) => ({
+        ref: name.startsWith('refs/') ? name : `refs/heads/${name}`,
+        object: { sha },
+      })));
+    }
     const gitRefGetMatch = /^\/git\/ref\/heads\/(.+)$/.exec(sub);
     if (gitRefGetMatch && method === 'GET') {
-      const sha = (refs.get(repoName) ?? new Map()).get(gitRefGetMatch[1]);
+      const sha = (refs.get(repoName) ?? new Map()).get(decodeURIComponent(gitRefGetMatch[1]));
       if (!sha) return jsonResp({ message: 'not found' }, 404);
       return jsonResp({ ref: `refs/heads/${gitRefGetMatch[1]}`, object: { sha } });
+    }
+    if (sub === '/commits/main' && method === 'GET') {
+      const sha = refs.get(repoName)?.get('main');
+      const meta = commitsMeta.get(sha);
+      if (!meta) return jsonResp({ message: 'not found' }, 404);
+      return jsonResp({
+        sha,
+        author: { login: `${BRAND.appSlugs.writer}[bot]` },
+        commit: { message: meta.message, verification: { verified: true } },
+        parents: meta.parentSha ? [{ sha: meta.parentSha }] : [],
+        files: [...getFileBucket(repoName, sha).keys()].map((filename) => ({ filename, status: 'added' })),
+      });
     }
     const gitCommitGetMatch = /^\/git\/commits\/([^/]+)$/.exec(sub);
     if (gitCommitGetMatch && method === 'GET') {
@@ -471,7 +502,17 @@ export function createStatefulGitHubMock() {
         return jsonResp({ message: 'head sha mismatch' }, 409);
       }
       pr.state = 'closed';
-      return jsonResp({ sha: 'f'.repeat(40), merged: true });
+      pr.merged = true;
+      const mergeSha = String(nextCommitSeq++).padStart(repo.object_format === 'sha256' ? 64 : 40, '4');
+      pr.merge_commit_sha = mergeSha;
+      const metadata = commitsMeta.get(pr.head.sha);
+      if (metadata) commitsMeta.set(mergeSha, { ...metadata, parentSha: pr.base.sha });
+      const repoFiles = ensureMap(files, repoName, () => new Map());
+      const merged = new Map(getFileBucket(repoName, pr.head.sha));
+      repoFiles.set(mergeSha, merged);
+      repoFiles.set(pr.base.ref, merged);
+      ensureMap(refs, repoName, () => new Map()).set(pr.base.ref, mergeSha);
+      return jsonResp({ sha: mergeSha, merged: true });
     }
     const prDetailMatch = /^\/pulls\/(\d+)$/.exec(sub);
     if (prDetailMatch && method === 'GET') {

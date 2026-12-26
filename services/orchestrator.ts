@@ -38,12 +38,14 @@ import {
 import {
   acquireRepoLease,
   getLatestRevocationAt,
+  getOnboardingProgress,
   isAutomationEnabled,
   recordRevocation,
   releaseRepoLease,
+  saveOnboardingProgress,
   type D1Like,
 } from './db.ts';
-import type { GitHubGateway, RepoDetails } from './github-client.ts';
+import type { GitHubGateway, MilestoneSummary, OpenIssueSummary, RepoDetails } from './github-client.ts';
 import type { QueueEventPayload } from './security.ts';
 
 export type OrchestratorContext = Readonly<{
@@ -56,7 +58,7 @@ export type OrchestratorContext = Readonly<{
 }>;
 
 export type OnboardingResult = Readonly<{
-  action: 'onboarded' | 'skipped' | 'lease-busy' | 'disabled';
+  action: 'onboarded' | 'finalizing' | 'skipped' | 'manual-required' | 'lease-busy' | 'disabled';
   reason?: string;
   milestoneNumber?: number;
   issueNumber?: number;
@@ -179,124 +181,209 @@ function nextPatchNumber(existingTitles: readonly string[]): number {
 export async function runEmptyRepoOnboarding(
   ctx: OrchestratorContext,
   repoName: string,
-  holder: string
+  holder: string,
+  expectedRepoId?: number
 ): Promise<OnboardingResult> {
   const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
   const repo = await ctx.gh.getRepo(repoName);
+  if (expectedRepoId !== undefined && expectedRepoId !== repo.id) {
+    return { action: 'manual-required', reason: '投递中的仓库 ID 与当前仓库不一致' };
+  }
   const check = isCompliantPublicRepo(repo, false, true);
-  if (!check.ok) {
-    return { action: 'skipped', reason: check.reason };
+  if (!check.ok) return { action: 'skipped', reason: check.reason };
+  if (repo.defaultBranch !== 'main') {
+    return { action: 'manual-required', reason: 'M0 接入要求默认分支为 main' };
   }
 
   const enabled = await isAutomationEnabled(ctx.db, 'onboarding_enabled');
-  if (!enabled) {
-    return { action: 'disabled', reason: 'D1 开关 onboarding_enabled 未开启' };
-  }
+  if (!enabled) return { action: 'disabled', reason: 'D1 开关 onboarding_enabled 未开启' };
 
-  const leased = await acquireRepoLease(ctx.db, repo.name, holder, nowIso);
-  if (!leased) {
-    return { action: 'lease-busy', reason: '仓库当前正由其他任务持有租约' };
-  }
+  const leaseHolder = `${holder}:${crypto.randomUUID()}`;
+  const leased = await acquireRepoLease(ctx.db, repo.name, leaseHolder, nowIso);
+  if (!leased) return { action: 'lease-busy', reason: '仓库当前正由其他任务持有租约' };
 
   try {
-    const isEmpty =
-      repo.objectFormat.toLowerCase() === 'empty' ? true : await ctx.gh.isEmptyRepo(repo.name);
-    const milestones = await ctx.gh.listMilestones(repo.name);
-    let m0 = milestones.find((m) => m.title === BRAND.m0Title);
+    let progress = await getOnboardingProgress(ctx.db, repo.id);
+    if (progress?.completed) return { action: 'skipped', reason: 'M0 接入已完成' };
 
-    // 非空仓且没有未关闭 M0 里程碑时，不再执行空仓初始化，避免误覆盖已有消费仓。
-    if (!isEmpty && (!m0 || m0.state === 'closed')) {
-      return { action: 'skipped', reason: '仓库非空且已完成 M0 初始化，请改走 M0.x 补丁同步流程' };
-    }
-
-    await ctx.gh.alignRepoSettings(repo.name);
-    await ctx.gh.reconcileRepoLabels(repo.name);
-
-    if (isEmpty) {
-      const rootSha = await ctx.gh.createInitialRootCommit(repo.name, {
-        'README.md': `# ${repo.name}\n`,
-      });
-      // 空仓初始化前无法获知对象格式；若首个提交返回 SHA-1（非 64 位十六进制）立即中止后续全部治理写入。
-      if (repo.objectFormat.toLowerCase() === 'empty' && !/^[0-9a-f]{64}$/i.test(rootSha)) {
-        return { action: 'skipped', reason: '初始化根提交为 SHA-1，非 sha256 仓库，已中止后续治理写入' };
-      }
-    }
-
-    await ctx.gh.ensureRuleset(repo.name, desiredBaselineRuleset());
-
+    let main = await ctx.gh.getBranchHead(repo.name, 'main');
     const m0Blueprint = buildM0OnboardingBlueprint(repo.name);
+    const knownMilestones = (await ctx.gh.listMilestones(repo.name))
+      .filter((m) => m.title === m0Blueprint.milestone.title);
+    let [m0] = knownMilestones;
+    if (!progress && m0?.state === 'closed') {
+      return { action: 'skipped', reason: '已有已关闭的 M0，请使用 M0.x 同步' };
+    }
+    if (!progress && (main || m0)) {
+      return { action: 'manual-required', reason: '已有提交或 M0 记录，缺少可信接入进度，请人工核验' };
+    }
+    // 主分支缺失并不能证明空仓。首次写入前须排除已有的其他分支、标签和引用。
+    if (!main && !progress?.root_sha && !(await ctx.gh.isEmptyRepo(repo.name))) {
+      return { action: 'manual-required', reason: 'main 缺失，但仓库仍存在其他 Git 引用' };
+    }
+    if (!progress) {
+      progress = {
+        root_sha: null, branch_sha: null, milestone_number: null, issue_number: null, pr_number: null, completed: 0,
+      };
+      await saveOnboardingProgress(ctx.db, repo.id, progress);
+    }
+
+    if (!progress.root_sha) {
+      const content = `# ${repo.name}\n`;
+      const message = `chore(gov): 初始化仓库 README.md（${repo.id}）`;
+      const rootSha = main
+        ? await ctx.gh.recoverOnboardingRoot(repo.name, message, content)
+        : await ctx.gh.createInitialRootCommit(repo.name, { 'README.md': content }, message);
+      if (!rootSha || !/^[0-9a-f]{64}$/i.test(rootSha)) {
+        return { action: 'manual-required', reason: '无法确认 main 为本次接入创建的 SHA-256 根提交' };
+      }
+      progress.root_sha = rootSha;
+      await saveOnboardingProgress(ctx.db, repo.id, progress);
+      main = await ctx.gh.getBranchHead(repo.name, 'main');
+    }
+
+    const branch = 'chore/gov-sync-m0';
+    const title = `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`;
+    let pr = progress.pr_number ? await ctx.gh.getPullRequest(repo.name, progress.pr_number) : null;
+    if (main !== (pr?.mergeSha ?? progress.root_sha)) {
+      return { action: 'manual-required', reason: 'main 已变更，已停止 M0 自动接入' };
+    }
+
+    const adminLogin = `${BRAND.appSlugs.admin}[bot]`;
+    const trustedMilestone = (item: MilestoneSummary) =>
+      item.title === m0Blueprint.milestone.title && item.description === m0Blueprint.milestone.description &&
+      item.creatorLogin === adminLogin && Number.isSafeInteger(item.number) && item.number > 0;
+
+    if (knownMilestones.length > 1 || (m0 && !trustedMilestone(m0)) ||
+        (progress.milestone_number !== null && m0?.number !== progress.milestone_number)) {
+      return { action: 'manual-required', reason: 'M0 里程碑与可信接入记录不符' };
+    }
+
+    if (!m0 && !pr?.mergeSha) {
+      // 先对齐设置、标签与基线规则，再创建接入里程碑。恢复时避免重复写入。
+      await ctx.gh.alignRepoSettings(repo.name);
+      await ctx.gh.reconcileRepoLabels(repo.name);
+      await ctx.gh.ensureRuleset(repo.name, desiredBaselineRuleset());
+    }
 
     if (!m0) {
-      m0 = await ctx.gh.createMilestone(
-        repo.name,
-        m0Blueprint.milestone.title,
-        m0Blueprint.milestone.description
-      );
+      m0 = await ctx.gh.createMilestone(repo.name, m0Blueprint.milestone.title, m0Blueprint.milestone.description);
+      if (!trustedMilestone(m0)) {
+        return { action: 'manual-required', reason: 'GitHub 未确认 M0 里程碑由治理 App 创建' };
+      }
+    }
+    if (progress.milestone_number === null) {
+      progress.milestone_number = m0.number;
+      await saveOnboardingProgress(ctx.db, repo.id, progress);
     }
 
-    const issues = await ctx.gh.listIssues(repo.name, 'all');
-    let m0Issue = issues.find((i) => i.milestoneNumber === m0!.number && i.title.includes('初始化治理基线'));
-    if (!m0Issue) {
-      m0Issue = await ctx.gh.createIssue(repo.name, {
+    const milestoneNumber = m0.number;
+    const isTrustedIssue = (item: OpenIssueSummary) =>
+      Number.isSafeInteger(item.number) && item.number > 0 && item.milestoneNumber === milestoneNumber &&
+      item.authorLogin === adminLogin && item.type === m0Blueprint.issue.type &&
+      item.title === m0Blueprint.issue.title && item.body === m0Blueprint.issue.body;
+    const issues = await ctx.gh.listIssues(repo.name, 'all', milestoneNumber);
+    let m0Issue: OpenIssueSummary | undefined;
+    if (progress.issue_number !== null) {
+      m0Issue = issues.find((issue) => issue.number === progress.issue_number);
+      if (!m0Issue || !isTrustedIssue(m0Issue)) {
+        return { action: 'manual-required', reason: 'M0 接入单与可信接入记录不符' };
+      }
+    } else {
+      const candidates = issues.filter((issue) => issue.title === m0Blueprint.issue.title || issue.body === m0Blueprint.issue.body);
+      if (candidates.length > 1 || (candidates[0] && !isTrustedIssue(candidates[0]))) {
+        return { action: 'manual-required', reason: '发现同名或同内容 Issue，无法唯一确认治理 App 的接入单' };
+      }
+      m0Issue = candidates[0] ?? await ctx.gh.createIssue(repo.name, {
         title: m0Blueprint.issue.title,
         body: m0Blueprint.issue.body,
-        milestoneNumber: m0.number,
+        milestoneNumber,
         labels: m0Blueprint.issue.labels,
         type: m0Blueprint.issue.type,
       });
+      if (!isTrustedIssue(m0Issue)) {
+        return { action: 'manual-required', reason: 'GitHub 未确认 M0 接入单由治理 App 创建' };
+      }
+      progress.issue_number = m0Issue.number;
+      await saveOnboardingProgress(ctx.db, repo.id, progress);
     }
 
-    const bundle = buildDesiredConsumerBundle(repo.name, ctx.hookFiles ?? {});
-    const branch = 'chore/gov-sync-m0';
-    let pr = await ctx.gh.findPullRequestByHead(repo.name, branch);
-    let headSha: string;
-    if (!pr) {
-      headSha = await ctx.gh.upsertBranchWithFiles(
-        repo.name,
-        branch,
-        'main',
-        bundle,
-        `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`
+    if (!progress.branch_sha) {
+      if (await ctx.gh.getBranchHead(repo.name, branch)) {
+        return { action: 'manual-required', reason: 'M0 分支已存在，且无法确认由本次接入创建' };
+      }
+      progress.branch_sha = await ctx.gh.createCommitWithFiles(
+        repo.name, progress.root_sha, buildDesiredConsumerBundle(repo.name, ctx.hookFiles ?? {}), title
       );
-      pr = await ctx.gh.createPullRequest(repo.name, {
-        title: `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`,
-        body: `本 PR 完成新消费仓首次全自动 M0 治理基线接入。\n\nCloses #${m0Issue.number}\n`,
-        head: branch,
-        base: 'main',
-      });
-    } else {
-      headSha = pr.headSha;
+      await saveOnboardingProgress(ctx.db, repo.id, progress);
     }
 
-    // 仅在全新空仓首次 M0 接入流程内允许自动合并初始化 PR。
-    await ctx.gh.squashMergePullRequest(
-      repo.name,
-      pr.number,
-      headSha,
-      `chore(gov): 初始化 ${BRAND.managedBaselineVersion} 治理基线`
-    );
-    try {
-      await ctx.gh.deleteBranch(repo.name, branch);
-    } catch {
-      // delete_branch_on_merge 已删分支或瞬时失败时不得阻断后续规则集下发与 M0 关单。
+    const body = `本 PR 写入新消费仓的 M0 治理基线，接入单由验收轮关闭。\n\nRefs #${m0Issue.number}\n`;
+    if (!pr) {
+      const existingHead = await ctx.gh.getBranchHead(repo.name, branch);
+      if (existingHead !== null && existingHead !== progress.branch_sha) {
+        return { action: 'manual-required', reason: 'M0 分支指向其他提交，已停止接入' };
+      }
+      if (!existingHead) await ctx.gh.createBranch(repo.name, branch, progress.branch_sha);
+      pr = await ctx.gh.findPullRequestByHead(repo.name, branch, 'all') ??
+        await ctx.gh.createPullRequest(repo.name, { title, body, head: branch, base: 'main' });
+    }
+
+    if (pr.authorLogin !== `${BRAND.appSlugs.writer}[bot]` ||
+        pr.headSha !== progress.branch_sha || pr.headRef !== branch || pr.baseRef !== 'main' ||
+        pr.body.trim() !== body.trim() || (!pr.mergeSha && pr.state !== 'open')) {
+      return { action: 'manual-required', reason: 'M0 PR 归属、提交或状态异常，已停止接入' };
+    }
+    if (progress.pr_number !== pr.number) {
+      progress.pr_number = pr.number;
+      await saveOnboardingProgress(ctx.db, repo.id, progress);
+    }
+
+    if (!pr.mergeSha) {
+      if (await ctx.gh.getBranchHead(repo.name, 'main') !== progress.root_sha) {
+        return { action: 'manual-required', reason: 'main 已变更，已停止 M0 自动合并' };
+      }
+      await ctx.gh.squashMergePullRequest(repo.name, pr.number, progress.branch_sha, title);
+      await ctx.gh.ensureRuleset(repo.name, desiredGovChecksRuleset(ctx.adminAppId, ctx.reviewerAppId));
+      // 分开执行合并与回读验收，给两轮 GitHub 子请求分别留足预算。
+      // 由 GitHub 仓库设置自动删除合并分支，接入 Worker 不删除已可能被重用的同名分支。
+      return { action: 'finalizing', milestoneNumber: m0.number, issueNumber: m0Issue.number, prNumber: pr.number };
+    }
+
+    if (!pr.mergeSha || await ctx.gh.getBranchHead(repo.name, 'main') !== pr.mergeSha) {
+      throw new Error('尚未确认 M0 PR 已合并到 main');
+    }
+    if (await ctx.gh.getCommitTree(repo.name, pr.mergeSha) !==
+        await ctx.gh.getCommitTree(repo.name, progress.branch_sha)) {
+      return { action: 'manual-required', reason: 'M0 合并后的文件树与已准备的治理文件不一致' };
     }
 
     await ctx.gh.ensureRuleset(repo.name, desiredGovChecksRuleset(ctx.adminAppId, ctx.reviewerAppId));
-    if (m0Issue.state !== 'closed') {
-      await ctx.gh.closeIssue(repo.name, m0Issue.number);
-    }
-    if (m0.state !== 'closed') {
-      await ctx.gh.closeMilestone(repo.name, m0.number);
+    const rulesets = evaluateRulesets(
+      await ctx.gh.getRulesets(repo.name), repo.name,
+      { adminAppId: ctx.adminAppId, reviewerAppId: ctx.reviewerAppId }
+    );
+    if (rulesets.status !== 'compliant' || !rulesets.hasGovChecks) throw new Error('M0 两项规则集尚未通过回读核验');
+
+    const settingDrift = await ctx.gh.auditRepoSecuritySettings?.(repo.name, true);
+    if (settingDrift?.length) throw new Error(`M0 仓库安全设置未对齐：${settingDrift.join('、')}`);
+    if (m0Issue.state !== 'closed') await ctx.gh.closeIssue(repo.name, m0Issue.number);
+    if (m0.state !== 'closed') await ctx.gh.closeMilestone(repo.name, m0.number);
+
+    const finalIssue = (await ctx.gh.listIssues(repo.name, 'all', milestoneNumber))
+      .find((item) => item.number === m0Issue.number);
+    const finalMilestones = await ctx.gh.listMilestones(repo.name);
+    const finalMilestone = finalMilestones.find((item) => item.number === milestoneNumber);
+    if (finalIssue?.state !== 'closed' || !isTrustedIssue(finalIssue) ||
+        finalMilestone?.state !== 'closed' || !trustedMilestone(finalMilestone)) {
+      throw new Error('M0 接入单和里程碑尚未确认关闭');
     }
 
-    return {
-      action: 'onboarded',
-      milestoneNumber: m0.number,
-      issueNumber: m0Issue.number,
-      prNumber: pr.number,
-    };
+    progress.completed = 1;
+    await saveOnboardingProgress(ctx.db, repo.id, progress);
+    return { action: 'onboarded', milestoneNumber: m0.number, issueNumber: m0Issue.number, prNumber: pr.number };
   } finally {
-    await releaseRepoLease(ctx.db, repo.name, holder);
+    await releaseRepoLease(ctx.db, repo.name, leaseHolder);
   }
 }
 
@@ -779,8 +866,8 @@ export async function handleQueueEvent(
   payload: QueueEventPayload
 ): Promise<string> {
   if (payload.event === 'repository' && payload.action === 'created') {
-    const res = await runEmptyRepoOnboarding(ctx, payload.repository, `delivery:${payload.deliveryId}`);
-    return `onboarding:${res.action}`;
+    const res = await runEmptyRepoOnboarding(ctx, payload.repository, `delivery:${payload.deliveryId}`, payload.repositoryId);
+    return res.action === 'manual-required' ? `onboarding:${res.action}:${res.reason}` : `onboarding:${res.action}`;
   }
 
   if (payload.event === 'pull_request' && payload.prNumber) {

@@ -29,7 +29,7 @@ import {
   extractAutoReviewDigest,
   formatAutoReviewDigestMarker,
 } from '../../packages/checks/index.ts';
-import { getLatestRevocationAt, setAutomationControl } from '../../services/db.ts';
+import { acquireRepoLease, getLatestRevocationAt, setAutomationControl } from '../../services/db.ts';
 import { createGitHubGateway } from '../../services/github-client.ts';
 import { createGovernanceWorker } from '../../services/index.ts';
 import { runConsumerPatchSync, runDriftAuditCron, runEmptyRepoOnboarding } from '../../services/orchestrator.ts';
@@ -128,10 +128,18 @@ function seedPassedLocalReview(mock, repoName, headSha, label) {
 
 async function runQueued(worker, env, payload) {
   const envelope = await signQueueEnvelope(QUEUE_SECRET, payload);
+  return deliverQueueEnvelope(worker, env, envelope);
+}
+
+async function deliverQueueEnvelope(worker, env, envelope, onRetry) {
   let acked = false;
   let retried = false;
   await worker.queue(
-    { messages: [{ body: envelope, ack: () => { acked = true; }, retry: () => { retried = true; } }] },
+    { messages: [{
+      body: envelope,
+      ack: () => { acked = true; },
+      retry: (options) => { retried = true; onRetry?.(options); },
+    }] },
     env
   );
   return { acked, retried };
@@ -973,6 +981,206 @@ test('R-12 本地跨平台钩子：全量拦截规则、局部受管块外放行
   }
 });
 
+test('RT-1 M0 接入在写入失败、回包丢失及主分支变更后恢复或安全停止', async (t) => {
+  const scenarios = [
+    { name: '根提交写入前', method: 'PUT', suffix: '/contents/README.md' },
+    { name: '根提交回包丢失', method: 'PUT', suffix: '/contents/README.md', writeFirst: true },
+    { name: '根提交后基线规则集失败', method: 'POST', suffix: '/rulesets', bodyName: BRAND.rulesetBaseline },
+    { name: '里程碑回包丢失', method: 'POST', suffix: '/milestones', writeFirst: true },
+    { name: '接入 Issue 回包丢失', method: 'POST', suffix: '/issues', writeFirst: true },
+    { name: '建分支回包丢失', method: 'POST', suffix: '/git/refs', writeFirst: true },
+    { name: '创建 PR 回包丢失', method: 'POST', suffix: '/pulls', writeFirst: true },
+    { name: '合并回包丢失', method: 'PUT', suffix: '/merge', writeFirst: true },
+    { name: '合并后必检创建失败', method: 'POST', suffix: '/rulesets', bodyName: BRAND.rulesetGovChecks },
+    { name: '关闭里程碑回包丢失', method: 'PATCH', suffix: '/milestones/1', writeFirst: true },
+  ];
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async () => {
+      const name = 'yantai-resume';
+      const mock = createStatefulGitHubMock();
+      const repo = mock.addRepo(name);
+      const { db } = createOfflineD1();
+      await setAutomationControl(db, {
+        controlKey: 'onboarding_enabled', enabled: true, changedAt: '2026-12-25T10:00:00Z',
+        changedBy: 'test', reason: '模拟故障',
+      });
+      let injected = false;
+      const fetchImpl = async (url, init) => {
+        if (!injected && init.method === scenario.method && new URL(url).pathname.endsWith(scenario.suffix) &&
+            (!scenario.bodyName || JSON.parse(init.body).name === scenario.bodyName)) {
+          if (scenario.writeFirst) assert.equal((await mock.fetchImpl(url, init)).ok, true);
+          injected = true;
+          throw new Error('模拟网络中断');
+        }
+        return mock.fetchImpl(url, init);
+      };
+      const round = () => runEmptyRepoOnboarding({
+        db, gh: createGitHubGateway(makeCredentials(), { fetchImpl }),
+        adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID,
+      }, name, 'same-delivery', repo.id);
+
+      const run = async () => {
+        const result = await round();
+        return result.action === 'finalizing' ? round() : result;
+      };
+      await assert.rejects(run, /模拟网络中断/);
+      assert.equal(injected, true);
+      assert.equal((await run()).action, 'onboarded');
+      const writes = mock.writeRequests.length;
+      assert.equal((await run()).action, 'skipped');
+      assert.equal(mock.writeRequests.length, writes);
+      assert.equal(mock.milestones.get(name).length, 1);
+      assert.equal(mock.issues.get(name).length, 1);
+      assert.equal(mock.pulls.get(name).length, 1);
+      assert.equal(mock.rulesets.get(name).length, 2);
+      assert.equal(mock.writeRequests.filter((job) => job.path.endsWith('/merge')).length, 1);
+    });
+  }
+
+  await t.test('队列第一轮请求继续验收，第二轮确认完成', async () => {
+    const { db } = createOfflineD1();
+    const mock = createStatefulGitHubMock();
+    const repo = mock.addRepo('yantai-resume');
+    const now = () => '2026-12-25T10:00:00Z';
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled', enabled: true, changedAt: now(),
+      changedBy: 'test', reason: '核验队列状态',
+    });
+    const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now });
+    const env = makeWorkerEnv(db, []);
+    const payload = {
+      deliveryId: 'm0-queue', event: 'repository', action: 'created',
+      repository: repo.name, repositoryId: repo.id, receivedAt: now(),
+    };
+    await db.prepare(
+      "INSERT INTO deliveries (delivery_id, event, action, repository, received_at, status) VALUES (?, ?, ?, ?, ?, 'queued')"
+    ).bind(payload.deliveryId, payload.event, payload.action, payload.repository, payload.receivedAt).run();
+    const delivery = () => db.prepare('SELECT status, error_summary FROM deliveries WHERE delivery_id = ?')
+      .bind(payload.deliveryId).first();
+    assert.deepEqual(await runQueued(worker, env, payload), { acked: false, retried: true });
+    assert.deepEqual({ ...await delivery() }, { status: 'queued', error_summary: 'onboarding:finalizing' });
+    assert.deepEqual(await runQueued(worker, env, payload), { acked: true, retried: false });
+    assert.deepEqual({ ...await delivery() }, { status: 'done', error_summary: 'onboarding:onboarded' });
+  });
+
+  await t.test('M0 遇到活动租约时等待到期，其后续跑并确认完成', async () => {
+    const { db } = createOfflineD1();
+    const mock = createStatefulGitHubMock();
+    const repo = mock.addRepo('yantai-resume');
+    let clock = Date.parse('2026-12-25T10:00:00Z');
+    const now = () => new Date(clock).toISOString();
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled', enabled: true, changedAt: now(),
+      changedBy: 'test', reason: '核验 M0 遇到活动租约的重试',
+    });
+    assert.equal(await acquireRepoLease(db, repo.name, 'concurrent-task', now()), true);
+    const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now });
+    const env = makeWorkerEnv(db, []);
+    const payload = {
+      deliveryId: 'm0-active-lease', event: 'repository', action: 'created',
+      repository: repo.name, repositoryId: repo.id, receivedAt: now(),
+    };
+    await db.prepare(
+      "INSERT INTO deliveries (delivery_id, event, action, repository, received_at, status) VALUES (?, ?, ?, ?, ?, 'queued')"
+    ).bind(payload.deliveryId, payload.event, payload.action, payload.repository, payload.receivedAt).run();
+    const delivery = () => db.prepare('SELECT status, error_summary FROM deliveries WHERE delivery_id = ?')
+      .bind(payload.deliveryId).first();
+
+    // Cloudflare 重投同一封套，不重签或刷新其 receivedAt。
+    const envelope = await signQueueEnvelope(QUEUE_SECRET, payload);
+    let wait;
+    const first = await deliverQueueEnvelope(worker, env, envelope, (options) => { wait = options; });
+    assert.deepEqual(first, { acked: false, retried: true });
+    assert.deepEqual(wait, { delaySeconds: 300 });
+    assert.deepEqual({ ...await delivery() }, { status: 'queued', error_summary: 'onboarding:lease-busy' });
+    assert.equal(mock.writeRequests.length, 0);
+
+    clock += wait.delaySeconds * 1000;
+    assert.deepEqual(await deliverQueueEnvelope(worker, env, envelope), { acked: false, retried: true });
+    assert.deepEqual({ ...await delivery() }, { status: 'queued', error_summary: 'onboarding:finalizing' });
+    assert.deepEqual(await deliverQueueEnvelope(worker, env, envelope), { acked: true, retried: false });
+    assert.deepEqual({ ...await delivery() }, { status: 'done', error_summary: 'onboarding:onboarded' });
+    assert.equal(mock.pulls.get(repo.name).length, 1);
+  });
+
+  await t.test('半接入遇到普通用户创建的同名接入单立即停止', async () => {
+    const { db } = createOfflineD1();
+    const mock = createStatefulGitHubMock();
+    const repo = mock.addRepo('yantai-resume');
+    const blueprint = buildM0OnboardingBlueprint(repo.name);
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled', enabled: true, changedAt: '2026-12-25T10:00:00Z',
+      changedBy: 'test', reason: '核验恢复时的接入单归属',
+    });
+    let interrupted = false;
+    const fetchImpl = (url, init) => {
+      if (!interrupted && init.method === 'POST' && new URL(url).pathname.endsWith('/issues')) {
+        interrupted = true;
+        throw new Error('模拟接入单创建失败');
+      }
+      return mock.fetchImpl(url, init);
+    };
+    const run = () => runEmptyRepoOnboarding({
+      db, gh: createGitHubGateway(makeCredentials(), { fetchImpl }),
+      adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID,
+    }, repo.name, 'same-delivery', repo.id);
+
+    await assert.rejects(run, /模拟接入单创建失败/);
+    const milestone = mock.milestones.get(repo.name)[0];
+    const ordinary = mock.addIssue(repo.name, {
+      title: blueprint.issue.title, body: blueprint.issue.body,
+      milestone: milestone.number, type: 'Task', authorLogin: 'alice',
+    });
+    const writes = mock.writeRequests.length;
+    assert.equal((await run()).action, 'manual-required');
+    assert.equal(mock.writeRequests.length, writes);
+    assert.equal(ordinary.state, 'open');
+    assert.equal(mock.pulls.get(repo.name).length, 0);
+  });
+
+  for (const ref of ['refs/heads/business', 'refs/tags/v1']) {
+    await t.test(`main 缺失但存在 ${ref} 时零写入`, async () => {
+      const { db } = createOfflineD1();
+      const mock = createStatefulGitHubMock();
+      const repo = mock.addRepo('yantai-resume');
+      const sha = 'c'.repeat(64);
+      const refs = mock.refs.get(repo.name);
+      refs.set(ref, sha);
+      await setAutomationControl(db, {
+        controlKey: 'onboarding_enabled', enabled: true, changedAt: '2026-12-25T10:00:00Z',
+        changedBy: 'test', reason: '核验缺少 main 时的接入边界',
+      });
+      const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
+      const ctx = { db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+      assert.equal((await runEmptyRepoOnboarding(ctx, repo.name, 'missing-main', repo.id)).action, 'manual-required');
+      assert.equal(mock.writeRequests.length, 0);
+      assert.equal(refs.get(ref), sha);
+      assert.equal(await db.prepare('SELECT 1 FROM repository_onboarding').first(), null);
+    });
+  }
+
+  await t.test('旧接入证据不足、仓库 ID 失配及业务分支变更零写入', async () => {
+    const { db } = createOfflineD1();
+    const mock = createStatefulGitHubMock();
+    const name = 'yantai-resume';
+    const repo = mock.addRepo(name);
+    await setAutomationControl(db, {
+      controlKey: 'onboarding_enabled', enabled: true, changedAt: '2026-12-25T10:00:00Z',
+      changedBy: 'test', reason: '核验零写入',
+    });
+    mock.setBranchSha(name, 'main', BASE_SHA);
+    const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
+    const ctx = { db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+    assert.equal((await runEmptyRepoOnboarding(ctx, name, 'invalid-id', repo.id + 1)).action, 'manual-required');
+    assert.equal((await runEmptyRepoOnboarding(ctx, name, 'pre-existing', repo.id)).action, 'manual-required');
+    assert.equal(mock.writeRequests.length, 0);
+    await db.prepare('INSERT INTO repository_onboarding (repository_id, root_sha) VALUES (?, ?)')
+      .bind(repo.id, 'b'.repeat(64)).run();
+    assert.equal((await runEmptyRepoOnboarding(ctx, name, 'advanced-main', repo.id)).action, 'manual-required');
+    assert.equal(mock.writeRequests.length, 0);
+  });
+});
+
 test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且不含敏感数据', async () => {
   const d1 = createOfflineD1();
   await setAutomationControl(d1.db, {
@@ -984,12 +1192,23 @@ test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且�
   });
   const mock = createStatefulGitHubMock();
   mock.addRepo('yantai-blueprint');
-  const gh = createGitHubGateway(makeCredentials(), { fetchImpl: mock.fetchImpl });
-  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+  let fetchCount = 0;
+  const createGateway = () => createGitHubGateway(makeCredentials(), {
+    fetchImpl: (url, init) => {
+      fetchCount += 1;
+      return mock.fetchImpl(url, init);
+    },
+  });
+  const ctx = () => ({ db: d1.db, gh: createGateway(), adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID });
 
   const expectedM0 = buildM0OnboardingBlueprint('yantai-blueprint');
-  const res = await runEmptyRepoOnboarding(ctx, 'yantai-blueprint', 'r13');
+  const first = await runEmptyRepoOnboarding(ctx(), 'yantai-blueprint', 'r13');
+  assert.equal(first.action, 'finalizing');
+  assert.ok(fetchCount < 50, `M0 写入阶段使用 ${fetchCount} 次子请求`);
+  fetchCount = 0;
+  const res = await runEmptyRepoOnboarding(ctx(), 'yantai-blueprint', 'r13');
   assert.equal(res.action, 'onboarded');
+  assert.ok(fetchCount < 50, `M0 验收阶段使用 ${fetchCount} 次子请求`);
   const ms = mock.milestones.get('yantai-blueprint') ?? [];
   assert.equal(ms.length, 1);
   assert.equal(ms[0].title, expectedM0.milestone.title);
@@ -1011,7 +1230,7 @@ test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且�
   mock.addRepo('yantai-patch-bp');
   mock.setBranchSha('yantai-patch-bp', 'main', BASE_SHA);
   mock.setFile('yantai-patch-bp', 'PROJECT.md', '# 项目说明\n', 'main');
-  const patchRes = await runConsumerPatchSync(ctx, 'yantai-patch-bp', 'r13-patch', '更新基线');
+  const patchRes = await runConsumerPatchSync(ctx(), 'yantai-patch-bp', 'r13-patch', '更新基线');
   assert.equal(patchRes.action, 'patch-pr-opened');
 
   const desiredCount = Object.keys({
