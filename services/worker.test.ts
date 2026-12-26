@@ -69,6 +69,7 @@ import {
   DEPENDENCY_MAX_OPEN_PRS_PER_REPO,
   DEPENDENCY_MAX_PR_REEVALS_PER_EVENT,
   DEPENDENCY_MAX_TARGET_REPOS,
+  MERGE_FINALIZE_RESERVE,
   SubrequestBudgetExceededError,
   WORKER_SUBREQUEST_HARD_LIMIT,
   handleQueueEvent,
@@ -5587,4 +5588,171 @@ test('PR 巡检续跑游标与硬预算熔断（#59 复审）：跨页可达、�
       (m) => m.includes('hard-limit-46') && m.includes('subrequest-budget') && m.includes('fallback=cron:*/15')
     )
   );
+});
+
+test('PR 合并末段预算预留与共享预算干净度判定（#59 二次复审）：不足不合并、收尾中断告警、补偿占用时不误跳过正常 PR', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const now = () => '2026-12-26T17:00:00.000Z';
+  await setAutomationControl(db, {
+    controlKey: 'auto_merge_enabled',
+    enabled: true,
+    changedAt: now(),
+    changedBy: 'janssenkm',
+    reason: 'test',
+  });
+
+  // 1. P1(i)：合规且已授权的 Closes PR 在合并前剩余预算 < MERGE_FINALIZE_RESERVE 时，绝不发起合并并保持开放态。
+  const mergeRepo = fake.ensureRepo('yantai-merge-guard', { id: 3301 });
+  const mPr = await setupGovernedPrFixture(fake, mergeRepo.name, mergeRepo.id, {
+    issueNo: 10,
+    prNo: 11,
+    primaryRefText: 'Closes #10',
+  });
+  const issueDigest = computeIssueDigest({
+    title: '治理任务 10',
+    body: '用于验证 Issue 依赖变化驱动的开放 PR 重评。',
+    state: 'open',
+    type: 'Task',
+    labels: ['governance'],
+  });
+  const closeDigest = computeAcceptanceDigest({
+    repositoryId: mergeRepo.id,
+    issueRepositoryId: mergeRepo.id,
+    issueNumber: 10,
+    prNumber: 11,
+    baseSha: 'a'.repeat(64),
+    headSha: mPr.headSha,
+    protocolVersion: BRAND.checkProtocolVersion,
+    issueDigest,
+    autoReviewDigest: mPr.reviewDigest,
+    closesIssue: true,
+  });
+  fake.prComments.set(`${mergeRepo.name}#11`, [
+    {
+      id: 8001,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve-close ${closeDigest.slice(0, 12)}`,
+      createdAt: '2026-12-26T16:50:00.000Z',
+      updatedAt: '2026-12-26T16:50:00.000Z',
+    },
+  ]);
+
+  assert.equal(MERGE_FINALIZE_RESERVE, 8);
+  await assert.rejects(
+    () =>
+      processPullRequest(
+        {
+          db,
+          gh: fake.gh,
+          adminAppId: ADMIN_APP_ID,
+          reviewerAppId: REVIEWER_APP_ID,
+          now,
+          getSubrequestCount: () => WORKER_SUBREQUEST_HARD_LIMIT - (MERGE_FINALIZE_RESERVE - 1),
+          subrequestHardLimit: WORKER_SUBREQUEST_HARD_LIMIT,
+        },
+        mergeRepo.name,
+        11
+      ),
+    (err: unknown) => err instanceof SubrequestBudgetExceededError
+  );
+  assert.equal(fake.mergedShas.length, 0);
+  assert.equal(fake.prs.get(mergeRepo.name)?.find((p) => p.number === 11)?.state, 'open');
+
+  // 2. P1(ii)：合并已不可逆完成但关单阶段遭遇 SubrequestBudgetExceededError -> 输出高可见告警日志，不静默吞掉。
+  const interruptLogs: string[] = [];
+  const interruptGh: GitHubGateway = {
+    ...fake.gh,
+    closeIssue: async () => {
+      throw new SubrequestBudgetExceededError(46, 46);
+    },
+  };
+  const interruptedRes = await processPullRequest(
+    {
+      db,
+      gh: interruptGh,
+      adminAppId: ADMIN_APP_ID,
+      reviewerAppId: REVIEWER_APP_ID,
+      now,
+      getSubrequestCount: () => 20,
+      subrequestHardLimit: WORKER_SUBREQUEST_HARD_LIMIT,
+      logger: (_l, m) => interruptLogs.push(m),
+    },
+    mergeRepo.name,
+    11
+  );
+  assert.equal(interruptedRes.action, 'merged');
+  assert.equal(fake.mergedShas.length, 1);
+  assert.ok(
+    interruptLogs.some(
+      (m) =>
+        m.includes('merge_finalize_budget_interrupted') &&
+        m.includes(`repo=${mergeRepo.name}`) &&
+        m.includes('pr=11') &&
+        m.includes(`issue=${mergeRepo.name}#10`)
+    )
+  );
+
+  // 3. P2：前置补偿消耗了部分预算（remaining >= 30 但 hasCleanBudget=false, sweepStartUsed=10）时，
+  //    正常 PR 途中触及预算不得被误判跳过；游标必须停在该 PR 之前，下轮干净预算时成功处理。
+  const sharedRepo = fake.ensureRepo('yantai-shared-budget', { id: 3302 });
+  const sPr1 = await setupGovernedPrFixture(fake, sharedRepo.name, sharedRepo.id, { issueNo: 20, prNo: 1 });
+  const sPr2 = await setupGovernedPrFixture(fake, sharedRepo.name, sharedRepo.id, { issueNo: 20, prNo: 2 });
+  fake.blockedBy.set(`${sharedRepo.name}#20`, [{ number: 99, state: 'open' }]);
+  const sharedLogs: string[] = [];
+  let used = 10; // 模拟投递补偿已消耗 10 次（剩余 36 >= 30）
+  let throwOnce = true;
+  const sharedGh: GitHubGateway = {
+    ...fake.gh,
+    listOrgRepos: async (page = 1) => {
+      used += 1;
+      return page === 1 ? [sharedRepo] : [];
+    },
+    listOpenPullRequests: async (_r, page = 1) => {
+      used += 1;
+      return page === 1 ? [sPr1.pr, sPr2.pr] : [];
+    },
+    getPullRequest: async (r, num) => {
+      if (r === sharedRepo.name && num === 1 && throwOnce) {
+        throwOnce = false;
+        throw new SubrequestBudgetExceededError(46, 46);
+      }
+      return fake.gh.getPullRequest(r, num);
+    },
+  };
+  const degradedRes = await runPrSweepCron(
+    {
+      db,
+      gh: sharedGh,
+      adminAppId: ADMIN_APP_ID,
+      reviewerAppId: REVIEWER_APP_ID,
+      now,
+      getSubrequestCount: () => used,
+      subrequestHardLimit: WORKER_SUBREQUEST_HARD_LIMIT,
+      logger: (_l, m) => sharedLogs.push(m),
+    },
+    { hasCleanBudget: false }
+  );
+  assert.deepEqual(degradedRes, []);
+  assert.ok(!sharedLogs.some((m) => m.includes('pr_sweep_single_pr_skipped_budget')));
+  assert.ok(sharedLogs.some((m) => m.includes('pr_sweep_budget_paused') && m.includes('clean_budget=false')));
+  assert.equal((await getSweepCursor(db, 'pr_sweep'))?.lastPrNumber, null);
+
+  // 下一轮干净预算（used = 0, hasCleanBudget = true）从 PR #1 正常完成全部两个 PR。
+  used = 0;
+  const cleanRes = await runPrSweepCron(
+    {
+      db,
+      gh: sharedGh,
+      adminAppId: ADMIN_APP_ID,
+      reviewerAppId: REVIEWER_APP_ID,
+      now,
+      getSubrequestCount: () => used,
+      subrequestHardLimit: WORKER_SUBREQUEST_HARD_LIMIT,
+      logger: (_l, m) => sharedLogs.push(m),
+    },
+    { hasCleanBudget: true }
+  );
+  assert.deepEqual(cleanRes, [`${sharedRepo.name}#1:blocked`, `${sharedRepo.name}#2:blocked`]);
+  assert.equal((await getSweepCursor(db, 'pr_sweep'))?.repoName, null);
 });

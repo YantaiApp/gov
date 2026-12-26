@@ -921,12 +921,14 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         } else {
           // 投递补偿与 PR 补扫共享同一次 */15 * * * * 调用的 46 次硬预算，期间不重置计数。
           resetSubrequestCount(hardLimit);
+          const beforeComp = ctx.getSubrequestCount ? ctx.getSubrequestCount() : 0;
           const comp = await runDeliveryCompensationCron(ctx, env, { now, logger: log, secrets });
+          const compUsed = ctx.getSubrequestCount ? ctx.getSubrequestCount() - beforeComp : 0;
           log(
             'info',
             `[yantai-worker] 投递补偿完成：扫描 ${comp.scanned}，补发 ${comp.enqueued}，失败 ${comp.enqueueFailed}，账本待同步 ${comp.ledgerSyncFailed}，升级 ${comp.escalated.length}，告警 ${comp.alertsCreated}`
           );
-          const results = await runPrSweepCron(ctx);
+          const results = await runPrSweepCron(ctx, { hasCleanBudget: compUsed === 0 });
           log('info', `[yantai-worker] PR 定时巡检完成：${results.join(', ') || '无开放 PR'}`);
         }
       } catch (error) {

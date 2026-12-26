@@ -53,6 +53,7 @@ import type { GitHubGateway, MilestoneSummary, OpenIssueSummary, PullRequestDeta
 import type { QueueEventPayload } from './security.ts';
 
 export const WORKER_SUBREQUEST_HARD_LIMIT = 46;
+export const MERGE_FINALIZE_RESERVE = 8;
 
 export class SubrequestBudgetExceededError extends Error {
   readonly used: number;
@@ -142,6 +143,7 @@ export const DEPENDENCY_PR_REEVAL_RESERVE = 30;
 const PR_SWEEP_CURSOR_KEY = 'pr_sweep';
 const SWEEP_PAGE_SIZE = 100;
 const SWEEP_PR_RESERVE = 30;
+const SWEEP_CLEAN_START_MAX_USED = 6;
 
 function summarizeConfigReconcile(labelRes: ReconcileLabelsResult): {
   configReconciled: boolean;
@@ -868,27 +870,57 @@ async function processPullRequestLocked(
     return { action: 'blocked', evaluation, reason: '缺少有效的 headSha' };
   }
 
-  const mergeSha = await ctx.gh.squashMergePullRequest(repoName, prNumber, evaluation.headSha, pr.title);
-  try {
-    await ctx.gh.deleteBranch(repoName, pr.headRef);
-  } catch {
-    // 删除源分支瞬时失败不得阻断已合入 PR 的显式关单，且仓库已启用 delete_branch_on_merge。
-  }
-  // yantai-merger 按四权分立不具备 issues:write，合并成功后由 yantai-admin 显式关闭 Closes 关联单与开放的 M0.x 补丁里程碑。
-  if (
-    evaluation.issueRef &&
-    evaluation.issueRef.closesIssue &&
-    evaluation.issueRef.repo.toLowerCase() === repoName.toLowerCase()
-  ) {
-    const closed = await ctx.gh.closeIssue(repoName, evaluation.issueRef.number);
-    // 按治理规范每个 M0.x 补丁里程碑仅包含单张补丁单，补丁单关闭后即可关闭该里程碑。
-    if (
-      closed.milestone &&
-      closed.milestone.state !== 'closed' &&
-      M0_PATCH_RE.test(closed.milestone.title)
-    ) {
-      await ctx.gh.closeMilestone(repoName, closed.milestone.number);
+  const shouldCloseIssue =
+    Boolean(evaluation.issueRef) &&
+    evaluation.issueRef!.closesIssue &&
+    evaluation.issueRef!.repo.toLowerCase() === repoName.toLowerCase();
+
+  // 合并前末段预算准入预留：剩余硬预算不足以完成合并 + 删分支 + 关单/关里程碑时绝不发起不可逆合并。
+  if (ctx.getSubrequestCount) {
+    const hardLimit = ctx.subrequestHardLimit ?? WORKER_SUBREQUEST_HARD_LIMIT;
+    const used = ctx.getSubrequestCount();
+    if (hardLimit - used < MERGE_FINALIZE_RESERVE) {
+      throw new SubrequestBudgetExceededError(used, hardLimit);
     }
+  }
+
+  const mergeSha = await ctx.gh.squashMergePullRequest(repoName, prNumber, evaluation.headSha, pr.title);
+  const log = ctx.logger ?? ((level, msg) => console[level](msg));
+  try {
+    try {
+      await ctx.gh.deleteBranch(repoName, pr.headRef);
+    } catch (error) {
+      if (error instanceof SubrequestBudgetExceededError) throw error;
+      // 删除源分支瞬时失败不得阻断已合入 PR 的显式关单，且仓库已启用 delete_branch_on_merge。
+    }
+    // yantai-merger 按四权分立不具备 issues:write，合并成功后由 yantai-admin 显式关闭 Closes 关联单与开放的 M0.x 补丁里程碑。
+    if (shouldCloseIssue && evaluation.issueRef) {
+      const closed = await ctx.gh.closeIssue(repoName, evaluation.issueRef.number);
+      // 按治理规范每个 M0.x 补丁里程碑仅包含单张补丁单，补丁单关闭后即可关闭该里程碑。
+      if (
+        closed.milestone &&
+        closed.milestone.state !== 'closed' &&
+        M0_PATCH_RE.test(closed.milestone.title)
+      ) {
+        await ctx.gh.closeMilestone(repoName, closed.milestone.number);
+      }
+    }
+  } catch (error) {
+    if (error instanceof SubrequestBudgetExceededError) {
+      const issueLabel =
+        shouldCloseIssue && evaluation.issueRef ? `${repoName}#${evaluation.issueRef.number}` : 'none';
+      log(
+        'error',
+        `[yantai-worker] merge_finalize_budget_interrupted repo=${repoName} pr=${prNumber} issue=${issueLabel} merge_sha=${mergeSha} used=${error.used} limit=${error.limit}`
+      );
+      return {
+        action: 'merged',
+        evaluation,
+        mergeSha,
+        reason: '合并已完成，但收尾阶段触及子请求硬预算，请人工核验关单与里程碑',
+      };
+    }
+    throw error;
   }
   return { action: 'merged', evaluation, mergeSha };
 }
@@ -1169,11 +1201,20 @@ export async function handleQueueEvent(
   return 'event:ignored';
 }
 
-export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly string[]> {
+export type RunPrSweepOptions = Readonly<{
+  hasCleanBudget?: boolean;
+}>;
+
+export async function runPrSweepCron(
+  ctx: OrchestratorContext,
+  options: RunPrSweepOptions = {}
+): Promise<readonly string[]> {
   const results: string[] = [];
   const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
   const log = ctx.logger ?? ((level, msg) => console[level](msg));
   const hardLimit = ctx.subrequestHardLimit ?? WORKER_SUBREQUEST_HARD_LIMIT;
+  const sweepStartUsed = ctx.getSubrequestCount ? ctx.getSubrequestCount() : 0;
+  const hasCleanBudget = options.hasCleanBudget ?? (ctx.getSubrequestCount ? sweepStartUsed === 0 : true);
   const remainingBudget = (): number =>
     ctx.getSubrequestCount ? hardLimit - ctx.getSubrequestCount() : hardLimit;
 
@@ -1341,7 +1382,12 @@ export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly
           return results;
         }
 
-        const attemptHadFullBudget = !ctx.getSubrequestCount || attemptRemaining >= SWEEP_PR_RESERVE;
+        const usedBeforePr = ctx.getSubrequestCount ? ctx.getSubrequestCount() : 0;
+        const usedInSweepBeforePr = usedBeforePr - sweepStartUsed;
+        // 仅在真正拥有干净独立预算（前置补偿未占用且本轮探测消耗未超上限）时才允许跳过极端超大 PR。
+        const attemptHasCleanFullBudget =
+          !ctx.getSubrequestCount ||
+          (hasCleanBudget && sweepStartUsed === 0 && usedInSweepBeforePr <= SWEEP_CLEAN_START_MAX_USED);
         try {
           const res = await processPullRequest(ctx, repo.name, pr.number, undefined, {
             leaseHolder: `cron:pr-sweep:${nowIso}`,
@@ -1360,8 +1406,8 @@ export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly
           });
         } catch (error) {
           if (error instanceof SubrequestBudgetExceededError) {
-            if (processed === 0 && attemptHadFullBudget) {
-              // 单个超大 PR 在满预算下仍触及硬上限，记录告警并推进游标跳过，避免永久阻塞后续 PR。
+            if (processed === 0 && attemptHasCleanFullBudget) {
+              // 单个超大 PR 在干净满预算下仍触及硬上限，记录高可见告警并推进游标跳过，避免永久阻塞后续 PR。
               lastPrNumber = pr.number;
               await upsertSweepCursor(ctx.db, {
                 cursorKey: PR_SWEEP_CURSOR_KEY,
@@ -1373,7 +1419,7 @@ export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly
               });
               log(
                 'error',
-                `[yantai-worker] pr_sweep_single_pr_skipped_budget repo_page=${repoPage} repo=${repo.name} pr=${pr.number} pr_page=${prPage} used=${error.used} limit=${error.limit}`
+                `[yantai-worker] pr_sweep_single_pr_skipped_budget repo_page=${repoPage} repo=${repo.name} pr=${pr.number} pr_page=${prPage} used=${error.used} limit=${error.limit} action=manual-followup-required`
               );
               results.push(`${repo.name}#${pr.number}:budget-skipped`);
               return results;
@@ -1388,7 +1434,7 @@ export async function runPrSweepCron(ctx: OrchestratorContext): Promise<readonly
             });
             log(
               'info',
-              `[yantai-worker] pr_sweep_budget_paused stage=mid-pr repo_page=${repoPage} repo=${repo.name} pr_page=${prPage} last_pr=${lastPrNumber ?? 'none'} used=${error.used} limit=${error.limit}`
+              `[yantai-worker] pr_sweep_budget_paused stage=mid-pr repo_page=${repoPage} repo=${repo.name} pr_page=${prPage} last_pr=${lastPrNumber ?? 'none'} used=${error.used} limit=${error.limit} clean_budget=${attemptHasCleanFullBudget}`
             );
             return results;
           }
