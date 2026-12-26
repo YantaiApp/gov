@@ -5389,3 +5389,126 @@ test('Issue #54 P2 回归：从 HTTP 入口（attempt_count=1）经真实 5 轮�
     'done'
   );
 });
+
+test('Issue #54 P2 复审回归：review-submit 发表前失约返回 409，发表后治理阶段失约返回 200 并标记 deferred', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = seedReadyPr(fake, 'yantai-rev-lease', 73);
+  let clock = Date.parse('2026-12-26T20:00:00.000Z');
+  const now = () => new Date(clock).toISOString();
+  const nowSec = Math.floor(clock / 1000);
+  const env = makeEnv(db, []);
+
+  // 1. 发表 yantai/auto-review 检查与评论之前失去租约：零检查/评论写入，返回 409 lease-busy，不误释放新租约。
+  const origGetLatestPr = fake.gh.getPullRequest.bind(fake.gh);
+  let prePaused = false;
+  let preGh: GitHubGateway = {
+    ...fake.gh,
+    getPullRequest: async (r, n) => {
+      const pr = await origGetLatestPr(r, n);
+      if (!prePaused) {
+        prePaused = true;
+        clock += DEFAULT_REPO_LEASE_TTL_SECONDS * 1000;
+        assert.equal(await acquireRepoLease(db, repo.name, 'holder-before-review', now(), DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+      }
+      return pr;
+    },
+  };
+  const preWorker = createGovernanceWorker({
+    ghFactory: () => preGh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: () => {},
+  });
+  const preReview = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: repo.name,
+    prNumber: 73,
+    headSha: HEAD_SHA,
+    reviewer: 'subagent/review',
+    nonce: 'aaaa1111bbbb2222',
+    issuedAt: nowSec,
+    expiresAt: nowSec + 1800,
+    review: { verdict: 'approve', summary: '发表前失约测试。', findings: [], missing_verifications: [] },
+  });
+  const actionsBeforePre = fake.actions.length;
+  const preResp = await preWorker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(preReview),
+    }),
+    env
+  );
+  assert.equal(preResp.status, 409);
+  assert.equal(((await preResp.json()) as { error?: string }).error, 'lease-busy');
+  assert.equal(fake.actions.length, actionsBeforePre);
+  assert.equal(await verifyRepoLease(db, repo.name, 'holder-before-review', now()), true);
+  await releaseRepoLease(db, repo.name, 'holder-before-review');
+
+  // 2. yantai/auto-review 检查与审查评论已成功发表，随后在治理计算阶段失去租约：
+  //    必须返回 HTTP 200 / ok: true 及完整 digest/conclusion，明确标记 governanceAction='lease-busy'、governanceStatus='deferred'，
+  //    且不再发布 yantai/governance 检查或误释放新租约。
+  const origPostPullReview = fake.gh.postPullReview.bind(fake.gh);
+  let postPaused = false;
+  const postGh: GitHubGateway = {
+    ...fake.gh,
+    postPullReview: async (r, n, sha, body) => {
+      await origPostPullReview(r, n, sha, body);
+      if (!postPaused) {
+        postPaused = true;
+        clock += DEFAULT_REPO_LEASE_TTL_SECONDS * 1000;
+        assert.equal(await acquireRepoLease(db, repo.name, 'holder-after-review', now(), DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+      }
+    },
+  };
+  const postWorker = createGovernanceWorker({
+    ghFactory: () => postGh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: () => {},
+  });
+  const postNowSec = Math.floor(clock / 1000);
+  const postReview = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: repo.name,
+    prNumber: 73,
+    headSha: HEAD_SHA,
+    reviewer: 'subagent/review',
+    nonce: 'cccc3333dddd4444',
+    issuedAt: postNowSec,
+    expiresAt: postNowSec + 1800,
+    review: { verdict: 'approve', summary: '发表后治理阶段失约测试。', findings: [], missing_verifications: [] },
+  });
+  const postResp = await postWorker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(postReview),
+    }),
+    env
+  );
+  assert.equal(postResp.status, 200);
+  const postJson = (await postResp.json()) as {
+    ok: boolean;
+    passed: boolean;
+    conclusion: string;
+    digest: string;
+    governanceAction: string;
+    governanceStatus: string;
+  };
+  assert.equal(postJson.ok, true);
+  assert.equal(postJson.passed, true);
+  assert.equal(postJson.conclusion, 'success');
+  assert.match(postJson.digest, /^[0-9a-f]{64}$/);
+  assert.equal(postJson.governanceAction, 'lease-busy');
+  assert.equal(postJson.governanceStatus, 'deferred');
+  assert.ok(fake.actions.some((a) => a.includes(BRAND.checkAutoReview)));
+  assert.equal(fake.actions.some((a) => a.includes(BRAND.checkGovernance)), false);
+  assert.equal(
+    (raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = 'review-submit:cccc3333dddd4444'`).get() as {
+      status: string;
+      error_summary: string;
+    }).error_summary,
+    'review-submit:success:lease-busy'
+  );
+  assert.equal(await verifyRepoLease(db, repo.name, 'holder-after-review', now()), true);
+});

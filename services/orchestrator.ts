@@ -96,7 +96,7 @@ export type SubmitReviewResult =
       conclusion: 'success' | 'failure';
       digest: string;
       governanceAction: PrProcessResult['action'];
-      governanceStatus: GovernanceEvaluation['status'] | 'skipped';
+      governanceStatus: GovernanceEvaluation['status'] | 'skipped' | 'deferred';
     }>
   | Readonly<{
       ok: false;
@@ -687,16 +687,13 @@ export async function submitExternalReview(
     await ctx.gh.postPullReview(repo.name, submission.prNumber, pr.headSha, rendered.reviewBody);
 
     const govRes = await processPullRequestLocked(ctx, repo, repo.name, submission.prNumber, undefined, ensureLease);
-    if (govRes.action === 'lease-busy') {
-      return { ok: false, status: 409, code: 'lease-busy', error: LEASE_LOST_REASON };
-    }
     return {
       ok: true,
       passed: rendered.passed,
       conclusion: rendered.checkConclusion,
       digest: rendered.digest,
       governanceAction: govRes.action,
-      governanceStatus: govRes.evaluation?.status ?? 'skipped',
+      governanceStatus: govRes.action === 'lease-busy' ? 'deferred' : (govRes.evaluation?.status ?? 'skipped'),
     };
   } finally {
     await releaseRepoLease(ctx.db, repo.name, leaseHolder);
