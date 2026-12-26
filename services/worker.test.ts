@@ -2737,6 +2737,8 @@ test('/yantai sync 漂移恢复、conflict fail-closed 与 50 次 subrequest 预
 
     const rulesetStore = createDriftedRulesetStore(repoName);
     const labelStore = new Map<string, LabelDef>();
+    let actionsPermsState = { enabled: true, allowed_actions: 'all', sha_pinning_required: false };
+    let workflowPermsState = { default_workflow_permissions: 'write', can_approve_pull_request_reviews: true };
     const fetchCounts: number[] = [];
     let currentCount = 0;
 
@@ -2785,14 +2787,22 @@ test('/yantai sync 漂移恢复、conflict fail-closed 与 50 次 subrequest 预
       if (method === 'PATCH' && url.pathname === `/repos/YantaiApp/${repoName}`) {
         return new Response(JSON.stringify({}), { status: 200 });
       }
-      if (method === 'PUT' && (url.pathname.endsWith('/vulnerability-alerts') || url.pathname.endsWith('/automated-security-fixes') || url.pathname.endsWith('/private-vulnerability-reporting') || url.pathname.endsWith('/actions/permissions/workflow'))) {
+      if (method === 'PUT' && (url.pathname.endsWith('/vulnerability-alerts') || url.pathname.endsWith('/automated-security-fixes') || url.pathname.endsWith('/private-vulnerability-reporting'))) {
         return new Response(null, { status: 204 });
       }
       if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}/actions/permissions`) {
-        return new Response(
-          JSON.stringify({ enabled: true, allowed_actions: 'selected', sha_pinning_required: true }),
-          { status: 200 }
-        );
+        return new Response(JSON.stringify(actionsPermsState), { status: 200 });
+      }
+      if (method === 'PUT' && url.pathname === `/repos/YantaiApp/${repoName}/actions/permissions`) {
+        actionsPermsState = JSON.parse(String(init.body ?? '{}')) as typeof actionsPermsState;
+        return new Response(null, { status: 204 });
+      }
+      if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}/actions/permissions/workflow`) {
+        return new Response(JSON.stringify(workflowPermsState), { status: 200 });
+      }
+      if (method === 'PUT' && url.pathname === `/repos/YantaiApp/${repoName}/actions/permissions/workflow`) {
+        workflowPermsState = JSON.parse(String(init.body ?? '{}')) as typeof workflowPermsState;
+        return new Response(null, { status: 204 });
       }
       if (method === 'GET' && url.pathname === `/repos/YantaiApp/${repoName}/labels`) {
         return new Response(JSON.stringify([...labelStore.values()]), { status: 200 });
@@ -2907,7 +2917,7 @@ test('/yantai sync 漂移恢复、conflict fail-closed 与 50 次 subrequest 预
   assert.equal(maxLabelBudget.firstPendingCount, 47);
   assert.equal(maxLabelBudget.totalLabelsCreated, 53);
   for (const [idx, count] of maxLabelBudget.fetchCounts.entries()) {
-    assert.ok(count <= 44, `第 ${idx + 1} 轮最大规模漂移恢复子请求应 <= 44，实际为 ${count}`);
+    assert.ok(count <= 46, `第 ${idx + 1} 轮最大规模漂移恢复（含双 Actions 漂移写入）子请求应 <= 46，实际为 ${count}`);
   }
   console.log(`[budget] recover-max-labels (${maxLabelBudget.fetchCounts.length} rounds): ${maxLabelBudget.fetchCounts.join(', ')}`);
 
@@ -2981,7 +2991,7 @@ test('alignRepoSettings 安全与 Actions 先读后写对齐（避免组织锁�
     merger: { appId: 104, installationId: 4, privateKeyPem: pem },
   };
 
-  // 1. 组织已锁定 allowed_actions='selected' 且 sha_pinning_required=true 时，不得发 PUT /actions/permissions。
+  // 1. 两个 Actions 端点均已对齐时，不得发任何 PUT；PATCH /repos 不含未文档化的 dependabot_security_updates。
   const alignedCalls: Array<{ method: string; path: string; body: unknown }> = [];
   const alignedGw = createGitHubGateway(creds, {
     fetchImpl: async (input, init = {}) => {
@@ -2998,6 +3008,12 @@ test('alignRepoSettings 安全与 Actions 先读后写对齐（避免组织锁�
           { status: 200 }
         );
       }
+      if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions/workflow') {
+        return new Response(
+          JSON.stringify({ default_workflow_permissions: 'read', can_approve_pull_request_reviews: false }),
+          { status: 200 }
+        );
+      }
       if (method === 'PATCH' && url.pathname === '/repos/YantaiApp/yantai-sec') {
         return new Response(JSON.stringify({}), { status: 200 });
       }
@@ -3010,14 +3026,36 @@ test('alignRepoSettings 安全与 Actions 先读后写对齐（避免组织锁�
   assert.deepEqual((patchRepo?.body as Record<string, unknown>)?.security_and_analysis, {
     secret_scanning: { status: 'enabled' },
     secret_scanning_push_protection: { status: 'enabled' },
-    dependabot_security_updates: { status: 'enabled' },
   });
   assert.ok(alignedCalls.some((c) => c.method === 'PUT' && c.path === '/repos/YantaiApp/yantai-sec/private-vulnerability-reporting'));
-  const wfPut = alignedCalls.find((c) => c.method === 'PUT' && c.path === '/repos/YantaiApp/yantai-sec/actions/permissions/workflow');
-  assert.deepEqual(wfPut?.body, { default_workflow_permissions: 'read', can_approve_pull_request_reviews: false });
   assert.equal(alignedCalls.some((c) => c.method === 'PUT' && c.path === '/repos/YantaiApp/yantai-sec/actions/permissions'), false);
+  assert.equal(alignedCalls.some((c) => c.method === 'PUT' && c.path === '/repos/YantaiApp/yantai-sec/actions/permissions/workflow'), false);
 
-  // 2. actions/permissions 存在漂移时，先读后写执行 PUT 对齐。
+  // 2. 仓库禁用 Actions（enabled: false）时跳过两个 PUT 与 workflow 查询。
+  const disabledCalls: Array<{ method: string; path: string }> = [];
+  const disabledGw = createGitHubGateway(creds, {
+    fetchImpl: async (input, init = {}) => {
+      const url = new URL(String(input));
+      const method = String(init.method ?? 'GET').toUpperCase();
+      disabledCalls.push({ method, path: url.pathname });
+      if (method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(url.pathname)) {
+        return new Response(JSON.stringify({ token: 'tok_dis' }), { status: 201 });
+      }
+      if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions') {
+        return new Response(JSON.stringify({ enabled: false }), { status: 200 });
+      }
+      if (method === 'PATCH' && url.pathname === '/repos/YantaiApp/yantai-sec') {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      if (method === 'PUT') return new Response(null, { status: 204 });
+      return new Response(JSON.stringify({ message: `unexpected ${method} ${url.pathname}` }), { status: 500 });
+    },
+  });
+  await disabledGw.alignRepoSettings('yantai-sec');
+  assert.equal(disabledCalls.some((c) => c.path.endsWith('/actions/permissions/workflow')), false);
+  assert.equal(disabledCalls.some((c) => c.method === 'PUT' && c.path.endsWith('/actions/permissions')), false);
+
+  // 3. 两个 Actions 端点存在漂移时，先读后写执行 PUT 对齐；若 PUT 遭遇 409，回读仍未对齐则明确抛错。
   const driftCalls: Array<{ method: string; path: string; body: unknown }> = [];
   const driftGw = createGitHubGateway(creds, {
     fetchImpl: async (input, init = {}) => {
@@ -3034,6 +3072,12 @@ test('alignRepoSettings 安全与 Actions 先读后写对齐（避免组织锁�
           { status: 200 }
         );
       }
+      if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions/workflow') {
+        return new Response(
+          JSON.stringify({ default_workflow_permissions: 'write', can_approve_pull_request_reviews: true }),
+          { status: 200 }
+        );
+      }
       if (method === 'PATCH' && url.pathname === '/repos/YantaiApp/yantai-sec') {
         return new Response(JSON.stringify({}), { status: 200 });
       }
@@ -3044,35 +3088,52 @@ test('alignRepoSettings 安全与 Actions 先读后写对齐（避免组织锁�
   await driftGw.alignRepoSettings('yantai-sec');
   const permsPut = driftCalls.find((c) => c.method === 'PUT' && c.path === '/repos/YantaiApp/yantai-sec/actions/permissions');
   assert.deepEqual(permsPut?.body, { enabled: true, allowed_actions: 'selected', sha_pinning_required: true });
+  const wfPut = driftCalls.find((c) => c.method === 'PUT' && c.path === '/repos/YantaiApp/yantai-sec/actions/permissions/workflow');
+  assert.deepEqual(wfPut?.body, { default_workflow_permissions: 'read', can_approve_pull_request_reviews: false });
 
-  // 3. auditRepoSecuritySettings 与 runDriftAuditCron 安全漂移检出及幂等告警 Issue。
-  const auditGw = createGitHubGateway(creds, {
+  let conflictReads = 0;
+  const conflictResolvedGw = createGitHubGateway(creds, {
     fetchImpl: async (input, init = {}) => {
       const url = new URL(String(input));
       const method = String(init.method ?? 'GET').toUpperCase();
       if (method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(url.pathname)) {
-        return new Response(JSON.stringify({ token: 'tok_audit' }), { status: 201 });
+        return new Response(JSON.stringify({ token: 'tok_409_ok' }), { status: 201 });
       }
-      if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec') {
+      if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions') {
+        conflictReads += 1;
         return new Response(
-          JSON.stringify({
-            security_and_analysis: {
-              secret_scanning: { status: 'enabled' },
-              secret_scanning_push_protection: { status: 'disabled' },
-              dependabot_security_updates: { status: 'enabled' },
-            },
-          }),
+          JSON.stringify(
+            conflictReads === 1
+              ? { enabled: true, allowed_actions: 'all', sha_pinning_required: false }
+              : { enabled: true, allowed_actions: 'selected', sha_pinning_required: true }
+          ),
           { status: 200 }
         );
       }
-      if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/private-vulnerability-reporting') {
-        return new Response(JSON.stringify({ enabled: false }), { status: 200 });
+      if (method === 'PUT' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions') {
+        return new Response(JSON.stringify({ message: 'Conflict' }), { status: 409 });
       }
       if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions/workflow') {
         return new Response(
-          JSON.stringify({ default_workflow_permissions: 'write', can_approve_pull_request_reviews: true }),
+          JSON.stringify({ default_workflow_permissions: 'read', can_approve_pull_request_reviews: false }),
           { status: 200 }
         );
+      }
+      if (method === 'PATCH' && url.pathname === '/repos/YantaiApp/yantai-sec') {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      if (method === 'PUT') return new Response(null, { status: 204 });
+      return new Response(JSON.stringify({ message: `unexpected ${method} ${url.pathname}` }), { status: 500 });
+    },
+  });
+  await conflictResolvedGw.alignRepoSettings('yantai-sec');
+
+  const conflictBlockedGw = createGitHubGateway(creds, {
+    fetchImpl: async (input, init = {}) => {
+      const url = new URL(String(input));
+      const method = String(init.method ?? 'GET').toUpperCase();
+      if (method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(url.pathname)) {
+        return new Response(JSON.stringify({ token: 'tok_409_bad' }), { status: 201 });
       }
       if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions') {
         return new Response(
@@ -3080,18 +3141,127 @@ test('alignRepoSettings 安全与 Actions 先读后写对齐（避免组织锁�
           { status: 200 }
         );
       }
+      if (method === 'PUT' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions') {
+        return new Response(JSON.stringify({ message: 'Conflict' }), { status: 409 });
+      }
+      if (method === 'PATCH' && url.pathname === '/repos/YantaiApp/yantai-sec') {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      if (method === 'PUT') return new Response(null, { status: 204 });
       return new Response(JSON.stringify({ message: `unexpected ${method} ${url.pathname}` }), { status: 500 });
     },
   });
-  const detectedDrift = await auditGw.auditRepoSecuritySettings!('yantai-sec');
-  assert.deepEqual(detectedDrift, [
+  await assert.rejects(() => conflictBlockedGw.alignRepoSettings('yantai-sec'), /HTTP 409/);
+
+  const wfConflictBlockedGw = createGitHubGateway(creds, {
+    fetchImpl: async (input, init = {}) => {
+      const url = new URL(String(input));
+      const method = String(init.method ?? 'GET').toUpperCase();
+      if (method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(url.pathname)) {
+        return new Response(JSON.stringify({ token: 'tok_wf_409_bad' }), { status: 201 });
+      }
+      if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions') {
+        return new Response(
+          JSON.stringify({ enabled: true, allowed_actions: 'selected', sha_pinning_required: true }),
+          { status: 200 }
+        );
+      }
+      if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions/workflow') {
+        return new Response(
+          JSON.stringify({ default_workflow_permissions: 'write', can_approve_pull_request_reviews: true }),
+          { status: 200 }
+        );
+      }
+      if (method === 'PUT' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions/workflow') {
+        return new Response(JSON.stringify({ message: 'Conflict' }), { status: 409 });
+      }
+      if (method === 'PATCH' && url.pathname === '/repos/YantaiApp/yantai-sec') {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      if (method === 'PUT') return new Response(null, { status: 204 });
+      return new Response(JSON.stringify({ message: `unexpected ${method} ${url.pathname}` }), { status: 500 });
+    },
+  });
+  await assert.rejects(
+    () => wfConflictBlockedGw.alignRepoSettings('yantai-sec'),
+    /actions\/permissions\/workflow.*HTTP 409/
+  );
+
+  // 4. auditRepoSecuritySettings 使用文档化 GET /automated-security-fixes（区分 enabled/paused/disabled/错误）并复用 getRepo 缓存。
+  const makeAuditGw = (autoFixesResp: () => Response) => {
+    let repoGetCount = 0;
+    return {
+      getRepoGetCount: () => repoGetCount,
+      gw: createGitHubGateway(creds, {
+        fetchImpl: async (input, init = {}) => {
+          const url = new URL(String(input));
+          const method = String(init.method ?? 'GET').toUpperCase();
+          if (method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(url.pathname)) {
+            return new Response(JSON.stringify({ token: 'tok_audit' }), { status: 201 });
+          }
+          if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec') {
+            repoGetCount += 1;
+            return new Response(
+              JSON.stringify({
+                id: 901,
+                name: 'yantai-sec',
+                owner: { login: 'YantaiApp' },
+                default_branch: 'main',
+                security_and_analysis: {
+                  secret_scanning: { status: 'enabled' },
+                  secret_scanning_push_protection: { status: 'disabled' },
+                },
+              }),
+              { status: 200 }
+            );
+          }
+          if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/git/ref/heads/main') {
+            return new Response(JSON.stringify({ object: { sha: 'a'.repeat(64) } }), { status: 200 });
+          }
+          if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/automated-security-fixes') {
+            return autoFixesResp();
+          }
+          if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/private-vulnerability-reporting') {
+            return new Response(JSON.stringify({ enabled: false }), { status: 200 });
+          }
+          if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions/workflow') {
+            return new Response(
+              JSON.stringify({ default_workflow_permissions: 'write', can_approve_pull_request_reviews: true }),
+              { status: 200 }
+            );
+          }
+          if (method === 'GET' && url.pathname === '/repos/YantaiApp/yantai-sec/actions/permissions') {
+            return new Response(
+              JSON.stringify({ enabled: true, allowed_actions: 'all', sha_pinning_required: false }),
+              { status: 200 }
+            );
+          }
+          return new Response(JSON.stringify({ message: `unexpected ${method} ${url.pathname}` }), { status: 500 });
+        },
+      }),
+    };
+  };
+
+  const pausedAudit = makeAuditGw(() => new Response(JSON.stringify({ enabled: true, paused: true }), { status: 200 }));
+  await pausedAudit.gw.getRepo('yantai-sec');
+  const pausedDrift = await pausedAudit.gw.auditRepoSecuritySettings!('yantai-sec');
+  assert.equal(pausedAudit.getRepoGetCount(), 1, '应复用 getRepo 读取的 security_and_analysis 快照避免重复请求');
+  assert.deepEqual(pausedDrift, [
     'secret-scanning-push-protection-disabled',
+    'dependabot-security-updates-paused',
     'private-vulnerability-reporting-disabled',
-    'actions-workflow-permissions-drift',
-    'actions-approve-pr-reviews-enabled',
     'actions-allowed-actions-drift',
     'actions-sha-pinning-disabled',
+    'actions-workflow-permissions-drift',
+    'actions-approve-pr-reviews-enabled',
   ]);
+
+  const disabledFixAudit = makeAuditGw(() => new Response(JSON.stringify({ enabled: false, paused: false }), { status: 200 }));
+  const disabledFixDrift = await disabledFixAudit.gw.auditRepoSecuritySettings!('yantai-sec');
+  assert.ok(disabledFixDrift.includes('dependabot-security-updates-disabled'));
+
+  const errorFixAudit = makeAuditGw(() => new Response(JSON.stringify({ message: 'Server Error' }), { status: 500 }));
+  await assert.rejects(() => errorFixAudit.gw.auditRepoSecuritySettings!('yantai-sec'), /HTTP 500/);
 
   const { db } = createSqliteD1();
   const fake = makeFakeGitHub();

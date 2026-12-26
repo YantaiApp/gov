@@ -228,6 +228,7 @@ export function createStatefulGitHubMock() {
     }
     if (sub === '/vulnerability-alerts' && method === 'PUT') return new Response(null, { status: 204 });
     if (sub === '/automated-security-fixes' && method === 'PUT') return new Response(null, { status: 204 });
+    if (sub === '/automated-security-fixes' && method === 'GET') return jsonResp({ enabled: true, paused: false });
     if (sub === '/private-vulnerability-reporting' && method === 'PUT') return new Response(null, { status: 204 });
     if (sub === '/private-vulnerability-reporting' && method === 'GET') return jsonResp({ enabled: true });
     if (sub === '/actions/permissions/workflow' && method === 'PUT') return new Response(null, { status: 204 });

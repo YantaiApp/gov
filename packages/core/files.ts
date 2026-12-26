@@ -519,12 +519,20 @@ export function isForbiddenConsumerTemplatePath(path: string): boolean {
     lower.startsWith('.github/issue_template/') ||
     lower === '.github/issue_template.md' ||
     lower === 'issue_template.md' ||
+    lower === 'issue_template' ||
+    lower.startsWith('issue_template/') ||
     lower === 'docs/issue_template.md' ||
+    lower === 'docs/issue_template' ||
+    lower.startsWith('docs/issue_template/') ||
     lower === '.github/pull_request_template.md' ||
     lower === '.github/pull_request_template' ||
     lower.startsWith('.github/pull_request_template/') ||
     lower === 'pull_request_template.md' ||
-    lower === 'docs/pull_request_template.md'
+    lower === 'pull_request_template' ||
+    lower.startsWith('pull_request_template/') ||
+    lower === 'docs/pull_request_template.md' ||
+    lower === 'docs/pull_request_template' ||
+    lower.startsWith('docs/pull_request_template/')
   );
 }
 

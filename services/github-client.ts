@@ -308,10 +308,12 @@ export function createGitHubGateway(
 ): GitHubGateway {
   const apiBase = (options.apiBaseUrl ?? 'https://api.github.com').replace(/\/+$/, '');
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  // 仅在单次 gateway 实例（单次 Worker 调用）内复用令牌与不可变数字 repositoryId，
-  // 严格按 role:repo 隔离，不跨调用/跨角色/跨仓库共享，也不缓存任何可变业务数据。
+  // 仅在单次 gateway 实例（单次 Worker 调用）内复用令牌、不可变数字 repositoryId 与未变更的 security_and_analysis 快照，
+  // 严格按 role:repo 隔离，不跨调用/跨角色/跨仓库共享；PATCH 仓库后立即失效对应快照。
   const tokenCache = new Map<string, Promise<string>>();
   const repoIdCache = new Map<string, number>();
+  const repoSecurityCache = new Map<string, Record<string, { status?: string } | undefined>>();
+  const CONFLICT_409 = Symbol('conflict409');
 
   function getRepoToken(role: AppRole, repoForToken: string): Promise<string> {
     const cacheKey = `${role}:${repoForToken}`;
@@ -333,6 +335,7 @@ export function createGitHubGateway(
       method?: string;
       body?: unknown;
       allow404?: boolean;
+      allowConflict409?: boolean;
       allowEmpty409?: boolean;
       allowMissingRef422?: boolean;
     } = {}
@@ -350,6 +353,7 @@ export function createGitHubGateway(
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
     });
     if (init.allow404 && res.status === 404) return null as T;
+    if (init.allowConflict409 && res.status === 409) return CONFLICT_409 as T;
     if (init.allowEmpty409 && res.status === 409) {
       const message = await readGitHubErrorMessage(res);
       if (normalizeGitHubErrorMessage(message) === 'git repository is empty') return null as T;
@@ -375,9 +379,16 @@ export function createGitHubGateway(
       return rows.map(mapRepo);
     },
     getRepo: async (repo) => {
-      const mapped = mapRepo(await request('admin', repo, `/repos/${BRAND.orgName}/${repo}`));
+      const raw = await request<Record<string, unknown>>('admin', repo, `/repos/${BRAND.orgName}/${repo}`);
+      const mapped = mapRepo(raw);
       if (mapped.id > 0) {
         repoIdCache.set(`${mapped.owner.toLowerCase()}/${mapped.name.toLowerCase()}`, mapped.id);
+      }
+      if (raw.security_and_analysis && typeof raw.security_and_analysis === 'object') {
+        repoSecurityCache.set(
+          repo.toLowerCase(),
+          raw.security_and_analysis as Record<string, { status?: string } | undefined>
+        );
       }
       if (mapped.objectFormat !== 'unknown') return mapped;
       // GitHub REST GET /repos/{o}/{r} 实测不返回 object_format，改由默认分支提交 SHA 长度探测真实格式。
@@ -402,6 +413,7 @@ export function createGitHubGateway(
       return ref === null;
     },
     alignRepoSettings: async (repo) => {
+      repoSecurityCache.delete(repo.toLowerCase());
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}`, {
         method: 'PATCH',
         body: {
@@ -414,47 +426,107 @@ export function createGitHubGateway(
           security_and_analysis: {
             secret_scanning: { status: 'enabled' },
             secret_scanning_push_protection: { status: 'enabled' },
-            dependabot_security_updates: { status: 'enabled' },
           },
         },
       });
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/vulnerability-alerts`, { method: 'PUT' });
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/automated-security-fixes`, { method: 'PUT' });
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/private-vulnerability-reporting`, { method: 'PUT' });
-      await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions/workflow`, {
-        method: 'PUT',
-        body: {
-          default_workflow_permissions: 'read',
-          can_approve_pull_request_reviews: false,
-        },
-      });
-      // 先读后写避免对组织锁定项盲目 PUT 触发 HTTP 409，并在已对齐时节省一次子请求。
+
+      // 两个 Actions 权限端点均采用先读后写；若仓库禁用 Actions 则直接跳过，遇组织锁定 409 时回读区分已对齐与继承阻塞。
       const actionsPerms = await request<{
         enabled?: boolean;
         allowed_actions?: string;
         sha_pinning_required?: boolean;
       }>('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions`);
+      if (actionsPerms.enabled === false) {
+        return;
+      }
       if (actionsPerms.allowed_actions !== 'selected' || actionsPerms.sha_pinning_required !== true) {
-        await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions`, {
-          method: 'PUT',
-          body: {
-            enabled: actionsPerms.enabled !== false,
-            allowed_actions: 'selected',
-            sha_pinning_required: true,
-          },
-        });
+        const res = await request<Record<string, unknown> | null | typeof CONFLICT_409>(
+          'admin',
+          repo,
+          `/repos/${BRAND.orgName}/${repo}/actions/permissions`,
+          {
+            method: 'PUT',
+            body: {
+              enabled: true,
+              allowed_actions: 'selected',
+              sha_pinning_required: true,
+            },
+            allowConflict409: true,
+          }
+        );
+        if (res === CONFLICT_409) {
+          const recheck = await request<{ allowed_actions?: string; sha_pinning_required?: boolean }>(
+            'admin',
+            repo,
+            `/repos/${BRAND.orgName}/${repo}/actions/permissions`
+          );
+          if (recheck.allowed_actions !== 'selected' || recheck.sha_pinning_required !== true) {
+            throw new Error(`仓库 ${repo} 的 actions/permissions 被组织策略锁定且当前未对齐（HTTP 409）`);
+          }
+        }
+      }
+
+      const workflowPerms = await request<{
+        default_workflow_permissions?: string;
+        can_approve_pull_request_reviews?: boolean;
+      }>('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions/workflow`);
+      if (
+        workflowPerms.default_workflow_permissions !== 'read' ||
+        workflowPerms.can_approve_pull_request_reviews !== false
+      ) {
+        const wfRes = await request<Record<string, unknown> | null | typeof CONFLICT_409>(
+          'admin',
+          repo,
+          `/repos/${BRAND.orgName}/${repo}/actions/permissions/workflow`,
+          {
+            method: 'PUT',
+            body: {
+              default_workflow_permissions: 'read',
+              can_approve_pull_request_reviews: false,
+            },
+            allowConflict409: true,
+          }
+        );
+        if (wfRes === CONFLICT_409) {
+          const recheckWf = await request<{
+            default_workflow_permissions?: string;
+            can_approve_pull_request_reviews?: boolean;
+          }>('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions/workflow`);
+          if (
+            recheckWf.default_workflow_permissions !== 'read' ||
+            recheckWf.can_approve_pull_request_reviews !== false
+          ) {
+            throw new Error(`仓库 ${repo} 的 actions/permissions/workflow 被组织策略锁定且当前未对齐（HTTP 409）`);
+          }
+        }
       }
     },
     auditRepoSecuritySettings: async (repo) => {
       const drift: string[] = [];
-      const repoData = await request<Record<string, unknown>>('admin', repo, `/repos/${BRAND.orgName}/${repo}`);
-      const saa = (repoData.security_and_analysis ?? {}) as Record<string, { status?: string } | undefined>;
+      let saa = repoSecurityCache.get(repo.toLowerCase());
+      if (!saa) {
+        const repoData = await request<Record<string, unknown>>('admin', repo, `/repos/${BRAND.orgName}/${repo}`);
+        saa = (repoData.security_and_analysis ?? {}) as Record<string, { status?: string } | undefined>;
+      }
       if (saa.secret_scanning?.status !== 'enabled') drift.push('secret-scanning-disabled');
       if (saa.secret_scanning_push_protection?.status !== 'enabled') {
         drift.push('secret-scanning-push-protection-disabled');
       }
-      if (saa.dependabot_security_updates?.status !== 'enabled') {
+
+      // 使用文档化 GET /automated-security-fixes 检查 Dependabot 安全更新状态（区分 enabled 与 paused）。
+      const autoFixes = await request<{ enabled?: boolean; paused?: boolean } | null>(
+        'admin',
+        repo,
+        `/repos/${BRAND.orgName}/${repo}/automated-security-fixes`,
+        { allow404: true }
+      );
+      if (autoFixes?.enabled !== true) {
         drift.push('dependabot-security-updates-disabled');
+      } else if (autoFixes.paused === true) {
+        drift.push('dependabot-security-updates-paused');
       }
 
       const pvr = await request<{ enabled?: boolean } | null>(
@@ -465,26 +537,28 @@ export function createGitHubGateway(
       );
       if (pvr?.enabled !== true) drift.push('private-vulnerability-reporting-disabled');
 
-      const workflowPerms = await request<{
-        default_workflow_permissions?: string;
-        can_approve_pull_request_reviews?: boolean;
-      } | null>('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions/workflow`, { allow404: true });
-      if (workflowPerms?.default_workflow_permissions !== 'read') {
-        drift.push('actions-workflow-permissions-drift');
-      }
-      if (workflowPerms?.can_approve_pull_request_reviews !== false) {
-        drift.push('actions-approve-pr-reviews-enabled');
-      }
-
       const actionsPerms = await request<{
+        enabled?: boolean;
         allowed_actions?: string;
         sha_pinning_required?: boolean;
       } | null>('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions`, { allow404: true });
-      if (actionsPerms?.allowed_actions !== 'selected') {
-        drift.push('actions-allowed-actions-drift');
-      }
-      if (actionsPerms?.sha_pinning_required !== true) {
-        drift.push('actions-sha-pinning-disabled');
+      if (actionsPerms?.enabled !== false) {
+        if (actionsPerms?.allowed_actions !== 'selected') {
+          drift.push('actions-allowed-actions-drift');
+        }
+        if (actionsPerms?.sha_pinning_required !== true) {
+          drift.push('actions-sha-pinning-disabled');
+        }
+        const workflowPerms = await request<{
+          default_workflow_permissions?: string;
+          can_approve_pull_request_reviews?: boolean;
+        } | null>('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions/workflow`, { allow404: true });
+        if (workflowPerms?.default_workflow_permissions !== 'read') {
+          drift.push('actions-workflow-permissions-drift');
+        }
+        if (workflowPerms?.can_approve_pull_request_reviews !== false) {
+          drift.push('actions-approve-pr-reviews-enabled');
+        }
       }
       return drift;
     },

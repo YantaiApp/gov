@@ -146,7 +146,7 @@ test('resolveDefaultKeyPath 覆盖环境变量、主仓、深层 worktree 与非
   const mainRepo = join(workspace, 'gov.git');
   const worktree = join(workspace, '.worktrees', 'gov', 'feat-43-hard-guards');
 
-  // 1. YANTAI_CONFIG_DIR 优先
+  // 1. YANTAI_CONFIG_DIR 优先（相对路径基于 options.cwd 解析）
   assert.equal(
     resolveDefaultKeyPath({
       cwd: worktree,
@@ -154,6 +154,14 @@ test('resolveDefaultKeyPath 覆盖环境变量、主仓、深层 worktree 与非
       gitCommonDir: () => join(mainRepo, '.git'),
     }),
     resolve('/custom/cfg', 'review', 'verifier.pkcs8.pem')
+  );
+  assert.equal(
+    resolveDefaultKeyPath({
+      cwd: worktree,
+      env: { YANTAI_CONFIG_DIR: '../../../.config' },
+      gitCommonDir: () => join(mainRepo, '.git'),
+    }),
+    resolve(worktree, '../../../.config', 'review', 'verifier.pkcs8.pem')
   );
 
   // 2. 主仓下 git rev-parse --git-common-dir 返回 .git

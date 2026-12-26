@@ -156,7 +156,7 @@ test('pre-commit 拦截 main 直提、受管修改、staging 与密钥，放行�
     run('git', ['reset', 'HEAD', '.env'], fx.root);
     rmSync(join(fx.root, '.env'));
 
-    // 5.1 拦截 .config/ 下任意文件（含嵌套）与 *.secret 后缀
+    // 5.1 拦截 .config/ 下任意文件（含嵌套、空格与中文非 ASCII 路径）与 *.secret 后缀
     mkdirSync(join(fx.root, '.config/secrets'), { recursive: true });
     writeFileSync(join(fx.root, '.config/secrets/foo.txt'), 'nope\n', 'utf8');
     run('git', ['add', '-f', '.config/secrets/foo.txt'], fx.root);
@@ -164,6 +164,13 @@ test('pre-commit 拦截 main 直提、受管修改、staging 与密钥，放行�
     assert.notEqual(badConfigDir.status, 0);
     assert.match(badConfigDir.stderr, /\.config\//);
     run('git', ['reset', 'HEAD', '.config/secrets/foo.txt'], fx.root);
+
+    writeFileSync(join(fx.root, '.config/中文 测试.txt'), 'nope\n', 'utf8');
+    run('git', ['add', '-f', '.config/中文 测试.txt'], fx.root);
+    const badUnicodeConfig = run(process.execPath, [runner, 'pre-commit'], fx.root);
+    assert.notEqual(badUnicodeConfig.status, 0);
+    assert.match(badUnicodeConfig.stderr, /\.config\//);
+    run('git', ['reset', 'HEAD', '.config/中文 测试.txt'], fx.root);
     rmSync(join(fx.root, '.config'), { recursive: true, force: true });
 
     mkdirSync(join(fx.root, 'sub/.config'), { recursive: true });
@@ -183,14 +190,17 @@ test('pre-commit 拦截 main 直提、受管修改、staging 与密钥，放行�
     run('git', ['reset', 'HEAD', 'webhook.secret'], fx.root);
     rmSync(join(fx.root, 'webhook.secret'));
 
-    // 5.2 拦截非 .github 仓库新增/修改组织继承模板路径；放行删除清理及 .github 仓自身维护
+    // 5.2 拦截非 .github 仓库新增/修改组织继承模板路径；放行删除清理及可信 YantaiApp/.github 仓自身维护
     mkdirSync(join(fx.root, '.github/ISSUE_TEMPLATE'), { recursive: true });
     writeFileSync(join(fx.root, '.github/ISSUE_TEMPLATE/bug.yml'), 'name: bug\n', 'utf8');
     run('git', ['add', '.github/ISSUE_TEMPLATE/bug.yml'], fx.root);
     const badTpl = run(process.execPath, [runner, 'pre-commit'], fx.root);
     assert.notEqual(badTpl.status, 0);
     assert.match(badTpl.stderr, /组织继承模板路径/);
-    // 若 remote.origin.url 指向 .github 仓则放行
+    // 非 YantaiApp 组织的 .github 远端不得伪造放行
+    run('git', ['remote', 'set-url', 'origin', 'https://github.com/OtherOrg/.github.git'], fx.root);
+    assert.notEqual(run(process.execPath, [runner, 'pre-commit'], fx.root).status, 0);
+    // 可信 YantaiApp/.github 远端正常放行
     run('git', ['remote', 'set-url', 'origin', 'git@github.com:YantaiApp/.github.git'], fx.root);
     assert.equal(run(process.execPath, [runner, 'pre-commit'], fx.root).status, 0);
     run('git', ['remote', 'set-url', 'origin', fx.remote], fx.root);

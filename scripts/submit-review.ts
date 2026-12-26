@@ -29,11 +29,11 @@ export type ResolveKeyPathOptions = Readonly<{
 
 export function resolveDefaultKeyPath(options: ResolveKeyPathOptions = {}): string {
   const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
   const configDir = env.YANTAI_CONFIG_DIR?.trim();
   if (configDir) {
-    return resolve(configDir, 'review', 'verifier.pkcs8.pem');
+    return resolve(cwd, configDir, 'review', 'verifier.pkcs8.pem');
   }
-  const cwd = options.cwd ?? process.cwd();
   const readCommonDir =
     options.gitCommonDir ??
     (() => {

@@ -101,11 +101,7 @@ function isSecretPath(posixPath: string): boolean {
 
 function isOrgDefaultsRepo(root: string): boolean {
   const remoteUrl = runGit(['config', '--get', 'remote.origin.url'], { cwd: root, allowFail: true }).stdout.trim();
-  if (/\/\.github(?:\.git)?$/i.test(remoteUrl) || /:\.github(?:\.git)?$/i.test(remoteUrl)) {
-    return true;
-  }
-  const base = basename(root).toLowerCase();
-  return base === 'github.git' || base === '.github';
+  return /^(?:https:\/\/|ssh:\/\/git@|git@)github\.com[:/]YantaiApp\/\.github(?:\.git)?\/?$/i.test(remoteUrl);
 }
 
 function isForbiddenTemplatePath(posixPath: string): boolean {
@@ -119,12 +115,20 @@ function isForbiddenTemplatePath(posixPath: string): boolean {
     lower.startsWith('.github/issue_template/') ||
     lower === '.github/issue_template.md' ||
     lower === 'issue_template.md' ||
+    lower === 'issue_template' ||
+    lower.startsWith('issue_template/') ||
     lower === 'docs/issue_template.md' ||
+    lower === 'docs/issue_template' ||
+    lower.startsWith('docs/issue_template/') ||
     lower === '.github/pull_request_template.md' ||
     lower === '.github/pull_request_template' ||
     lower.startsWith('.github/pull_request_template/') ||
     lower === 'pull_request_template.md' ||
-    lower === 'docs/pull_request_template.md'
+    lower === 'pull_request_template' ||
+    lower.startsWith('pull_request_template/') ||
+    lower === 'docs/pull_request_template.md' ||
+    lower === 'docs/pull_request_template' ||
+    lower.startsWith('docs/pull_request_template/')
   );
 }
 
@@ -171,16 +175,16 @@ function handlePreCommit(extraArgs: string[]): void {
     fail('禁止在 main 分支直接提交，请先拉取最新代码并切换到短期分支（例如 feat/<issue号>-<简述>）');
   }
 
-  // 3. 检查暂存区文件。
-  const diffRes = runGit(['diff', '--cached', '--name-status', '--no-renames'], { cwd: root });
-  const stagedEntries = diffRes.stdout
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const [status, ...rest] = line.split('\t');
-      return { status, path: rest.join('\t').replaceAll('\\', '/') };
+  // 3. 检查暂存区文件（使用 -z 无歧义 NUL 分隔，避免含空格、制表符或非 ASCII 路径被 Git 引号转义）。
+  const diffRes = runGit(['diff', '--cached', '--name-status', '--no-renames', '-z'], { cwd: root });
+  const tokens = diffRes.stdout.split('\0').filter((t) => t.length > 0);
+  const stagedEntries: Array<{ status: string; path: string }> = [];
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    stagedEntries.push({
+      status: tokens[i],
+      path: tokens[i + 1].replaceAll('\\', '/'),
     });
+  }
 
   const orgDefaultsRepo = isOrgDefaultsRepo(root);
   for (const entry of stagedEntries) {
