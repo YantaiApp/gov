@@ -83,7 +83,9 @@ docs/
 
 除受管的 `staging/README.md` 外全部忽略：按 `staging/issue-<N>/{notes,review,evidence,tmp}` 与 `staging/scratch/` 组织；约定 `staging/issue-<N>/notes/checkpoint.md` 为绑定 Issue、角色、分支与授权范围的滚动检查点（仅实施 Sub-Agent 可续跑与更新，主会话仅调度汇报，全新独立只读审查 Worktree 严禁接续实施；跨设备通过远端分支与 Issue 评论兜底）。严禁存放私钥、API Key 或明文 Secret；Issue 关闭并归档脱敏证据后删除对应目录。
 
-**存量消费仓已有非受管 `staging/README.md` 时的迁移路径**：`mergeManagedFile` 对缺少 `yantai:managed-file` 自校验头的既有 `staging/README.md` 按 fail-closed 返回 `conflict` 并零写入中止（防止静默覆盖用户自定义说明）。人工迁移步骤为：（1）将原文件中的项目说明备份至 `PROJECT.md` 或 `docs/`；（2）通过常规 PR 删除旧的非受管 `staging/README.md`；（3）合并后由管理员评论 `/yantai sync` 生成 `M0.x` 补丁 PR 接入受管 `staging/README.md`。
+**存量消费仓已有非受管 `staging/README.md` 时的迁移路径**：`mergeManagedFile` 对缺少 `yantai:managed-file` 自校验头的既有 `staging/README.md` 按 fail-closed 返回 `conflict` 并零写入中止（防止静默覆盖用户自定义说明）。迁移不得弱化受管保护门禁：
+- **上线前迁移（推荐）**：在部署包含受管 `staging/README.md` 的新版 Worker 之前，将原说明备份至 `PROJECT.md` 或 `docs/`，通过常规 PR 删除旧文件（此时尚未纳入受管只读集合），合并并升级 Worker 后由管理员评论 `/yantai sync` 接入受管 `staging/README.md`；
+- **上线后遗留仓迁移**：新版 `yantai/governance` 已严格禁止非 `yantai-writer[bot]` 删除或修改 `staging/README.md`，常规 PR 会被 `managed-file-unauthorized` 阻断；须先在 `YantaiApp/gov` 建单按治理例外登记范围、理由、补偿与到期时间，或通过受控的 `yantai-writer[bot]` 授权迁移流程完成替换。
 
 ### 6.3 工作区外层 `.config/` 与 `.worktrees/`（不入任何 Git 仓库）
 

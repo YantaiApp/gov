@@ -201,7 +201,7 @@ function agentsMarkdown(repo: string): string {
 1. **规划与建单**：盘点里程碑 -> 按组织继承的五类原生 Type（\`Task\`、\`Bug\`、\`Feature\`、\`Design\`、\`Spike\`）起草 Issue，明确可验证的 \`AC-*\` 验收条件（多 PR/模块拆分原生 Sub-issue 并配 \`blocked_by\`）-> 派发独立 Sub-Agent 复核后发布（状态流转：\`Backlog\` -> \`Todo\` -> \`In progress\` -> \`In review\` -> \`Done\` / \`Not planned\` / \`Duplicate\`）。Comment 仅记录复核、进展、阻塞、脱敏证据、交接与关单说明。
 2. **同步并建分支/Worktree**：执行 \`git fetch --prune origin\`，干净的 \`main\` 先 \`git pull --ff-only origin main\`，有未提交改动须先汇报确认严禁擅自丢弃；从最新 \`main\` 切短期分支，格式为 \`<type>/<issue号>-<slug>\`（\`<issue号>\` 不补 0，\`<slug>\` 为小写字母数字单连字符），并行开发统一使用工作区外层 \`../.worktrees/<repo短名>/<type>-<issue号>-<slug>\`（审查使用只读 detached HEAD \`review-pr-<pr号>\`）。
 3. **规范提交**：使用 SHA-256、强制 SSH 签名与 Conventional Commits 英文类型配中文摘要（白名单合法 GitHub App 豁免英文提交）；严禁任何 AI 工具出现在作者、提交者、\`Co-authored-by\` 或自动署名中（合法 GitHub App \`[bot]\` 不受限制）；严禁在提交说明中写 \`Closes/Fixes/Resolves #N\`。
-4. **开 PR、监听远端辅助审查与门禁审查**：PR 正文恰好包含一条独立主引用行（中间交付用 \`Refs #N\`，仅合并即完成全部验收时才用 \`Closes #N\`）；推送新提交后先监听 1–2 分钟（通过定时轮询等待远端辅助审查如 ChatGPT 针对最新 \`headSha\` 的结果），待前置规则检查完成（\`${BRAND.checkGovernance}\` 进入 \`awaiting-auto-review\` 阶段）且本仓自有 CI（若有）通过后，将远端辅助审查意见（若有）一并提供给**全新、独立、只读**的 \`review\` Sub-Agent 审查并经 \`scripts/submit-review.ts\`（Ed25519 私钥签名）提交 \`${BRAND.checkAutoReview}\` 明确二值结论。若远端辅助审查指出有效实质问题或本地审查返回 \`request_changes\`，无需等待人工介入，直接自主评估修正、重测并重审（遵守连续两轮失败止损红线），直至收敛后再通知管理员确认。
+4. **开 PR、监听远端辅助审查与门禁审查**：PR 正文恰好包含一条独立主引用行（中间交付用 \`Refs #N\`，仅合并即完成全部验收时才用 \`Closes #N\`）；推送新提交后先以 1–2 分钟作为首次等待窗口（非阻塞定时轮询等待远端辅助审查如 ChatGPT 针对当前完整 \`headSha\` 的结果；超时未返回可继续推进，迟到的有效意见仍须按当前完整 \`headSha\` 核对），待前置规则检查完成（\`${BRAND.checkGovernance}\` 进入 \`awaiting-auto-review\` 阶段）且本仓自有 CI（若有）通过后，将远端辅助审查意见（若有）一并提供给**全新、独立、只读**的 \`review\` Sub-Agent 审查并经 \`scripts/submit-review.ts\`（Ed25519 私钥签名）提交 \`${BRAND.checkAutoReview}\` 明确二值结论。若远端辅助审查指出有效实质问题或本地审查返回 \`request_changes\`，无需等待人工介入，直接自主评估修正、重测并重审（遵守连续两轮失败止损红线），直至收敛后再通知管理员确认。
 5. **人工确认、合并与清理**：PR 挂上 \`${BRAND.labelAwaitingApproval}\` 后，由活跃组织管理员点击 \`${BRAND.checkGovernance}\` 检查页原生操作按钮或评论备用指令 \`${BRAND.commandPrefix} approve(-close) <12位短摘要>\` 确认 -> \`${BRAND.appSlugs.merger}\` 自动 Squash 合并并删分支 -> \`${BRAND.appSlugs.admin}\` 显式关单 -> 清理本地 Worktree 与 \`staging/issue-<N>/\`。
 - **红线**：同一验收条件连续两轮失败后停止重复修改并换由独立 Sub-Agent 复现定位根因；严禁向任何仓库提交明文私钥或 Secret；未经所有者在当前对话中针对具体仓库与 PR 编号给出一次性明确授权，严禁代发审批评论或执行合并，严禁使用 \`--admin\` 或 \`--auto\`。
 `;
@@ -262,7 +262,7 @@ function governanceGuideMarkdown(repo: string): string {
 
 ## PR 三阶段硬门禁
 
-1. 前置审核与监听闭环：PR 推送后监听 1–2 分钟等待远端辅助审查（ChatGPT Bot 仅作非阻塞辅助参考）针对最新提交出结果；\`${BRAND.checkGovernance}\` 完成前置规则检查（未提交审查前停留在 \`awaiting-auto-review\` 阶段）；仓库自有 CI（若有）须通过；\`${BRAND.checkAutoReview}\` 由本地独立只读审查通过 Ed25519 签名提交明确二值结论（\`通过\` / \`不通过\`）。若远端辅助审查发现有效实质问题或本地审查判定 \`不通过\`，无需等待人工，直接自主评估修正并重审（两轮不收敛止损）；仅 \`通过\` 放行至人工确认。
+1. 前置审核与监听闭环：PR 推送后以 1–2 分钟作为首次等待窗口（非阻塞，超时可继续，迟到意见仍按当前完整 \`headSha\` 核对）等待远端辅助审查（ChatGPT Bot 仅作非阻塞辅助参考）出结果；\`${BRAND.checkGovernance}\` 完成前置规则检查（未提交审查前停留在 \`awaiting-auto-review\` 阶段）；仓库自有 CI（若有）须通过；\`${BRAND.checkAutoReview}\` 由本地独立只读审查通过 Ed25519 签名提交明确二值结论（\`通过\` / \`不通过\`）。若远端辅助审查发现有效实质问题或本地审查判定 \`不通过\`，无需等待人工，直接自主评估修正并重审（两轮不收敛止损）；仅 \`通过\` 放行至人工确认。
 2. 前置审核完成后自动打标 \`${BRAND.labelAwaitingApproval}\`，\`${BRAND.checkGovernance}\` 检查页会提供原生操作按钮（\`批准并合并\` 或 \`批准暂不关单\`），网页端直接点击即可；命令行或手机端也支持在 PR 评论中填写中文审批意见并在末行附带 12 位短摘要备用指令（兼容完整 64 位）：
    - 中间 PR（\`Refs #N\`）：\`${BRAND.commandPrefix} approve <12位短摘要>\`
    - 最终交付 PR（\`Closes #N\`）：\`${BRAND.commandPrefix} approve-close <12位短摘要>\`
