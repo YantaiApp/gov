@@ -2,6 +2,7 @@
 // 本模块不导入任何 node:* 依赖，可在 Cloudflare Workers 原生运行。
 import { BRAND } from '../packages/core/index.ts';
 import {
+  DEFAULT_REPO_LEASE_TTL_SECONDS,
   isAutomationEnabled,
   markDeliveryStatus,
   pruneExpiredDeliveries,
@@ -33,7 +34,7 @@ export type QueueProducerLike = {
 export type QueueMessageLike<T = unknown> = {
   body: T;
   ack: () => void;
-  retry: () => void;
+  retry: (options?: { delaySeconds?: number }) => void;
 };
 
 export type QueueBatchLike<T = unknown> = {
@@ -343,9 +344,11 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
         await markDeliveryStatus(env.DB, verified.deliveryId, 'processing', now(), null);
         try {
           const outcome = await handleQueueEvent(ctx, verified);
-          if (outcome === 'onboarding:finalizing') {
+          if (outcome === 'onboarding:finalizing' || outcome === 'onboarding:lease-busy') {
             await markDeliveryStatus(env.DB, verified.deliveryId, 'queued', now(), outcome);
-            message.retry();
+            const delay = outcome === 'onboarding:lease-busy' ? DEFAULT_REPO_LEASE_TTL_SECONDS : undefined;
+            // 等当前租约自然过期，避免短时间内耗尽 M0 消息的重试次数。
+            message.retry(delay === undefined ? undefined : { delaySeconds: delay });
             continue;
           }
           await markDeliveryStatus(env.DB, verified.deliveryId, 'done', now(), outcome);

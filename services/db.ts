@@ -70,12 +70,14 @@ export async function pruneExpiredDeliveries(db: D1Like, cutoffIso: string): Pro
   return res.meta?.changes ?? 0;
 }
 
+export const DEFAULT_REPO_LEASE_TTL_SECONDS = 300;
+
 export async function acquireRepoLease(
   db: D1Like,
   repository: string,
   holder: string,
   nowIso: string,
-  ttlSeconds = 300
+  ttlSeconds = DEFAULT_REPO_LEASE_TTL_SECONDS
 ): Promise<boolean> {
   const nowMs = Date.parse(nowIso);
   if (!Number.isFinite(nowMs)) throw new RangeError('租约时间格式无效');
