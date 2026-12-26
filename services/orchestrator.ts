@@ -43,6 +43,7 @@ import {
   recordRevocation,
   releaseRepoLease,
   saveOnboardingProgress,
+  verifyRepoLease,
   type D1Like,
 } from './db.ts';
 import type { GitHubGateway, MilestoneSummary, OpenIssueSummary, RepoDetails } from './github-client.ts';
@@ -82,7 +83,7 @@ export type PatchSyncResult = Readonly<{
 }>;
 
 export type PrProcessResult = Readonly<{
-  action: 'merged' | 'awaiting-human' | 'blocked' | 'merge-disabled' | 'skipped';
+  action: 'merged' | 'awaiting-human' | 'blocked' | 'merge-disabled' | 'skipped' | 'lease-busy';
   evaluation?: GovernanceEvaluation;
   mergeSha?: string;
   reason?: string;
@@ -95,7 +96,7 @@ export type SubmitReviewResult =
       conclusion: 'success' | 'failure';
       digest: string;
       governanceAction: PrProcessResult['action'];
-      governanceStatus: GovernanceEvaluation['status'] | 'skipped';
+      governanceStatus: GovernanceEvaluation['status'] | 'skipped' | 'deferred';
     }>
   | Readonly<{
       ok: false;
@@ -107,6 +108,7 @@ export type SubmitReviewResult =
 const AWAITING_APPROVAL_LABEL = BRAND.labelAwaitingApproval;
 const SYNC_CMD_RE = /^\/yantai\s+sync$/;
 const M0_PATCH_RE = /^M0\.(\d+)\b/;
+const LEASE_LOST_REASON = '仓库租约已过期或被其他任务接管，已停止后续写入';
 // 单轮 /yantai sync 标签写入预算：为鉴权、安全/Actions 对齐、Ruleset 详情/更新、文件读取与回读预留安全余量，避免触及 50 次 subrequest 上限。
 const CONSUMER_SYNC_LABEL_MAX_WRITES = 6;
 const GOV_SYNC_LABEL_MAX_WRITES = 20;
@@ -184,7 +186,8 @@ export async function runEmptyRepoOnboarding(
   holder: string,
   expectedRepoId?: number
 ): Promise<OnboardingResult> {
-  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
+  const getNow = ctx.now ?? (() => new Date().toISOString());
+  const nowIso = getNow();
   const repo = await ctx.gh.getRepo(repoName);
   if (expectedRepoId !== undefined && expectedRepoId !== repo.id) {
     return { action: 'manual-required', reason: '投递中的仓库 ID 与当前仓库不一致' };
@@ -201,6 +204,7 @@ export async function runEmptyRepoOnboarding(
   const leaseHolder = `${holder}:${crypto.randomUUID()}`;
   const leased = await acquireRepoLease(ctx.db, repo.name, leaseHolder, nowIso);
   if (!leased) return { action: 'lease-busy', reason: '仓库当前正由其他任务持有租约' };
+  const ensureLease = () => verifyRepoLease(ctx.db, repo.name, leaseHolder, getNow());
 
   try {
     let progress = await getOnboardingProgress(ctx.db, repo.id);
@@ -221,6 +225,7 @@ export async function runEmptyRepoOnboarding(
     if (!main && !progress?.root_sha && !(await ctx.gh.isEmptyRepo(repo.name))) {
       return { action: 'manual-required', reason: 'main 缺失，但仓库仍存在其他 Git 引用' };
     }
+    if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
     if (!progress) {
       progress = {
         root_sha: null, branch_sha: null, milestone_number: null, issue_number: null, pr_number: null, completed: 0,
@@ -229,6 +234,7 @@ export async function runEmptyRepoOnboarding(
     }
 
     if (!progress.root_sha) {
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       const content = `# ${repo.name}\n`;
       const message = `chore(gov): 初始化仓库 README.md（${repo.id}）`;
       const rootSha = main
@@ -260,6 +266,7 @@ export async function runEmptyRepoOnboarding(
     }
 
     if (!m0 && !pr?.mergeSha) {
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       // 先对齐设置、标签与基线规则，再创建接入里程碑。恢复时避免重复写入。
       await ctx.gh.alignRepoSettings(repo.name);
       await ctx.gh.reconcileRepoLabels(repo.name);
@@ -267,6 +274,7 @@ export async function runEmptyRepoOnboarding(
     }
 
     if (!m0) {
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       m0 = await ctx.gh.createMilestone(repo.name, m0Blueprint.milestone.title, m0Blueprint.milestone.description);
       if (!trustedMilestone(m0)) {
         return { action: 'manual-required', reason: 'GitHub 未确认 M0 里程碑由治理 App 创建' };
@@ -294,6 +302,7 @@ export async function runEmptyRepoOnboarding(
       if (candidates.length > 1 || (candidates[0] && !isTrustedIssue(candidates[0]))) {
         return { action: 'manual-required', reason: '发现同名或同内容 Issue，无法唯一确认治理 App 的接入单' };
       }
+      if (!candidates[0] && !(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       m0Issue = candidates[0] ?? await ctx.gh.createIssue(repo.name, {
         title: m0Blueprint.issue.title,
         body: m0Blueprint.issue.body,
@@ -312,6 +321,7 @@ export async function runEmptyRepoOnboarding(
       if (await ctx.gh.getBranchHead(repo.name, branch)) {
         return { action: 'manual-required', reason: 'M0 分支已存在，且无法确认由本次接入创建' };
       }
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       progress.branch_sha = await ctx.gh.createCommitWithFiles(
         repo.name, progress.root_sha, buildDesiredConsumerBundle(repo.name, ctx.hookFiles ?? {}), title
       );
@@ -324,6 +334,7 @@ export async function runEmptyRepoOnboarding(
       if (existingHead !== null && existingHead !== progress.branch_sha) {
         return { action: 'manual-required', reason: 'M0 分支指向其他提交，已停止接入' };
       }
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       if (!existingHead) await ctx.gh.createBranch(repo.name, branch, progress.branch_sha);
       pr = await ctx.gh.findPullRequestByHead(repo.name, branch, 'all') ??
         await ctx.gh.createPullRequest(repo.name, { title, body, head: branch, base: 'main' });
@@ -343,6 +354,7 @@ export async function runEmptyRepoOnboarding(
       if (await ctx.gh.getBranchHead(repo.name, 'main') !== progress.root_sha) {
         return { action: 'manual-required', reason: 'main 已变更，已停止 M0 自动合并' };
       }
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       await ctx.gh.squashMergePullRequest(repo.name, pr.number, progress.branch_sha, title);
       await ctx.gh.ensureRuleset(repo.name, desiredGovChecksRuleset(ctx.adminAppId, ctx.reviewerAppId));
       // 分开执行合并与回读验收，给两轮 GitHub 子请求分别留足预算。
@@ -358,6 +370,7 @@ export async function runEmptyRepoOnboarding(
       return { action: 'manual-required', reason: 'M0 合并后的文件树与已准备的治理文件不一致' };
     }
 
+    if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
     await ctx.gh.ensureRuleset(repo.name, desiredGovChecksRuleset(ctx.adminAppId, ctx.reviewerAppId));
     const rulesets = evaluateRulesets(
       await ctx.gh.getRulesets(repo.name), repo.name,
@@ -367,6 +380,7 @@ export async function runEmptyRepoOnboarding(
 
     const settingDrift = await ctx.gh.auditRepoSecuritySettings?.(repo.name, true);
     if (settingDrift?.length) throw new Error(`M0 仓库安全设置未对齐：${settingDrift.join('、')}`);
+    if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
     if (m0Issue.state !== 'closed') await ctx.gh.closeIssue(repo.name, m0Issue.number);
     if (m0.state !== 'closed') await ctx.gh.closeMilestone(repo.name, m0.number);
 
@@ -422,17 +436,20 @@ export async function runConsumerPatchSync(
   holder: string,
   summary = '同步治理基线'
 ): Promise<PatchSyncResult> {
-  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
+  const getNow = ctx.now ?? (() => new Date().toISOString());
+  const nowIso = getNow();
   const repo = await ctx.gh.getRepo(repoName);
   const check = isCompliantPublicRepo(repo, true, true);
   if (!check.ok) {
     return { action: 'skipped', reason: check.reason };
   }
 
-  const leased = await acquireRepoLease(ctx.db, repo.name, holder, nowIso);
+  const leaseHolder = `${holder}:${crypto.randomUUID()}`;
+  const leased = await acquireRepoLease(ctx.db, repo.name, leaseHolder, nowIso);
   if (!leased) {
     return { action: 'lease-busy', reason: '仓库当前正由其他任务持有租约' };
   }
+  const ensureLease = () => verifyRepoLease(ctx.db, repo.name, leaseHolder, getNow());
 
   try {
     // 治理特殊仓（gov 与 .github）仅恢复仓库设置、标签与治理 Rulesets，严禁进入消费仓受管文件读取或建 PR 分支。
@@ -445,10 +462,12 @@ export async function runConsumerPatchSync(
       if (evalResult.status === 'conflict') {
         return { action: 'conflict', conflicts: evalResult.drift.map((d) => `rulesets: ${d}`) };
       }
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       await ctx.gh.alignRepoSettings(repo.name);
       const labelRes = await ctx.gh.reconcileRepoLabels(repo.name, [], {
         maxWrites: GOV_SYNC_LABEL_MAX_WRITES,
       });
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       const rulesetsRepaired = await repairMissingOrDriftedRulesets(
         ctx,
         repo.name,
@@ -507,11 +526,13 @@ export async function runConsumerPatchSync(
 
     const hasFileUpdates = Object.keys(toWrite).length > 0;
     if (!hasFileUpdates) {
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       // 无受管文件差异的常规恢复路径：完整对齐仓库设置、有界分批标签与选择性修复 Rulesets。
       await ctx.gh.alignRepoSettings(repo.name);
       const labelRes = await ctx.gh.reconcileRepoLabels(repo.name, customLabels, {
         maxWrites: CONSUMER_SYNC_LABEL_MAX_WRITES,
       });
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       const rulesetsRepaired = await repairMissingOrDriftedRulesets(
         ctx,
         repo.name,
@@ -523,6 +544,7 @@ export async function runConsumerPatchSync(
 
     // 需新建 M0.1 补丁 PR（约 13 次子请求）时仅选择性修复 Rulesets，避免触及 Cloudflare Workers 50 次 subrequest 上限；
     // 设置与标签全量同步留待 PR 合入后或无差异轮次 /yantai sync 补齐。
+    if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
     const rulesetsRepaired = await repairMissingOrDriftedRulesets(
       ctx,
       repo.name,
@@ -537,6 +559,9 @@ export async function runConsumerPatchSync(
     const patchBlueprint = buildM0PatchBlueprint(repo.name, patchNumber, summary, Object.keys(toWrite).length);
     const version = patchBlueprint.version;
 
+    if (!openPatchMilestone && !(await ensureLease())) {
+      return { action: 'lease-busy', reason: LEASE_LOST_REASON };
+    }
     const milestone =
       openPatchMilestone ??
       (await ctx.gh.createMilestone(
@@ -548,6 +573,7 @@ export async function runConsumerPatchSync(
     const issues = await ctx.gh.listIssues(repo.name, 'all');
     let patchIssue = issues.find((i) => i.milestoneNumber === milestone.number);
     if (!patchIssue) {
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       patchIssue = await ctx.gh.createIssue(repo.name, {
         title: patchBlueprint.issue.title,
         body: patchBlueprint.issue.body,
@@ -561,6 +587,7 @@ export async function runConsumerPatchSync(
     const branch = `chore/gov-sync-${slug}`;
     let pr = await ctx.gh.findPullRequestByHead(repo.name, branch);
     if (!pr) {
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       await ctx.gh.upsertBranchWithFiles(
         repo.name,
         branch,
@@ -568,6 +595,7 @@ export async function runConsumerPatchSync(
         toWrite,
         `chore(gov): 同步 ${version} 治理基线`
       );
+      if (!(await ensureLease())) return { action: 'lease-busy', reason: LEASE_LOST_REASON };
       pr = await ctx.gh.createPullRequest(repo.name, {
         title: `chore(gov): 同步 ${version} 治理基线`,
         body: `本 PR 为已有消费仓治理补丁同步，必须经过完整三阶段人工确认流程后才可合入。\n\nCloses #${patchIssue.number}\n`,
@@ -587,7 +615,7 @@ export async function runConsumerPatchSync(
       prNumber: pr.number,
     };
   } finally {
-    await releaseRepoLease(ctx.db, repo.name, holder);
+    await releaseRepoLease(ctx.db, repo.name, leaseHolder);
   }
 }
 
@@ -602,12 +630,14 @@ export async function submitExternalReview(
     return { ok: false, status: 403, code: 'repo-not-compliant', error: check.reason ?? '仓库不符合治理前提' };
   }
 
-  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
+  const getNow = ctx.now ?? (() => new Date().toISOString());
+  const nowIso = getNow();
   const leaseHolder = `review-submit:${deliveryId}`;
   const leased = await acquireRepoLease(ctx.db, repo.name, leaseHolder, nowIso);
   if (!leased) {
     return { ok: false, status: 409, code: 'lease-busy', error: `仓库 ${repo.name} 正由其他任务持有租约，请重新签发并提交` };
   }
+  const ensureLease = () => verifyRepoLease(ctx.db, repo.name, leaseHolder, getNow());
 
   try {
     const pr = await ctx.gh.getPullRequest(repo.name, submission.prNumber);
@@ -643,6 +673,9 @@ export async function submitExternalReview(
       review: submission.review,
     });
 
+    if (!(await ensureLease())) {
+      return { ok: false, status: 409, code: 'lease-busy', error: LEASE_LOST_REASON };
+    }
     await ctx.gh.publishCheckRun('reviewer', repo.name, {
       name: BRAND.checkAutoReview,
       headSha: pr.headSha,
@@ -653,14 +686,14 @@ export async function submitExternalReview(
     });
     await ctx.gh.postPullReview(repo.name, submission.prNumber, pr.headSha, rendered.reviewBody);
 
-    const govRes = await processPullRequestLocked(ctx, repo, repo.name, submission.prNumber);
+    const govRes = await processPullRequestLocked(ctx, repo, repo.name, submission.prNumber, undefined, ensureLease);
     return {
       ok: true,
       passed: rendered.passed,
       conclusion: rendered.checkConclusion,
       digest: rendered.digest,
       governanceAction: govRes.action,
-      governanceStatus: govRes.evaluation?.status ?? 'skipped',
+      governanceStatus: govRes.action === 'lease-busy' ? 'deferred' : (govRes.evaluation?.status ?? 'skipped'),
     };
   } finally {
     await releaseRepoLease(ctx.db, repo.name, leaseHolder);
@@ -685,18 +718,25 @@ export async function processPullRequest(
     return { action: 'skipped', reason: check.reason };
   }
 
-  const nowIso = (ctx.now ?? (() => new Date().toISOString()))();
-  const leaseHolder = options?.leaseHolder ?? `pr:${repo.name}#${prNumber}:${nowIso}`;
+  const getNow = ctx.now ?? (() => new Date().toISOString());
+  const nowIso = getNow();
+  const baseHolder = options?.leaseHolder ?? `pr:${repo.name}#${prNumber}:${nowIso}`;
+  const leaseHolder = `${baseHolder}:${crypto.randomUUID()}`;
   const leased = await acquireRepoLease(ctx.db, repo.name, leaseHolder, nowIso);
   if (!leased) {
     if (options?.retryOnLeaseBusy) {
-      throw new Error(`仓库 ${repo.name} 正由其他任务持有租约，等待队列重试`);
+      return { action: 'lease-busy', reason: '仓库当前正由其他任务持有租约' };
     }
     return { action: 'skipped', reason: '仓库当前正由其他任务持有租约' };
   }
+  const ensureLease = () => verifyRepoLease(ctx.db, repo.name, leaseHolder, getNow());
 
   try {
-    return await processPullRequestLocked(ctx, repo, repoName, prNumber, buttonApproval);
+    const res = await processPullRequestLocked(ctx, repo, repoName, prNumber, buttonApproval, ensureLease);
+    if (res.action === 'lease-busy' && !options?.retryOnLeaseBusy) {
+      return { action: 'skipped', reason: res.reason };
+    }
+    return res;
   } finally {
     await releaseRepoLease(ctx.db, repo.name, leaseHolder);
   }
@@ -707,7 +747,8 @@ async function processPullRequestLocked(
   repo: RepoDetails,
   repoName: string,
   prNumber: number,
-  buttonApproval?: ButtonApprovalInput
+  buttonApproval?: ButtonApprovalInput,
+  ensureLease?: () => Promise<boolean>
 ): Promise<PrProcessResult> {
   const pr = await ctx.gh.getPullRequest(repoName, prNumber);
   if (pr.state !== 'open' || pr.draft) {
@@ -772,6 +813,9 @@ async function processPullRequestLocked(
         ]
       : undefined;
 
+  if (ensureLease && !(await ensureLease())) {
+    return { action: 'lease-busy', reason: LEASE_LOST_REASON };
+  }
   await ctx.gh.publishCheckRun('admin', repoName, {
     name: BRAND.checkGovernance,
     headSha: pr.headSha,
@@ -836,6 +880,9 @@ async function processPullRequestLocked(
     return { action: 'blocked', evaluation, reason: '缺少有效的 headSha' };
   }
 
+  if (ensureLease && !(await ensureLease())) {
+    return { action: 'lease-busy', reason: LEASE_LOST_REASON };
+  }
   const mergeSha = await ctx.gh.squashMergePullRequest(repoName, prNumber, evaluation.headSha, pr.title);
   try {
     await ctx.gh.deleteBranch(repoName, pr.headRef);
@@ -859,6 +906,20 @@ async function processPullRequestLocked(
     }
   }
   return { action: 'merged', evaluation, mergeSha };
+}
+
+const LEASE_BUSY_OUTCOMES: ReadonlySet<string> = new Set([
+  'onboarding:lease-busy',
+  'sync:lease-busy',
+  'pr:lease-busy',
+  'comment:approve:lease-busy',
+  'comment:approve-close:lease-busy',
+  'comment:revoke:lease-busy',
+  'check-run:lease-busy',
+]);
+
+export function isLeaseBusyOutcome(outcome: string): boolean {
+  return LEASE_BUSY_OUTCOMES.has(outcome);
 }
 
 export async function handleQueueEvent(

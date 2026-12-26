@@ -27,6 +27,7 @@ import {
   type PrFileEntry,
 } from '../packages/checks/index.ts';
 import {
+  DEFAULT_REPO_LEASE_TTL_SECONDS,
   acquireRepoLease,
   completeDeliveryProcessing,
   getLatestRevocationAt,
@@ -38,7 +39,9 @@ import {
   recordDelivery,
   recordRevocation,
   releaseRepoLease,
+  requeueDeliveryProcessing,
   setAutomationControl,
+  verifyRepoLease,
   type D1Like,
   type D1PreparedStatementLike,
 } from './db.ts';
@@ -63,6 +66,7 @@ import {
 } from './index.ts';
 import {
   handleQueueEvent,
+  isLeaseBusyOutcome,
   processPullRequest,
   runConsumerPatchSync,
   runDriftAuditCron,
@@ -1831,8 +1835,8 @@ test('yantai/auto-review 瞬时失败后允许重试且合并前按检查名取�
   assert.deepEqual(fake.mergedShas, [`yantai-retry#40@${retryHead}`]);
 });
 
-test('processPullRequest 仓库互斥租约：巡检遇忙跳过，队列事件遇忙抛错等待重试', async () => {
-  const { db } = createSqliteD1();
+test('processPullRequest 仓库互斥租约：巡检遇忙跳过，队列事件遇忙返回 lease-busy 延迟重试', async () => {
+  const { db, raw } = createSqliteD1();
   const fake = makeFakeGitHub();
   const repo = fake.ensureRepo('yantai-lease');
   const leaseHead = '7'.repeat(64);
@@ -1868,13 +1872,17 @@ test('processPullRequest 仓库互斥租约：巡检遇忙跳过，队列事件�
   assert.deepEqual(swept, ['yantai-lease#55:skipped']);
   assert.equal(fake.actions.filter((a) => a.startsWith('check:')).length, 0);
 
-  // 队列事件遇租约忙必须抛错以触发 Queues 重试，不能静默吞掉。
+  // 队列事件遇租约忙必须重排延迟重试（不得记为 done/failed 或提前 ack）。
+  const logs: string[] = [];
   const worker = createGovernanceWorker({
     ghFactory: () => fake.gh,
     fetchImpl: makeNoopFetch(),
     now: () => '2026-12-25T12:01:00Z',
+    logger: (_level, msg) => logs.push(msg),
   });
   let retried = 0;
+  let acked = 0;
+  let retryOpts: { delaySeconds?: number } | undefined;
   const evBusy = await signQueueEnvelope(QUEUE_SECRET, {
     deliveryId: 'd-busy-1',
     event: 'pull_request',
@@ -1884,8 +1892,30 @@ test('processPullRequest 仓库互斥租约：巡检遇忙跳过，队列事件�
     prNumber: 55,
     receivedAt: '2026-12-25T12:01:00Z',
   });
-  await worker.queue({ messages: [{ body: evBusy, ack: () => {}, retry: () => { retried++; } }] }, makeEnv(db, []));
+  await worker.queue(
+    {
+      messages: [
+        {
+          body: evBusy,
+          ack: () => { acked++; },
+          retry: (opts) => { retried++; retryOpts = opts; },
+        },
+      ],
+    },
+    makeEnv(db, [])
+  );
+  assert.equal(acked, 0);
   assert.equal(retried, 1);
+  assert.deepEqual(retryOpts, { delaySeconds: DEFAULT_REPO_LEASE_TTL_SECONDS });
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = 'd-busy-1'`).get() as object) },
+    { status: 'queued', error_summary: 'pr:lease-busy' }
+  );
+  assert.equal(
+    (raw.prepare(`SELECT state FROM delivery_outbox WHERE delivery_id = 'd-busy-1'`).get() as { state: string }).state,
+    'enqueued'
+  );
+  assert.ok(logs.some((m) => m.includes('delivery_lease_busy') && m.includes('outcome=pr:lease-busy')));
 
   // review-submit 遇租约忙返回 409。
   const busyNowSec = Math.floor(Date.parse('2026-12-25T12:01:00Z') / 1000);
@@ -4474,4 +4504,1011 @@ test('AC-1/AC-2/AC-3 ChatGPT 复审回归：第 5 次失步宽限、持久化 al
     (raw.prepare(`SELECT status FROM deliveries WHERE delivery_id = 'cg-rollback-queued'`).get() as { status: string }).status,
     'done'
   );
+});
+
+test('Issue #54 AC-1：并发模拟 M0、/yantai sync、PR 事件、评论指令与 check_run 按钮租约竞争不误记 done 或 ack', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = seedReadyPr(fake, 'yantai-lease-race', 61);
+  const nowIso = '2026-12-26T15:00:00.000Z';
+  const now = () => nowIso;
+  const logs: string[] = [];
+  const env = makeEnv(db, []);
+
+  await setAutomationControl(db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: nowIso,
+    changedBy: 'test',
+    reason: '启用 M0 以覆盖租约竞争',
+  });
+  assert.equal(await acquireRepoLease(db, repo.name, 'holder-external', nowIso, DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: (_level, msg) => logs.push(msg),
+  });
+
+  const digest = 'a'.repeat(64);
+  const cases = [
+    {
+      expectedOutcome: 'onboarding:lease-busy',
+      payload: {
+        deliveryId: 'race-m0',
+        event: 'repository',
+        action: 'created',
+        repository: repo.name,
+        repositoryId: repo.id,
+        receivedAt: nowIso,
+      },
+    },
+    {
+      expectedOutcome: 'sync:lease-busy',
+      payload: {
+        deliveryId: 'race-sync',
+        event: 'issue_comment',
+        action: 'created',
+        repository: repo.name,
+        repositoryId: repo.id,
+        issueNumber: 1,
+        commentId: 101,
+        commentAuthor: 'janssenkm',
+        commentBody: '/yantai sync',
+        isPullRequestComment: false,
+        receivedAt: nowIso,
+      },
+    },
+    {
+      expectedOutcome: 'pr:lease-busy',
+      payload: {
+        deliveryId: 'race-pr',
+        event: 'pull_request',
+        action: 'synchronize',
+        repository: repo.name,
+        repositoryId: repo.id,
+        prNumber: 61,
+        receivedAt: nowIso,
+      },
+    },
+    {
+      expectedOutcome: 'comment:approve:lease-busy',
+      payload: {
+        deliveryId: 'race-approve',
+        event: 'issue_comment',
+        action: 'created',
+        repository: repo.name,
+        repositoryId: repo.id,
+        prNumber: 61,
+        commentId: 102,
+        commentAuthor: 'janssenkm',
+        commentBody: `/yantai approve ${digest.slice(0, 12)}`,
+        isPullRequestComment: true,
+        receivedAt: nowIso,
+      },
+    },
+    {
+      expectedOutcome: 'comment:revoke:lease-busy',
+      payload: {
+        deliveryId: 'race-revoke',
+        event: 'issue_comment',
+        action: 'created',
+        repository: repo.name,
+        repositoryId: repo.id,
+        prNumber: 61,
+        commentId: 103,
+        commentAuthor: 'janssenkm',
+        commentBody: '/yantai revoke',
+        commentCreatedAt: nowIso,
+        isPullRequestComment: true,
+        receivedAt: nowIso,
+      },
+    },
+    {
+      expectedOutcome: 'check-run:lease-busy',
+      payload: {
+        deliveryId: 'race-btn',
+        event: 'check_run',
+        action: 'requested_action',
+        repository: repo.name,
+        repositoryId: repo.id,
+        prNumber: 61,
+        actionActor: 'janssenkm',
+        actionIdentifier: formatCheckRunActionId(false, digest),
+        checkRunHeadSha: fake.prs.get(repo.name)![0].headSha,
+        checkRunCompletedAt: '2026-12-26T14:59:55.000Z',
+        checkRunName: BRAND.checkGovernance,
+        checkRunAppId: ADMIN_APP_ID,
+        receivedAt: nowIso,
+      },
+    },
+  ];
+
+  const actionsBefore = fake.actions.length;
+  const results = await Promise.all(
+    cases.map(async (c) => {
+      const envelope = await signQueueEnvelope(QUEUE_SECRET, c.payload);
+      let acked = false;
+      let retried = false;
+      let retryOpts: { delaySeconds?: number } | undefined;
+      await worker.queue(
+        {
+          messages: [
+            {
+              body: envelope,
+              ack: () => { acked = true; },
+              retry: (opts) => { retried = true; retryOpts = opts; },
+            },
+          ],
+        },
+        env
+      );
+      return { deliveryId: c.payload.deliveryId, expectedOutcome: c.expectedOutcome, acked, retried, retryOpts };
+    })
+  );
+
+  for (const res of results) {
+    assert.equal(res.acked, false, `${res.deliveryId} 租约忙时不得 ack`);
+    assert.equal(res.retried, true, `${res.deliveryId} 租约忙时必须 retry`);
+    assert.deepEqual(res.retryOpts, { delaySeconds: DEFAULT_REPO_LEASE_TTL_SECONDS });
+    const dRow = raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = ?`).get(res.deliveryId) as {
+      status: string;
+      error_summary: string;
+    };
+    assert.deepEqual({ ...dRow }, { status: 'queued', error_summary: res.expectedOutcome });
+    const oRow = raw
+      .prepare(`SELECT state, payload_json, next_retry_at, last_error FROM delivery_outbox WHERE delivery_id = ?`)
+      .get(res.deliveryId) as {
+      state: string;
+      payload_json: string | null;
+      next_retry_at: string;
+      last_error: string;
+    };
+    assert.equal(oRow.state, 'enqueued');
+    assert.ok(oRow.payload_json && oRow.payload_json.length > 0);
+    assert.equal(oRow.next_retry_at, '2026-12-26T15:20:00.000Z');
+    assert.equal(oRow.last_error, res.expectedOutcome);
+  }
+
+  // 租约竞争期间零远端写入，但 /yantai revoke 撤销账本保持 fail-closed 单调生效。
+  assert.equal(fake.actions.length, actionsBefore);
+  assert.equal(await getLatestRevocationAt(db, repo.id, 61), nowIso);
+  assert.equal(logs.filter((m) => m.includes('delivery_lease_busy')).length, cases.length);
+
+  // 相同 deliveryId 的并发执行不得互抢或误释放仓库租约（内部持有者附带单次 UUID）。
+  await releaseRepoLease(db, repo.name, 'holder-external');
+  let insideFirst = false;
+  let releaseFirst!: () => void;
+  const origGetRulesets = fake.gh.getRulesets.bind(fake.gh);
+  let markFirstStarted!: () => void;
+  const firstReady = new Promise<void>((resolve) => { markFirstStarted = resolve; });
+  const blockingGh: GitHubGateway = {
+    ...fake.gh,
+    getRulesets: async (r) => {
+      if (!insideFirst) {
+        insideFirst = true;
+        markFirstStarted();
+        await new Promise<void>((done) => { releaseFirst = done; });
+      }
+      return origGetRulesets(r);
+    },
+  };
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const firstSyncPromise = runConsumerPatchSync({ ...ctx, gh: blockingGh }, repo.name, 'sync:same-id');
+  await firstReady;
+  const secondSync = await runConsumerPatchSync(ctx, repo.name, 'sync:same-id');
+  const secondPr = await processPullRequest(ctx, repo.name, 61, undefined, {
+    leaseHolder: 'sync:same-id',
+    retryOnLeaseBusy: true,
+  });
+  assert.equal(secondSync.action, 'lease-busy');
+  assert.equal(secondPr.action, 'lease-busy');
+  releaseFirst();
+  assert.notEqual((await firstSyncPromise).action, 'lease-busy');
+
+  // requeueDeliveryProcessing 已被接管（fenced out）时不得覆盖胜出者状态。
+  await recordDelivery(db, {
+    deliveryId: 'race-fenced-out',
+    event: 'issue_comment',
+    action: 'created',
+    repository: repo.name,
+    receivedAt: nowIso,
+  });
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, claim_token, claim_expires_at, updated_at)
+     VALUES ('race-fenced-out', 'processing', '{"k":"v"}', 1, 'winner-tok', '2026-12-26T15:05:00.000Z', ?)`
+  ).run(nowIso);
+  assert.equal(
+    await requeueDeliveryProcessing(db, {
+      deliveryId: 'race-fenced-out',
+      claimToken: 'stale-tok',
+      nowIso,
+      outcome: 'sync:lease-busy',
+      delaySeconds: DEFAULT_REPO_LEASE_TTL_SECONDS,
+    }),
+    false
+  );
+  assert.equal(
+    (raw.prepare(`SELECT claim_token FROM delivery_outbox WHERE delivery_id = 'race-fenced-out'`).get() as { claim_token: string }).claim_token,
+    'winner-tok'
+  );
+});
+
+test('Issue #54 AC-2：租约释放继续、过期接管、重复递送幂等、重试耗尽升级与告警恢复', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  fake.ensureRepo(BRAND.govRepo);
+  const repo = seedReadyPr(fake, 'yantai-lease-rec', 62);
+  let clock = Date.parse('2026-12-26T16:00:00.000Z');
+  const now = () => new Date(clock).toISOString();
+  const logs: string[] = [];
+  const queued: unknown[] = [];
+  const env = makeEnv(db, queued);
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: (_level, msg) => logs.push(msg),
+  });
+
+  // 1. 租约释放后 /yantai sync 继续执行并收敛至 done，重复递送幂等零副作用。
+  assert.equal(await acquireRepoLease(db, repo.name, 'holder-sync-busy', now(), DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+  const syncEnv = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'rec-sync-rel',
+    event: 'issue_comment',
+    action: 'created',
+    repository: repo.name,
+    repositoryId: repo.id,
+    issueNumber: 1,
+    commentId: 201,
+    commentAuthor: 'janssenkm',
+    commentBody: '/yantai sync',
+    isPullRequestComment: false,
+    receivedAt: now(),
+  });
+  let syncAck = false;
+  let syncRetry = false;
+  await worker.queue(
+    { messages: [{ body: syncEnv, ack: () => { syncAck = true; }, retry: () => { syncRetry = true; } }] },
+    env
+  );
+  assert.equal(syncAck, false);
+  assert.equal(syncRetry, true);
+  assert.equal(
+    (raw.prepare(`SELECT status FROM deliveries WHERE delivery_id = 'rec-sync-rel'`).get() as { status: string }).status,
+    'queued'
+  );
+
+  await releaseRepoLease(db, repo.name, 'holder-sync-busy');
+  clock += 10_000;
+  syncAck = false;
+  syncRetry = false;
+  await worker.queue(
+    { messages: [{ body: syncEnv, ack: () => { syncAck = true; }, retry: () => { syncRetry = true; } }] },
+    env
+  );
+  assert.equal(syncAck, true);
+  assert.equal(syncRetry, false);
+  assert.equal(
+    (raw.prepare(`SELECT status FROM deliveries WHERE delivery_id = 'rec-sync-rel'`).get() as { status: string }).status,
+    'done'
+  );
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT state, payload_json FROM delivery_outbox WHERE delivery_id = 'rec-sync-rel'`).get() as object) },
+    { state: 'done', payload_json: null }
+  );
+
+  // 重复递送保持幂等，零额外远端检查或 PR 写入。
+  const actionsAfterSync = fake.actions.length;
+  let dupAck = false;
+  await worker.queue(
+    { messages: [{ body: syncEnv, ack: () => { dupAck = true; }, retry: () => {} }] },
+    env
+  );
+  assert.equal(dupAck, true);
+  assert.equal(fake.actions.length, actionsAfterSync);
+
+  // 2. 租约过期自动接管（不显式释放，推进至恰好到期时刻）。
+  const leaseStart = now();
+  assert.equal(await acquireRepoLease(db, repo.name, 'holder-expired', leaseStart, DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+  const prEnv = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'rec-pr-exp',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: repo.name,
+    repositoryId: repo.id,
+    prNumber: 62,
+    receivedAt: leaseStart,
+  });
+  let prRetryOpts: { delaySeconds?: number } | undefined;
+  await worker.queue(
+    { messages: [{ body: prEnv, ack: () => {}, retry: (opts) => { prRetryOpts = opts; } }] },
+    env
+  );
+  assert.deepEqual(prRetryOpts, { delaySeconds: DEFAULT_REPO_LEASE_TTL_SECONDS });
+
+  clock += DEFAULT_REPO_LEASE_TTL_SECONDS * 1000;
+  let prAck = false;
+  await worker.queue(
+    { messages: [{ body: prEnv, ack: () => { prAck = true; }, retry: () => {} }] },
+    env
+  );
+  assert.equal(prAck, true);
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = 'rec-pr-exp'`).get() as object) },
+    { status: 'done', error_summary: 'pr:blocked' }
+  );
+  assert.equal(raw.prepare(`SELECT 1 FROM repository_leases WHERE repository = ?`).get(repo.name), undefined);
+
+  // 3. 队列重投耗尽进入 DLQ 后，定时补偿可补发恢复至 done。
+  const compReceived = now();
+  const compPayload = {
+    deliveryId: 'rec-sync-comp',
+    event: 'issue_comment',
+    action: 'created',
+    repository: repo.name,
+    repositoryId: repo.id,
+    issueNumber: 1,
+    commentId: 202,
+    commentAuthor: 'janssenkm',
+    commentBody: '/yantai sync',
+    isPullRequestComment: false,
+    receivedAt: compReceived,
+  };
+  await recordDelivery(db, {
+    deliveryId: compPayload.deliveryId,
+    event: compPayload.event,
+    action: compPayload.action,
+    repository: repo.name,
+    receivedAt: compReceived,
+  });
+  const nextRetryAt = new Date(clock + 1200_000).toISOString();
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, next_retry_at, updated_at, last_error)
+     VALUES (?, 'enqueued', ?, 1, ?, ?, 'sync:lease-busy')`
+  ).run(compPayload.deliveryId, JSON.stringify(compPayload), nextRetryAt, compReceived);
+
+  // 延迟窗口内不得提前补发或升级。
+  const earlyComp = await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal(earlyComp.enqueued, 0);
+  assert.equal(earlyComp.escalated.length, 0);
+
+  // 窗口过期后补发并消费至 done。
+  clock += 1200_000;
+  const dueComp = await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal(dueComp.enqueued, 1);
+  assert.equal(queued.length, 1);
+  await worker.queue({ messages: [{ body: queued.shift(), ack: () => {}, retry: () => {} }] }, env);
+  assert.equal(
+    (raw.prepare(`SELECT status FROM deliveries WHERE delivery_id = 'rec-sync-comp'`).get() as { status: string }).status,
+    'done'
+  );
+
+  // 4. 租约冲突重试耗尽（attempt_count=5 且过延迟窗口）进入 manual_required、打标 lease_busy_exhausted 并幂等告警，
+  //    清除租约后可通过同 ID 验签重投恢复至 done。
+  const exhReceived = now();
+  const exhId = 'rec-sync-exhausted';
+  await recordDelivery(db, {
+    deliveryId: exhId,
+    event: 'issue_comment',
+    action: 'created',
+    repository: repo.name,
+    receivedAt: exhReceived,
+  });
+  const exhNextRetry = new Date(clock + 1200_000).toISOString();
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, next_retry_at, updated_at, last_error)
+     VALUES (?, 'enqueued', ?, 5, ?, ?, 'sync:lease-busy')`
+  ).run(
+    exhId,
+    JSON.stringify({
+      deliveryId: exhId,
+      event: 'issue_comment',
+      action: 'created',
+      repository: repo.name,
+      repositoryId: repo.id,
+      issueNumber: 1,
+      commentId: 203,
+      commentAuthor: 'janssenkm',
+      commentBody: '/yantai sync',
+      isPullRequestComment: false,
+      receivedAt: exhReceived,
+    }),
+    exhNextRetry,
+    exhReceived
+  );
+
+  // 窗口内不得误升级。
+  const exhEarly = await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal(exhEarly.escalated.some((e) => e.deliveryId === exhId), false);
+
+  // 过窗口升级并幂等建告警单。
+  clock += 1200_000;
+  const exhComp = await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+  const escalated = exhComp.escalated.find((e) => e.deliveryId === exhId);
+  assert.ok(escalated);
+  assert.equal(escalated.reason, 'enqueue_retries_exhausted');
+  assert.equal(escalated.detail, 'lease_busy_exhausted');
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT state, payload_json, last_error FROM delivery_outbox WHERE delivery_id = ?`).get(exhId) as object) },
+    { state: 'manual_required', payload_json: null, last_error: 'enqueue_retries_exhausted:lease_busy_exhausted' }
+  );
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = ?`).get(exhId) as object) },
+    { status: 'failed', error_summary: 'manual_required:enqueue_retries_exhausted:lease_busy_exhausted' }
+  );
+  assert.ok(logs.some((m) => m.includes('delivery_manual_required') && m.includes('detail=lease_busy_exhausted') && m.includes(exhId)));
+  const alerts1 = (fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === `[投递异常] YantaiApp/${repo.name}`);
+  assert.equal(alerts1.length, 1);
+
+  // 二次巡检严守告警幂等。
+  await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+  const alerts2 = (fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === `[投递异常] YantaiApp/${repo.name}`);
+  assert.equal(alerts2.length, 1);
+
+  // 同 ID 验签重投可恢复 manual_required(enqueue_retries_exhausted:lease_busy_exhausted) 至 done。
+  const redeliveryReq = await makeSignedWebhookRequest('issue_comment', exhId, {
+    action: 'created',
+    repository: { id: repo.id, name: repo.name },
+    issue: { number: 1 },
+    comment: { id: 203, body: '/yantai sync', user: { login: 'janssenkm' } },
+  });
+  const redeliverResp = await worker.fetch(redeliveryReq, env);
+  assert.equal(redeliverResp.status, 202);
+  assert.equal(queued.length, 1);
+  await worker.queue({ messages: [{ body: queued.shift(), ack: () => {}, retry: () => {} }] }, env);
+  assert.equal(
+    (raw.prepare(`SELECT status FROM deliveries WHERE delivery_id = ?`).get(exhId) as { status: string }).status,
+    'done'
+  );
+});
+
+test('Issue #54 AC-3：普通 skipped、成功与永久失败分支语义保持兼容', async () => {
+  assert.equal(isLeaseBusyOutcome('onboarding:lease-busy'), true);
+  assert.equal(isLeaseBusyOutcome('sync:lease-busy'), true);
+  assert.equal(isLeaseBusyOutcome('pr:lease-busy'), true);
+  assert.equal(isLeaseBusyOutcome('comment:approve:lease-busy'), true);
+  assert.equal(isLeaseBusyOutcome('comment:approve-close:lease-busy'), true);
+  assert.equal(isLeaseBusyOutcome('comment:revoke:lease-busy'), true);
+  assert.equal(isLeaseBusyOutcome('check-run:lease-busy'), true);
+  assert.equal(isLeaseBusyOutcome('onboarding:skipped'), false);
+  assert.equal(isLeaseBusyOutcome('sync:skipped'), false);
+  assert.equal(isLeaseBusyOutcome('pr:skipped'), false);
+  assert.equal(isLeaseBusyOutcome('onboarding:manual-required:lease-busy'), false);
+  assert.equal(isLeaseBusyOutcome('pr:blocked'), false);
+
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  fake.ensureRepo(BRAND.govRepo);
+  const priv = fake.ensureRepo('yantai-priv', { private: true });
+  const pub = seedReadyPr(fake, 'yantai-compat', 63);
+  fake.prs.get(pub.name)!.push({
+    number: 64,
+    state: 'closed',
+    draft: false,
+    title: 'fix(core): 已关闭 PR',
+    body: '说明。\n\nRefs #1\n',
+    baseRef: 'main',
+    baseSha: BASE_SHA,
+    headRef: 'fix/64-closed',
+    headSha: '8'.repeat(64),
+    authorLogin: 'alice',
+    labels: [],
+  });
+  let clock = Date.parse('2026-12-26T17:00:00.000Z');
+  const now = () => new Date(clock).toISOString();
+  const env = makeEnv(db, []);
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: () => {},
+  });
+
+  // 普通 skipped 分支一律立即完成并 ack，不得误走租约重试。
+  const skipCases = [
+    {
+      deliveryId: 'ac3-skip-m0',
+      event: 'repository',
+      action: 'created',
+      repository: priv.name,
+      repositoryId: priv.id,
+      receivedAt: now(),
+      expected: 'onboarding:skipped',
+    },
+    {
+      deliveryId: 'ac3-skip-sync',
+      event: 'issue_comment',
+      action: 'created',
+      repository: priv.name,
+      repositoryId: priv.id,
+      issueNumber: 1,
+      commentId: 301,
+      commentAuthor: 'janssenkm',
+      commentBody: '/yantai sync',
+      isPullRequestComment: false,
+      receivedAt: now(),
+      expected: 'sync:skipped',
+    },
+    {
+      deliveryId: 'ac3-skip-pr',
+      event: 'pull_request',
+      action: 'synchronize',
+      repository: pub.name,
+      repositoryId: pub.id,
+      prNumber: 64,
+      receivedAt: now(),
+      expected: 'pr:skipped',
+    },
+  ];
+  for (const c of skipCases) {
+    const { expected, ...payload } = c;
+    const envelope = await signQueueEnvelope(QUEUE_SECRET, payload);
+    let acked = false;
+    let retried = false;
+    await worker.queue(
+      { messages: [{ body: envelope, ack: () => { acked = true; }, retry: () => { retried = true; } }] },
+      env
+    );
+    assert.equal(acked, true, `${c.deliveryId} 普通 skipped 必须 ack`);
+    assert.equal(retried, false);
+    assert.deepEqual(
+      { ...(raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = ?`).get(c.deliveryId) as object) },
+      { status: 'done', error_summary: expected }
+    );
+  }
+
+  // 正常成功分支。
+  const okEnv = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'ac3-ok-pr',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: pub.name,
+    repositoryId: pub.id,
+    prNumber: 63,
+    receivedAt: now(),
+  });
+  let okAck = false;
+  await worker.queue({ messages: [{ body: okEnv, ack: () => { okAck = true; }, retry: () => {} }] }, env);
+  assert.equal(okAck, true);
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = 'ac3-ok-pr'`).get() as object) },
+    { status: 'done', error_summary: 'pr:blocked' }
+  );
+
+  // 未预期异常（永久/瞬时故障）仍走 failDeliveryProcessing + 无延迟 retry，并在 30 分钟后升级为 consumer_failed_exhausted。
+  const origGetRepo = fake.gh.getRepo.bind(fake.gh);
+  const failingGh: GitHubGateway = {
+    ...fake.gh,
+    getRepo: async (name) => {
+      if (name === pub.name) throw new Error('github 500 boom');
+      return origGetRepo(name);
+    },
+  };
+  const failingWorker = createGovernanceWorker({
+    ghFactory: () => failingGh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: () => {},
+  });
+  const failEnv = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'ac3-perm-fail',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: pub.name,
+    repositoryId: pub.id,
+    prNumber: 63,
+    receivedAt: now(),
+  });
+  let failAck = false;
+  let failRetry = false;
+  let failRetryOpts: { delaySeconds?: number } | undefined;
+  await failingWorker.queue(
+    {
+      messages: [
+        {
+          body: failEnv,
+          ack: () => { failAck = true; },
+          retry: (opts) => { failRetry = true; failRetryOpts = opts; },
+        },
+      ],
+    },
+    env
+  );
+  assert.equal(failAck, false);
+  assert.equal(failRetry, true);
+  assert.equal(failRetryOpts, undefined);
+  assert.equal(
+    (raw.prepare(`SELECT status FROM deliveries WHERE delivery_id = 'ac3-perm-fail'`).get() as { status: string }).status,
+    'failed'
+  );
+  assert.equal(
+    (raw.prepare(`SELECT state FROM delivery_outbox WHERE delivery_id = 'ac3-perm-fail'`).get() as { state: string }).state,
+    'failed'
+  );
+
+  clock += 1800_000;
+  const failComp = await runDeliveryCompensationCron(ctx, env, { now, logger: () => {} });
+  const failEsc = failComp.escalated.find((e) => e.deliveryId === 'ac3-perm-fail');
+  assert.ok(failEsc);
+  assert.equal(failEsc.reason, 'consumer_failed_exhausted');
+
+  // 非租约竞争的重试耗尽仍保持 detail = compensation_exhausted。
+  await recordDelivery(db, {
+    deliveryId: 'ac3-non-lease-exh',
+    event: 'pull_request',
+    action: 'opened',
+    repository: pub.name,
+    receivedAt: now(),
+  });
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, next_retry_at, updated_at, last_error)
+     VALUES ('ac3-non-lease-exh', 'enqueued', '{"k":"v"}', 5, ?, ?, 'enqueue_failed:network')`
+  ).run(new Date(clock - 1000).toISOString(), now());
+  const nonLeaseComp = await runDeliveryCompensationCron(ctx, env, { now, logger: () => {} });
+  const nonLeaseEsc = nonLeaseComp.escalated.find((e) => e.deliveryId === 'ac3-non-lease-exh');
+  assert.ok(nonLeaseEsc);
+  assert.equal(nonLeaseEsc.reason, 'enqueue_retries_exhausted');
+  assert.equal(nonLeaseEsc.detail, 'compensation_exhausted');
+});
+
+test('Issue #54 P2 回归：旧持有者暂停跨越租约过期并被新任务接管后，恢复执行不得重复写入或误释放新租约', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-stale-holder');
+  fake.rulesets.set(repo.name, [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${repo.name}` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${repo.name}` },
+  ]);
+  fake.prs.set(repo.name, [
+    {
+      number: 71,
+      state: 'open',
+      draft: false,
+      title: 'fix(core): 旧持有者失约防护',
+      body: '说明。\n\nRefs #1\n',
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'fix/71-stale-holder',
+      headSha: '9'.repeat(64),
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+
+  let clock = Date.parse('2026-12-26T18:00:00.000Z');
+  const now = () => new Date(clock).toISOString();
+
+  // verifyRepoLease 严格边界：有效期内 true，恰好到期或持有者不匹配 false。
+  assert.equal(await acquireRepoLease(db, repo.name, 'chk-holder', now(), 60), true);
+  assert.equal(await verifyRepoLease(db, repo.name, 'chk-holder', now()), true);
+  assert.equal(await verifyRepoLease(db, repo.name, 'other-holder', now()), false);
+  assert.equal(await verifyRepoLease(db, repo.name, 'chk-holder', new Date(clock + 60_000).toISOString()), false);
+  await releaseRepoLease(db, repo.name, 'chk-holder');
+
+  // 1. runConsumerPatchSync：任务 1 在读取 rulesets 后暂停；租约过期后任务 2 接管完成 M0.1 建单/建 PR；
+  //    任务 3 持有新租约期间任务 1 恢复执行，必须立即返回 lease-busy 且零重复写入、不释放任务 3 的租约。
+  let paused = false;
+  let markPaused!: () => void;
+  const task1Paused = new Promise<void>((resolve) => { markPaused = resolve; });
+  let resumeTask1!: () => void;
+  const origGetRulesets = fake.gh.getRulesets.bind(fake.gh);
+  const pausingGh: GitHubGateway = {
+    ...fake.gh,
+    getRulesets: async (r) => {
+      const res = await origGetRulesets(r);
+      if (!paused) {
+        paused = true;
+        markPaused();
+        await new Promise<void>((done) => { resumeTask1 = done; });
+      }
+      return res;
+    },
+  };
+  const baseCtx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const task1Promise = runConsumerPatchSync({ ...baseCtx, gh: pausingGh }, repo.name, 'sync:old');
+  await task1Paused;
+
+  // 推进至租约恰好过期，任务 2 接管并完成创建单一 M0.1 里程碑、补丁单与 PR。
+  clock += DEFAULT_REPO_LEASE_TTL_SECONDS * 1000;
+  const task2Res = await runConsumerPatchSync(baseCtx, repo.name, 'sync:new');
+  assert.equal(task2Res.action, 'patch-pr-opened');
+  const milestonesAfterTask2 = (fake.milestones.get(repo.name) ?? []).length;
+  const issuesAfterTask2 = (fake.issues.get(repo.name) ?? []).length;
+  const prsAfterTask2 = (fake.prs.get(repo.name) ?? []).length;
+  const actionsAfterTask2 = fake.actions.length;
+  assert.equal(milestonesAfterTask2, 1);
+  assert.equal(issuesAfterTask2, 1);
+  assert.equal(prsAfterTask2, 2); // 原有 #71 + 新建 M0.1 补丁 PR
+
+  // 任务 3 持有活动新租约，验证任务 1 退出 finally 时不得误释放任务 3 的租约。
+  assert.equal(await acquireRepoLease(db, repo.name, 'holder-active-3', now(), DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+  resumeTask1();
+  const task1Res = await task1Promise;
+  assert.equal(task1Res.action, 'lease-busy');
+  assert.equal((fake.milestones.get(repo.name) ?? []).length, milestonesAfterTask2);
+  assert.equal((fake.issues.get(repo.name) ?? []).length, issuesAfterTask2);
+  assert.equal((fake.prs.get(repo.name) ?? []).length, prsAfterTask2);
+  assert.equal(fake.actions.length, actionsAfterTask2);
+  assert.equal(await verifyRepoLease(db, repo.name, 'holder-active-3', now()), true);
+  await releaseRepoLease(db, repo.name, 'holder-active-3');
+
+  // 2. processPullRequest：任务 A 在读取检查期间暂停并失去租约，恢复后不得发布 Check Run 或误释放新租约。
+  let prPaused = false;
+  let markPrPaused!: () => void;
+  const prTaskPaused = new Promise<void>((resolve) => { markPrPaused = resolve; });
+  let resumePrTask!: () => void;
+  const pausingPrGh: GitHubGateway = {
+    ...fake.gh,
+    getRulesets: async (r) => {
+      const res = await origGetRulesets(r);
+      if (!prPaused) {
+        prPaused = true;
+        markPrPaused();
+        await new Promise<void>((done) => { resumePrTask = done; });
+      }
+      return res;
+    },
+  };
+  const checksBefore = fake.actions.filter((a) => a.startsWith('check:')).length;
+  const prTaskPromise = processPullRequest({ ...baseCtx, gh: pausingPrGh }, repo.name, 71, undefined, {
+    leaseHolder: 'delivery:pr-old',
+    retryOnLeaseBusy: true,
+  });
+  await prTaskPaused;
+
+  clock += DEFAULT_REPO_LEASE_TTL_SECONDS * 1000;
+  assert.equal(await acquireRepoLease(db, repo.name, 'delivery:pr-new', now(), DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+  resumePrTask();
+  const prTaskRes = await prTaskPromise;
+  assert.equal(prTaskRes.action, 'lease-busy');
+  assert.equal(fake.actions.filter((a) => a.startsWith('check:')).length, checksBefore);
+  assert.equal(await verifyRepoLease(db, repo.name, 'delivery:pr-new', now()), true);
+});
+
+test('Issue #54 P2 回归：从 HTTP 入口（attempt_count=1）经真实 5 轮重试耗尽→补偿 Cron→告警单→同 ID 重投恢复', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  fake.ensureRepo(BRAND.govRepo);
+  const repo = seedReadyPr(fake, 'yantai-e2e-exh', 72);
+  let clock = Date.parse('2026-12-26T19:00:00.000Z');
+  const now = () => new Date(clock).toISOString();
+  const logs: string[] = [];
+  const queued: unknown[] = [];
+  const env = makeEnv(db, queued);
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: (_level, msg) => logs.push(msg),
+  });
+
+  const deliveryId = 'e2e-lease-exh-1';
+  const webhookPayload = {
+    action: 'created',
+    repository: { id: repo.id, name: repo.name },
+    issue: { number: 1 },
+    comment: { id: 801, body: '/yantai sync', user: { login: 'janssenkm' } },
+  };
+  // 第 1 轮：真实 HTTP 入口验签入队（attempt_count = 1）。
+  const ingressResp = await worker.fetch(
+    await makeSignedWebhookRequest('issue_comment', deliveryId, webhookPayload),
+    env
+  );
+  assert.equal(ingressResp.status, 202);
+  assert.equal(queued.length, 1);
+  assert.equal(
+    (raw.prepare(`SELECT attempt_count FROM delivery_outbox WHERE delivery_id = ?`).get(deliveryId) as { attempt_count: number }).attempt_count,
+    1
+  );
+
+  // 持续持有活动租约，完整跑满第 1..5 轮队列消费与定时补偿补发。
+  for (let round = 1; round <= 5; round++) {
+    assert.equal(
+      await acquireRepoLease(db, repo.name, 'holder-stuck-e2e', now(), DEFAULT_REPO_LEASE_TTL_SECONDS),
+      true
+    );
+    const msg = queued.shift();
+    assert.ok(msg, `第 ${round} 轮应有待消费消息`);
+    let acked = false;
+    let retried = false;
+    let retryOpts: { delaySeconds?: number } | undefined;
+    await worker.queue(
+      {
+        messages: [
+          {
+            body: msg,
+            ack: () => { acked = true; },
+            retry: (opts) => { retried = true; retryOpts = opts; },
+          },
+        ],
+      },
+      env
+    );
+    assert.equal(acked, false, `第 ${round} 轮租约忙不得 ack`);
+    assert.equal(retried, true, `第 ${round} 轮租约忙必须 retry`);
+    assert.deepEqual(retryOpts, { delaySeconds: DEFAULT_REPO_LEASE_TTL_SECONDS });
+
+    const outbox = raw
+      .prepare(`SELECT state, attempt_count, next_retry_at, last_error FROM delivery_outbox WHERE delivery_id = ?`)
+      .get(deliveryId) as { state: string; attempt_count: number; next_retry_at: string; last_error: string };
+    assert.equal(outbox.state, 'enqueued');
+    assert.equal(outbox.attempt_count, round);
+    assert.equal(outbox.last_error, 'sync:lease-busy');
+
+    // 延迟窗口未过期前，定时补偿不得提前补发或误升级。
+    const premature = await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+    assert.equal(premature.enqueued, 0);
+    assert.equal(premature.escalated.some((e) => e.deliveryId === deliveryId), false);
+
+    // 推进至 next_retry_at，模拟队列进入死信后由定时补偿接手。
+    clock = Date.parse(outbox.next_retry_at);
+    const comp = await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+    if (round < 5) {
+      assert.equal(comp.enqueued, 1, `第 ${round} 轮后应补发第 ${round + 1} 次`);
+      assert.equal(comp.escalated.some((e) => e.deliveryId === deliveryId), false);
+    } else {
+      assert.equal(comp.enqueued, 0, '第 5 轮耗尽后不得再自动补发');
+      const esc = comp.escalated.find((e) => e.deliveryId === deliveryId);
+      assert.ok(esc);
+      assert.equal(esc.reason, 'enqueue_retries_exhausted');
+      assert.equal(esc.detail, 'lease_busy_exhausted');
+    }
+  }
+
+  // 验证终态可观测状态与脱敏告警单幂等。
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT state, payload_json, last_error FROM delivery_outbox WHERE delivery_id = ?`).get(deliveryId) as object) },
+    { state: 'manual_required', payload_json: null, last_error: 'enqueue_retries_exhausted:lease_busy_exhausted' }
+  );
+  assert.deepEqual(
+    { ...(raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = ?`).get(deliveryId) as object) },
+    { status: 'failed', error_summary: 'manual_required:enqueue_retries_exhausted:lease_busy_exhausted' }
+  );
+  assert.ok(logs.some((m) => m.includes('delivery_manual_required') && m.includes('detail=lease_busy_exhausted') && m.includes(deliveryId)));
+  const alerts1 = (fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === `[投递异常] YantaiApp/${repo.name}`);
+  assert.equal(alerts1.length, 1);
+  await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal((fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === `[投递异常] YantaiApp/${repo.name}`).length, 1);
+
+  // 清除卡住的租约后，同 ID 验签重投恢复并收敛至 done。
+  await releaseRepoLease(db, repo.name, 'holder-stuck-e2e');
+  const redeliverResp = await worker.fetch(
+    await makeSignedWebhookRequest('issue_comment', deliveryId, webhookPayload),
+    env
+  );
+  assert.equal(redeliverResp.status, 202);
+  assert.equal(queued.length, 1);
+  await worker.queue({ messages: [{ body: queued.shift(), ack: () => {}, retry: () => {} }] }, env);
+  assert.equal(
+    (raw.prepare(`SELECT status FROM deliveries WHERE delivery_id = ?`).get(deliveryId) as { status: string }).status,
+    'done'
+  );
+});
+
+test('Issue #54 P2 复审回归：review-submit 发表前失约返回 409，发表后治理阶段失约返回 200 并标记 deferred', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = seedReadyPr(fake, 'yantai-rev-lease', 73);
+  let clock = Date.parse('2026-12-26T20:00:00.000Z');
+  const now = () => new Date(clock).toISOString();
+  const nowSec = Math.floor(clock / 1000);
+  const env = makeEnv(db, []);
+
+  // 1. 发表 yantai/auto-review 检查与评论之前失去租约：零检查/评论写入，返回 409 lease-busy，不误释放新租约。
+  const origGetLatestPr = fake.gh.getPullRequest.bind(fake.gh);
+  let prePaused = false;
+  let preGh: GitHubGateway = {
+    ...fake.gh,
+    getPullRequest: async (r, n) => {
+      const pr = await origGetLatestPr(r, n);
+      if (!prePaused) {
+        prePaused = true;
+        clock += DEFAULT_REPO_LEASE_TTL_SECONDS * 1000;
+        assert.equal(await acquireRepoLease(db, repo.name, 'holder-before-review', now(), DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+      }
+      return pr;
+    },
+  };
+  const preWorker = createGovernanceWorker({
+    ghFactory: () => preGh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: () => {},
+  });
+  const preReview = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: repo.name,
+    prNumber: 73,
+    headSha: HEAD_SHA,
+    reviewer: 'subagent/review',
+    nonce: 'aaaa1111bbbb2222',
+    issuedAt: nowSec,
+    expiresAt: nowSec + 1800,
+    review: { verdict: 'approve', summary: '发表前失约测试。', findings: [], missing_verifications: [] },
+  });
+  const actionsBeforePre = fake.actions.length;
+  const preResp = await preWorker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(preReview),
+    }),
+    env
+  );
+  assert.equal(preResp.status, 409);
+  assert.equal(((await preResp.json()) as { error?: string }).error, 'lease-busy');
+  assert.equal(fake.actions.length, actionsBeforePre);
+  assert.equal(await verifyRepoLease(db, repo.name, 'holder-before-review', now()), true);
+  await releaseRepoLease(db, repo.name, 'holder-before-review');
+
+  // 2. yantai/auto-review 检查与审查评论已成功发表，随后在治理计算阶段失去租约：
+  //    必须返回 HTTP 200 / ok: true 及完整 digest/conclusion，明确标记 governanceAction='lease-busy'、governanceStatus='deferred'，
+  //    且不再发布 yantai/governance 检查或误释放新租约。
+  const origPostPullReview = fake.gh.postPullReview.bind(fake.gh);
+  let postPaused = false;
+  const postGh: GitHubGateway = {
+    ...fake.gh,
+    postPullReview: async (r, n, sha, body) => {
+      await origPostPullReview(r, n, sha, body);
+      if (!postPaused) {
+        postPaused = true;
+        clock += DEFAULT_REPO_LEASE_TTL_SECONDS * 1000;
+        assert.equal(await acquireRepoLease(db, repo.name, 'holder-after-review', now(), DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+      }
+    },
+  };
+  const postWorker = createGovernanceWorker({
+    ghFactory: () => postGh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: () => {},
+  });
+  const postNowSec = Math.floor(clock / 1000);
+  const postReview = await signReviewSubmission(REVIEW_KEYPAIR.privPem, {
+    repository: repo.name,
+    prNumber: 73,
+    headSha: HEAD_SHA,
+    reviewer: 'subagent/review',
+    nonce: 'cccc3333dddd4444',
+    issuedAt: postNowSec,
+    expiresAt: postNowSec + 1800,
+    review: { verdict: 'approve', summary: '发表后治理阶段失约测试。', findings: [], missing_verifications: [] },
+  });
+  const postResp = await postWorker.fetch(
+    new Request(`https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(postReview),
+    }),
+    env
+  );
+  assert.equal(postResp.status, 200);
+  const postJson = (await postResp.json()) as {
+    ok: boolean;
+    passed: boolean;
+    conclusion: string;
+    digest: string;
+    governanceAction: string;
+    governanceStatus: string;
+  };
+  assert.equal(postJson.ok, true);
+  assert.equal(postJson.passed, true);
+  assert.equal(postJson.conclusion, 'success');
+  assert.match(postJson.digest, /^[0-9a-f]{64}$/);
+  assert.equal(postJson.governanceAction, 'lease-busy');
+  assert.equal(postJson.governanceStatus, 'deferred');
+  assert.ok(fake.actions.some((a) => a.includes(BRAND.checkAutoReview)));
+  assert.equal(fake.actions.some((a) => a.includes(BRAND.checkGovernance)), false);
+  assert.equal(
+    (raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = 'review-submit:cccc3333dddd4444'`).get() as {
+      status: string;
+      error_summary: string;
+    }).error_summary,
+    'review-submit:success:lease-busy'
+  );
+  assert.equal(await verifyRepoLease(db, repo.name, 'holder-after-review', now()), true);
 });
