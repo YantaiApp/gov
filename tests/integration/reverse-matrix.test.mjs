@@ -1383,3 +1383,137 @@ test('RT-2 Webhook 入队失败补偿、账本失步去重、并发补偿、旧�
     null
   );
 });
+
+test('RT-3 消费仓建仓准入校验、预置内容保护与未知对象格式 SHA-1 试探隔离', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  await setAutomationControl(d1.db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: '2026-12-26T14:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '启用 RT-3 准入测试',
+  });
+  const now = () => '2026-12-26T14:00:00Z';
+  // 模拟 GitHub REST GET /repos/{o}/{r} 实测省略 object_format 的行为，验证真实回读探测链路。
+  const omitObjectFormatFetch = async (rawUrl, init) => {
+    const res = await mock.fetchImpl(rawUrl, init);
+    const url = new URL(String(rawUrl));
+    if ((init?.method ?? 'GET') === 'GET' && /^\/repos\/[^/]+\/[^/]+$/.test(url.pathname) && res.ok) {
+      const data = await res.json();
+      delete data.object_format;
+      return new Response(JSON.stringify(data), {
+        status: res.status,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return res;
+  };
+  const gh = createGitHubGateway(makeCredentials(), { fetchImpl: omitObjectFormatFetch });
+  const ctx = { db: d1.db, gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const worker = createGovernanceWorker({ fetchImpl: omitObjectFormatFetch, now });
+  const env = makeWorkerEnv(d1.db, []);
+
+  async function queueRepoCreated(deliveryId, repo) {
+    const payload = {
+      deliveryId,
+      event: 'repository',
+      action: 'created',
+      repository: repo.name,
+      repositoryId: repo.id,
+      receivedAt: now(),
+    };
+    await recordDelivery(d1.db, {
+      deliveryId,
+      event: payload.event,
+      action: payload.action,
+      repository: payload.repository,
+      receivedAt: payload.receivedAt,
+    });
+    await runQueued(worker, env, payload);
+    return d1.raw.prepare(`SELECT status, error_summary FROM deliveries WHERE delivery_id = ?`).get(deliveryId);
+  }
+
+  // 1. 公开 SHA-256 空仓（REST 省略 object_format）通过两轮接入并标记完成。
+  const okRepo = mock.addRepo('yantai-rt3-ok', { object_format: 'sha256' });
+  const firstOk = await runEmptyRepoOnboarding(ctx, okRepo.name, 'rt3-ok', okRepo.id);
+  assert.equal(firstOk.action, 'finalizing');
+  assert.equal(firstOk.admissionStatus, 'in-progress');
+  const finalOk = await runEmptyRepoOnboarding(ctx, okRepo.name, 'rt3-ok', okRepo.id);
+  assert.equal(finalOk.action, 'onboarded');
+  assert.equal(finalOk.admissionStatus, 'onboarded');
+  assert.equal(
+    d1.raw.prepare(`SELECT completed FROM repository_onboarding WHERE repository_id = ?`).get(okRepo.id).completed,
+    1
+  );
+
+  // 2. 私有仓、已知 SHA-1、预置 README/许可证/.gitignore 仓零写入且绝不误报 M0 已完成。
+  const privRepo = mock.addRepo('yantai-rt3-priv', { private: true });
+  mock.resetWrites();
+  const privRow = await queueRepoCreated('rt3-priv', privRepo);
+  assert.equal(privRow.status, 'done');
+  assert.equal(privRow.error_summary, 'onboarding:skipped:跳过私有仓库');
+  assert.equal(mock.writeRequests.length, 0);
+
+  const knownSha1 = mock.addRepo('yantai-rt3-sha1', { object_format: 'sha1' });
+  mock.setBranchSha(knownSha1.name, 'main', '1'.repeat(40));
+  mock.setFile(knownSha1.name, 'README.md', '# 原有 SHA-1 README\n', 'main');
+  mock.resetWrites();
+  const sha1Row = await queueRepoCreated('rt3-sha1', knownSha1);
+  assert.equal(sha1Row.status, 'done');
+  assert.equal(sha1Row.error_summary, 'onboarding:skipped:对象格式为 sha1，治理要求 sha256');
+  assert.equal(mock.writeRequests.length, 0);
+  assert.equal(mock.files.get(knownSha1.name)?.get('main')?.get('README.md'), '# 原有 SHA-1 README\n');
+
+  const preseeded = mock.addRepo('yantai-rt3-seeded', { object_format: 'sha256' });
+  mock.setBranchSha(preseeded.name, 'main', '2'.repeat(64));
+  mock.setFile(preseeded.name, 'README.md', '# 预置 README\n', 'main');
+  mock.setFile(preseeded.name, 'LICENSE', 'Apache-2.0\n', 'main');
+  mock.setFile(preseeded.name, '.gitignore', 'dist/\n', 'main');
+  mock.resetWrites();
+  const seededRow = await queueRepoCreated('rt3-seeded', preseeded);
+  assert.equal(seededRow.status, 'done');
+  assert.ok(seededRow.error_summary.startsWith('onboarding:manual-required:'));
+  assert.equal(seededRow.error_summary.includes('已完成'), false);
+  assert.equal(mock.writeRequests.length, 0);
+  assert.equal(d1.raw.prepare(`SELECT 1 FROM repository_onboarding WHERE repository_id = ?`).get(preseeded.id), undefined);
+  assert.equal(mock.files.get(preseeded.name)?.get('main')?.get('README.md'), '# 预置 README\n');
+  assert.equal(mock.files.get(preseeded.name)?.get('main')?.get('LICENSE'), 'Apache-2.0\n');
+  assert.equal(mock.files.get(preseeded.name)?.get('main')?.get('.gitignore'), 'dist/\n');
+
+  // 3. REST 省略 object_format 的实际 SHA-1 空仓：仅允许最小 README.md 试探提交，回读 40 位 SHA-1 后立即隔离。
+  const probeSha1 = mock.addRepo('yantai-rt3-psha1', { object_format: 'sha1' });
+  mock.resetWrites();
+  const probeRow = await queueRepoCreated('rt3-psha1-1', probeSha1);
+  assert.equal(probeRow.status, 'done');
+  assert.ok(probeRow.error_summary.startsWith('onboarding:manual-required:'));
+  assert.ok(probeRow.error_summary.includes('sha1'));
+  assert.equal(probeRow.error_summary.includes('已完成'), false);
+  assert.equal(mock.writeRequests.length, 1);
+  assert.equal(mock.writeRequests[0].method, 'PUT');
+  assert.equal(mock.writeRequests[0].path, `/repos/${BRAND.orgName}/${probeSha1.name}/contents/README.md`);
+  assert.equal((mock.rulesets.get(probeSha1.name) ?? []).length, 0);
+  assert.equal((mock.labels.get(probeSha1.name) ?? []).length, 0);
+  assert.equal((mock.milestones.get(probeSha1.name) ?? []).length, 0);
+  assert.equal((mock.issues.get(probeSha1.name) ?? []).length, 0);
+  assert.equal((mock.pulls.get(probeSha1.name) ?? []).length, 0);
+  assert.deepEqual(
+    { ...d1.raw.prepare(`SELECT root_sha, completed FROM repository_onboarding WHERE repository_id = ?`).get(probeSha1.id) },
+    { root_sha: null, completed: 0 }
+  );
+
+  // 后续重投时 getRepo 通过 main 上的 40 位提交识别为 sha1，零追加写入。
+  mock.resetWrites();
+  const probeRetryRow = await queueRepoCreated('rt3-psha1-2', probeSha1);
+  assert.equal(probeRetryRow.status, 'done');
+  assert.equal(probeRetryRow.error_summary, 'onboarding:skipped:对象格式为 sha1，治理要求 sha256');
+  assert.equal(mock.writeRequests.length, 0);
+
+  // 4. /yantai sync 拒绝尚未确认对象格式的空仓。
+  const emptyForSync = mock.addRepo('yantai-rt3-empty', { object_format: 'sha256' });
+  mock.resetWrites();
+  const syncRes = await runConsumerPatchSync(ctx, emptyForSync.name, 'rt3-sync-empty');
+  assert.equal(syncRes.action, 'skipped');
+  assert.ok(syncRes.reason?.includes('sha256'));
+  assert.equal(mock.writeRequests.length, 0);
+});
