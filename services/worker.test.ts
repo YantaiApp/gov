@@ -51,7 +51,12 @@ import {
   type RepoDetails,
 } from './github-client.ts';
 import { DEFAULT_HOOK_FILES } from './hook-bundle.ts';
-import { createGovernanceWorker, type QueueMessageLike, type WorkerEnv } from './index.ts';
+import {
+  createGovernanceWorker,
+  runDeliveryCompensationCron,
+  type QueueMessageLike,
+  type WorkerEnv,
+} from './index.ts';
 import {
   handleQueueEvent,
   processPullRequest,
@@ -3325,4 +3330,577 @@ test('alignRepoSettings 安全与 Actions 先读后写对齐（避免组织锁�
 
   const secondAlerts = await runDriftAuditCron({ db, gh: cronGh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID });
   assert.deepEqual(secondAlerts, ['existing:yantai-sec-cron#1']);
+});
+
+async function makeSignedWebhookRequest(
+  event: string,
+  deliveryId: string,
+  payload: Record<string, unknown>,
+  secret = WEBHOOK_SECRET
+): Promise<Request> {
+  const body = JSON.stringify(payload);
+  const sig = 'sha256=' + (await computeHmacSha256Hex(secret, new TextEncoder().encode(body)));
+  return new Request('https://cf.example/gov/governance/github', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-github-event': event,
+      'x-github-delivery': deliveryId,
+      'x-hub-signature-256': sig,
+    },
+    body,
+  });
+}
+
+function seedReadyPr(fake: ReturnType<typeof makeFakeGitHub>, repoName: string, prNumber: number, headSha = HEAD_SHA) {
+  const repo = fake.repos.get(repoName) ?? fake.ensureRepo(repoName);
+  fake.rulesets.set(repoName, [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+  ]);
+  const issue = {
+    number: 1,
+    title: '投递可靠性测试单',
+    state: 'open',
+    milestoneNumber: null,
+    body: '验证入队失败恢复与去重。',
+    authorLogin: 'janssenkm',
+    type: 'Task',
+  };
+  fake.issues.set(repoName, [issue]);
+  fake.issueDetails.set(`${repoName}#1`, {
+    repositoryId: repo.id,
+    number: 1,
+    state: 'open',
+    title: issue.title,
+    body: issue.body,
+    type: 'Task',
+    labels: [],
+  });
+  fake.prs.set(repoName, [
+    {
+      number: prNumber,
+      state: 'open',
+      draft: false,
+      title: 'fix(services): 入队恢复测试',
+      body: '说明。\n\nRefs #1\n',
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: `fix/${prNumber}-enqueue`,
+      headSha,
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+  fake.prFiles.set(`${repoName}#${prNumber}`, [{ filename: 'src/a.ts', status: 'modified' }]);
+  fake.prCommits.set(`${repoName}#${prNumber}`, [
+    { sha: '1'.repeat(40), message: 'fix(services): 入队恢复测试', verified: true, authorLogin: 'alice' },
+  ]);
+  return repo;
+}
+
+test('AC-1：D1 写入成功后签名或发送失败，同 ID 重投或定时补偿均可恢复至 done 且清空载荷', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = seedReadyPr(fake, 'yantai-ac1', 11);
+  let clock = Date.parse('2026-12-26T08:00:00Z');
+  const now = () => new Date(clock).toISOString();
+  const queued: unknown[] = [];
+  const logs: string[] = [];
+  const env = makeEnv(db, queued);
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: (_level, msg) => logs.push(msg),
+  });
+
+  // 场景 A：签名失败（QUEUE_SECRET 缺失）-> 503，随后恢复并同 ID 重投 -> 入队并消费至 done。
+  const reqA = () =>
+    makeSignedWebhookRequest('pull_request', 'ac1-sign-fail', {
+      action: 'opened',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 11 },
+    });
+  const resSignFail = await worker.fetch(await reqA(), { ...env, QUEUE_SECRET: '' });
+  assert.equal(resSignFail.status, 503);
+  const outboxA1 = raw.prepare(`SELECT state, payload_json, attempt_count FROM delivery_outbox WHERE delivery_id = 'ac1-sign-fail'`).get() as {
+    state: string;
+    payload_json: string | null;
+    attempt_count: number;
+  };
+  assert.equal(outboxA1.state, 'pending');
+  assert.ok(outboxA1.payload_json);
+  assert.equal(outboxA1.attempt_count, 1);
+
+  const resSignOk = await worker.fetch(await reqA(), env);
+  assert.equal(resSignOk.status, 202);
+  assert.equal(queued.length, 1);
+  assert.equal((await resSignOk.json() as { redelivered?: boolean }).redelivered, true);
+
+  let ackedA = false;
+  await worker.queue({ messages: [{ body: queued.shift(), ack: () => { ackedA = true; }, retry: () => {} }] }, env);
+  assert.equal(ackedA, true);
+  const doneA = raw.prepare(`SELECT state, payload_json FROM delivery_outbox WHERE delivery_id = 'ac1-sign-fail'`).get() as {
+    state: string;
+    payload_json: string | null;
+  };
+  assert.deepEqual({ ...doneA }, { state: 'done', payload_json: null });
+  const delDoneA = raw.prepare(`SELECT status FROM deliveries WHERE delivery_id = 'ac1-sign-fail'`).get() as { status: string };
+  assert.equal(delDoneA.status, 'done');
+
+  // 场景 B：队列发送失败 -> 503 -> 退避到期后由 */15 Cron 补偿补发并消费至 done。
+  let failSend = true;
+  const flakyEnv: WorkerEnv = {
+    ...env,
+    GOVERNANCE_QUEUE: {
+      send: async (msg) => {
+        if (failSend) throw new Error(`queue down ${QUEUE_SECRET}`);
+        queued.push(msg);
+      },
+    },
+  };
+  const resSendFail = await worker.fetch(
+    await makeSignedWebhookRequest('pull_request', 'ac1-send-fail', {
+      action: 'synchronize',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 11 },
+    }),
+    flakyEnv
+  );
+  assert.equal(resSendFail.status, 503);
+  const outboxB1 = raw.prepare(`SELECT last_error FROM delivery_outbox WHERE delivery_id = 'ac1-send-fail'`).get() as { last_error: string };
+  assert.equal(outboxB1.last_error.includes(QUEUE_SECRET), false, '落盘错误必须脱敏');
+  assert.ok(logs.some((m) => m.includes('delivery_enqueue_failed') && !m.includes(QUEUE_SECRET)));
+
+  // 退避未到期时 Cron 不补发。
+  await setAutomationControl(db, {
+    controlKey: 'cron_enabled',
+    enabled: true,
+    changedAt: now(),
+    changedBy: 'janssenkm',
+    reason: '启用补偿巡检',
+  });
+  failSend = false;
+  await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: clock }, flakyEnv);
+  assert.equal(queued.length, 0);
+
+  // 超过 60s 退避窗口后 Cron 成功补发。
+  clock += 61_000;
+  await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: clock }, flakyEnv);
+  assert.equal(queued.length, 1);
+  let ackedB = false;
+  await worker.queue({ messages: [{ body: queued.shift(), ack: () => { ackedB = true; }, retry: () => {} }] }, flakyEnv);
+  assert.equal(ackedB, true);
+  const doneB = raw.prepare(`SELECT state, payload_json FROM delivery_outbox WHERE delivery_id = 'ac1-send-fail'`).get() as {
+    state: string;
+    payload_json: string | null;
+  };
+  assert.deepEqual({ ...doneB }, { state: 'done', payload_json: null });
+});
+
+test('AC-2：发送成功但账本更新失败、重复重投、并发补偿与旧状态迁移均无重复副作用', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = seedReadyPr(fake, 'yantai-ac2', 12);
+  let clock = Date.parse('2026-12-26T09:00:00Z');
+  const now = () => new Date(clock).toISOString();
+  const queued: unknown[] = [];
+  const logs: string[] = [];
+
+  // 1. 发送成功但 markOutboxEnqueued 的 D1 更新失败 -> 返回 202 (ledgerPending: true)。
+  let failLedgerSync = false;
+  const wrappedDb: D1Like = {
+    prepare: (sql) => db.prepare(sql),
+    batch: async (stmts) => {
+      if (failLedgerSync) {
+        failLedgerSync = false;
+        throw new Error(`d1 write hiccup ${WEBHOOK_SECRET}`);
+      }
+      return db.batch(stmts);
+    },
+  };
+  const baseEnv = makeEnv(db, queued);
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: (_level, msg) => logs.push(msg),
+  });
+
+  // 首次正常登记走 db，只在入队后的 markOutboxEnqueued batch 注入故障。
+  let batchCalls = 0;
+  const syncFailDb: D1Like = {
+    prepare: (sql) => wrappedDb.prepare(sql),
+    batch: async (stmts) => {
+      batchCalls += 1;
+      if (batchCalls === 2) {
+        failLedgerSync = true;
+      }
+      return wrappedDb.batch(stmts);
+    },
+  };
+  const syncFailRes = await worker.fetch(
+    await makeSignedWebhookRequest('pull_request', 'ac2-ledger-fail', {
+      action: 'opened',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 12 },
+    }),
+    { ...baseEnv, DB: syncFailDb }
+  );
+  assert.equal(syncFailRes.status, 202);
+  const syncFailJson = await syncFailRes.json() as { queued: boolean; ledgerPending?: boolean };
+  assert.equal(syncFailJson.queued, true);
+  assert.equal(syncFailJson.ledgerPending, true);
+  assert.equal(queued.length, 1);
+  assert.ok(logs.some((m) => m.includes('delivery_ledger_sync_failed') && !m.includes(WEBHOOK_SECRET)));
+
+  // 路径 (a)：消费者直接消费并推进到 done，后续同 ID 重投与重复消息零副作用。
+  const firstMsg = queued.shift();
+  const checksBefore = fake.actions.filter((a) => a.startsWith('check:')).length;
+  await worker.queue({ messages: [{ body: firstMsg, ack: () => {}, retry: () => {} }] }, baseEnv);
+  const checksAfterFirst = fake.actions.filter((a) => a.startsWith('check:')).length;
+  assert.equal(checksAfterFirst, checksBefore + 1);
+
+  const dupHttp = await worker.fetch(
+    await makeSignedWebhookRequest('pull_request', 'ac2-ledger-fail', {
+      action: 'opened',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 12 },
+    }),
+    baseEnv
+  );
+  assert.equal(dupHttp.status, 202);
+  assert.equal((await dupHttp.json() as { duplicate?: boolean }).duplicate, true);
+  let dupAcked = false;
+  await worker.queue({ messages: [{ body: firstMsg, ack: () => { dupAcked = true; }, retry: () => {} }] }, baseEnv);
+  assert.equal(dupAcked, true);
+  assert.equal(fake.actions.filter((a) => a.startsWith('check:')).length, checksAfterFirst);
+
+  // 路径 (b)：账本失步后第二份消息到达，第一份处理中时第二份延迟重试，第一份完成后第二份直接 ack 零副作用。
+  const inFlightEnv = await signQueueEnvelope(QUEUE_SECRET, {
+    deliveryId: 'ac2-inflight',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: repo.name,
+    repositoryId: repo.id,
+    prNumber: 12,
+    receivedAt: now(),
+  });
+  let retryDelay: number | undefined;
+  let releaseFirst!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const slowFake = makeFakeGitHub();
+  seedReadyPr(slowFake, 'yantai-ac2', 12);
+  const origGetPr = slowFake.gh.getPullRequest;
+  let slowOnce = true;
+  const slowGh: GitHubGateway = {
+    ...slowFake.gh,
+    getPullRequest: async (r, n) => {
+      if (slowOnce) {
+        slowOnce = false;
+        await gate;
+      }
+      return origGetPr(r, n);
+    },
+  };
+  const slowWorker = createGovernanceWorker({ ghFactory: () => slowGh, fetchImpl: makeNoopFetch(), now });
+  const firstRun = slowWorker.queue({ messages: [{ body: inFlightEnv, ack: () => {}, retry: () => {} }] }, baseEnv);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await slowWorker.queue(
+    {
+      messages: [
+        {
+          body: inFlightEnv,
+          ack: () => {},
+          retry: (opts) => { retryDelay = opts?.delaySeconds; },
+        },
+      ],
+    },
+    baseEnv
+  );
+  assert.ok(retryDelay !== undefined && retryDelay >= 5);
+  releaseFirst();
+  await firstRun;
+  assert.equal(slowFake.actions.filter((a) => a.startsWith('check:')).length, 1);
+  let afterDoneAck = false;
+  await slowWorker.queue({ messages: [{ body: inFlightEnv, ack: () => { afterDoneAck = true; }, retry: () => {} }] }, baseEnv);
+  assert.equal(afterDoneAck, true);
+  assert.equal(slowFake.actions.filter((a) => a.startsWith('check:')).length, 1);
+
+  // 2. 并发补偿：两个 runDeliveryCompensationCron 并发执行，仅补发 1 条队列消息。
+  const compQueue: unknown[] = [];
+  const compFailEnv: WorkerEnv = {
+    ...baseEnv,
+    GOVERNANCE_QUEUE: { send: async () => { throw new Error('temp send fail'); } },
+  };
+  await worker.fetch(
+    await makeSignedWebhookRequest('pull_request', 'ac2-concurrent', {
+      action: 'edited',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 12 },
+    }),
+    compFailEnv
+  );
+  clock += 120_000;
+  const compOkEnv: WorkerEnv = {
+    ...baseEnv,
+    GOVERNANCE_QUEUE: { send: async (msg) => { compQueue.push(msg); } },
+  };
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const [c1, c2] = await Promise.all([
+    runDeliveryCompensationCron(ctx, compOkEnv, { now, logger: () => {} }),
+    runDeliveryCompensationCron(ctx, compOkEnv, { now, logger: () => {} }),
+  ]);
+  assert.equal(c1.enqueued + c2.enqueued, 1);
+  assert.equal(compQueue.length, 1);
+
+  // 3. 旧版 queued 仅有元数据：同 ID 验签重投可补齐载荷并沿用原 received_at；元数据不匹配返回 409。
+  const legacyReceivedAt = '2026-12-26T08:00:00.000Z';
+  await recordDelivery(db, {
+    deliveryId: 'ac2-legacy-q',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: legacyReceivedAt,
+  });
+  const mismatchRes = await worker.fetch(
+    await makeSignedWebhookRequest('pull_request', 'ac2-legacy-q', {
+      action: 'synchronize',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 12 },
+    }),
+    compOkEnv
+  );
+  assert.equal(mismatchRes.status, 409);
+  assert.deepEqual(await mismatchRes.json(), { ok: false, error: 'delivery_metadata_mismatch' });
+  assert.equal(compQueue.length, 1);
+
+  const backfillRes = await worker.fetch(
+    await makeSignedWebhookRequest('pull_request', 'ac2-legacy-q', {
+      action: 'opened',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 12 },
+    }),
+    compOkEnv
+  );
+  assert.equal(backfillRes.status, 202);
+  assert.equal(compQueue.length, 2);
+  const backfilledEnv = compQueue[1] as { payload: { receivedAt: string } };
+  assert.equal(backfilledEnv.payload.receivedAt, legacyReceivedAt);
+
+  // 4. 旧版 queued 超宽限期未重投 -> Cron 显式转为 manual_required(legacy_queued_missing_payload)，后续同 ID 验签重投仍可补齐恢复。
+  await recordDelivery(db, {
+    deliveryId: 'ac2-legacy-stale',
+    event: 'pull_request',
+    action: 'reopened',
+    repository: repo.name,
+    receivedAt: '2026-12-26T07:00:00.000Z',
+  });
+  const staleRes = await runDeliveryCompensationCron(ctx, compOkEnv, { now, logger: () => {} });
+  assert.ok(staleRes.escalated.some((e) => e.deliveryId === 'ac2-legacy-stale' && e.reason === 'legacy_queued_missing_payload'));
+  const recoverLegacyRes = await worker.fetch(
+    await makeSignedWebhookRequest('pull_request', 'ac2-legacy-stale', {
+      action: 'reopened',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 12 },
+    }),
+    compOkEnv
+  );
+  assert.equal(recoverLegacyRes.status, 202);
+  assert.equal(compQueue.length, 3);
+  await worker.queue({ messages: [{ body: compQueue[2], ack: () => {}, retry: () => {} }] }, compOkEnv);
+  const legacyFinal = raw.prepare(`SELECT status FROM deliveries WHERE delivery_id = 'ac2-legacy-stale'`).get() as { status: string };
+  assert.equal(legacyFinal.status, 'done');
+
+  // 5. 旧版 done 记录收到重投或重复队列消息，绝不重跑。
+  await recordDelivery(db, {
+    deliveryId: 'ac2-legacy-done',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: legacyReceivedAt,
+  });
+  raw.prepare(`UPDATE deliveries SET status = 'done' WHERE delivery_id = 'ac2-legacy-done'`).run();
+  const legacyDoneHttp = await worker.fetch(
+    await makeSignedWebhookRequest('pull_request', 'ac2-legacy-done', {
+      action: 'opened',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 12 },
+    }),
+    compOkEnv
+  );
+  assert.equal(legacyDoneHttp.status, 202);
+  assert.equal((await legacyDoneHttp.json() as { duplicate?: boolean }).duplicate, true);
+  assert.equal(compQueue.length, 3);
+});
+
+test('AC-3：处理超时与不可恢复升级告警幂等、最小化脱敏边界与保留清理', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  fake.ensureRepo(BRAND.govRepo);
+  const repo = seedReadyPr(fake, 'yantai-ac3', 13);
+  let clock = Date.parse('2026-12-26T10:00:00Z');
+  const now = () => new Date(clock).toISOString();
+  const queued: unknown[] = [];
+  const logs: string[] = [];
+  const env = makeEnv(db, queued);
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: (_l, m) => logs.push(m),
+  });
+
+  // 1. 非指令 issue_comment 入口零写入丢弃；审批评论仅保存规范化指令，剥离敏感备注。
+  const ignoredCommentRes = await worker.fetch(
+    await makeSignedWebhookRequest('issue_comment', 'ac3-ignored-cmt', {
+      action: 'created',
+      repository: { id: repo.id, name: repo.name },
+      issue: { number: 1 },
+      comment: { id: 1, body: `随便聊聊 secret=${WEBHOOK_SECRET}`, user: { login: 'alice' } },
+    }),
+    env
+  );
+  assert.equal(ignoredCommentRes.status, 200);
+  assert.deepEqual(await ignoredCommentRes.json(), { ok: true, ignored: true });
+  assert.equal(raw.prepare(`SELECT COUNT(*) AS c FROM deliveries WHERE delivery_id = 'ac3-ignored-cmt'`).get()?.c, 0);
+
+  const digest = 'a'.repeat(64);
+  const approvalCommentRes = await worker.fetch(
+    await makeSignedWebhookRequest('issue_comment', 'ac3-approve-cmt', {
+      action: 'created',
+      repository: { id: repo.id, name: repo.name },
+      issue: { number: 13, pull_request: {} },
+      comment: {
+        id: 2,
+        body: `这是自由备注含敏感词 ${WEBHOOK_SECRET}\n/yantai approve ${digest}`,
+        user: { login: 'janssenkm' },
+        created_at: now(),
+        updated_at: now(),
+      },
+    }),
+    env
+  );
+  assert.equal(approvalCommentRes.status, 202);
+  const storedApproval = raw.prepare(`SELECT payload_json FROM delivery_outbox WHERE delivery_id = 'ac3-approve-cmt'`).get() as {
+    payload_json: string;
+  };
+  assert.equal(storedApproval.payload_json.includes(WEBHOOK_SECRET), false);
+  assert.equal(storedApproval.payload_json.includes('自由备注'), false);
+  assert.equal(JSON.parse(storedApproval.payload_json).commentBody, `/yantai approve ${digest}`);
+
+  // 2. processing 超时（outbox 与旧版 deliveries）-> Cron 升级 manual_required、清空载荷、输出脱敏日志并幂等告警。
+  await recordDelivery(db, {
+    deliveryId: 'ac3-outbox-stuck',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: '2026-12-26T09:00:00.000Z',
+  });
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, claim_token, claim_expires_at, updated_at)
+     VALUES ('ac3-outbox-stuck', 'processing', '{"secret":"should-clear"}', 1, 'tok-old', '2026-12-26T09:05:00.000Z', '2026-12-26T09:00:00.000Z')`
+  ).run();
+
+  await recordDelivery(db, {
+    deliveryId: 'ac3-legacy-stuck',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: repo.name,
+    receivedAt: '2026-12-26T09:00:00.000Z',
+  });
+  raw.prepare(`UPDATE deliveries SET status = 'processing', processed_at = '2026-12-26T09:00:00.000Z' WHERE delivery_id = 'ac3-legacy-stuck'`).run();
+
+  // 3. 入队连续失败 5 次 -> 升级 manual_required。
+  const failSendEnv: WorkerEnv = { ...env, GOVERNANCE_QUEUE: { send: async () => { throw new Error('broker down'); } } };
+  for (let i = 0; i < 5; i++) {
+    const r = await worker.fetch(
+      await makeSignedWebhookRequest('pull_request', 'ac3-exhaust', {
+        action: 'opened',
+        repository: { id: repo.id, name: repo.name },
+        pull_request: { number: 13 },
+      }),
+      failSendEnv
+    );
+    assert.equal(r.status, 503);
+  }
+  const exhaustRow = raw.prepare(`SELECT state, payload_json FROM delivery_outbox WHERE delivery_id = 'ac3-exhaust'`).get() as {
+    state: string;
+    payload_json: string | null;
+  };
+  assert.deepEqual({ ...exhaustRow }, { state: 'manual_required', payload_json: null });
+
+  // 4. 消费持续 failed 超过 30 分钟 -> 升级 manual_required。
+  await recordDelivery(db, {
+    deliveryId: 'ac3-consumer-fail',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: '2026-12-26T09:00:00.000Z',
+  });
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, updated_at, last_error)
+     VALUES ('ac3-consumer-fail', 'failed', '{"k":"v"}', 1, '2026-12-26T09:10:00.000Z', 'transient')`
+  ).run();
+
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now };
+  const s1 = await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal(s1.alertsCreated, 1);
+  assert.ok(s1.escalated.some((e) => e.deliveryId === 'ac3-outbox-stuck' && e.reason === 'processing_timeout'));
+  assert.ok(s1.escalated.some((e) => e.deliveryId === 'ac3-legacy-stuck' && e.reason === 'processing_timeout'));
+  assert.ok(s1.escalated.some((e) => e.deliveryId === 'ac3-consumer-fail' && e.reason === 'consumer_failed_exhausted'));
+
+  const clearedStuck = raw.prepare(`SELECT state, payload_json FROM delivery_outbox WHERE delivery_id = 'ac3-outbox-stuck'`).get() as {
+    state: string;
+    payload_json: string | null;
+  };
+  assert.deepEqual({ ...clearedStuck }, { state: 'manual_required', payload_json: null });
+
+  // processing_timeout 不允许同 ID 自动重入，返回 409 manual_required。
+  const blockedRedeliver = await worker.fetch(
+    await makeSignedWebhookRequest('pull_request', 'ac3-outbox-stuck', {
+      action: 'opened',
+      repository: { id: repo.id, name: repo.name },
+      pull_request: { number: 13 },
+    }),
+    env
+  );
+  assert.equal(blockedRedeliver.status, 409);
+  assert.equal((await blockedRedeliver.json() as { error: string }).error, 'manual_required');
+
+  // 二次 Cron 幂等不重复创建告警 Issue。
+  const alertIssues = (fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === `[投递异常] YantaiApp/${repo.name}`);
+  assert.equal(alertIssues.length, 1);
+  assert.equal(alertIssues[0].body.includes('should-clear'), false);
+  const s2 = await runDeliveryCompensationCron(ctx, env, { now, logger: (_l, m) => logs.push(m) });
+  assert.equal(s2.alertsCreated, 0);
+  assert.equal((fake.issues.get(BRAND.govRepo) ?? []).filter((i) => i.title === `[投递异常] YantaiApp/${repo.name}`).length, 1);
+
+  // 5. pruneExpiredDeliveries 保留新升级的 manual_required 与 revocations，清理 30 天终态。
+  await recordRevocation(db, {
+    repositoryId: repo.id,
+    prNumber: 13,
+    revokedAt: '2026-10-01T00:00:00.000Z',
+    revokedBy: 'janssenkm',
+    commentId: 99,
+  });
+  await recordDelivery(db, {
+    deliveryId: 'ac3-old-done',
+    event: 'pull_request',
+    action: 'opened',
+    repository: repo.name,
+    receivedAt: '2026-10-01T00:00:00.000Z',
+  });
+  raw.prepare(`UPDATE deliveries SET status = 'done' WHERE delivery_id = 'ac3-old-done'`).run();
+  raw.prepare(
+    `INSERT INTO delivery_outbox (delivery_id, state, payload_json, attempt_count, updated_at)
+     VALUES ('ac3-old-done', 'done', NULL, 1, '2026-10-01T00:00:00.000Z')`
+  ).run();
+  const pruned = await pruneExpiredDeliveries(db, '2026-11-26T10:00:00.000Z');
+  assert.equal(pruned, 1);
+  assert.equal(raw.prepare(`SELECT 1 FROM deliveries WHERE delivery_id = 'ac3-old-done'`).get(), undefined);
+  assert.equal(raw.prepare(`SELECT 1 FROM delivery_outbox WHERE delivery_id = 'ac3-old-done'`).get(), undefined);
+  assert.ok(raw.prepare(`SELECT 1 FROM deliveries WHERE delivery_id = 'ac3-outbox-stuck'`).get());
+  assert.ok(await getLatestRevocationAt(db, repo.id, 13));
 });
