@@ -69,6 +69,7 @@ export type GitHubGateway = Readonly<{
   getRepo: (repo: string) => Promise<RepoDetails>;
   isEmptyRepo: (repo: string) => Promise<boolean>;
   alignRepoSettings: (repo: string) => Promise<void>;
+  auditRepoSecuritySettings?: (repo: string) => Promise<readonly string[]>;
   reconcileRepoLabels: (
     repo: string,
     customLabels?: readonly LabelDef[],
@@ -410,10 +411,82 @@ export function createGitHubGateway(
           allow_rebase_merge: false,
           allow_auto_merge: false,
           delete_branch_on_merge: true,
+          security_and_analysis: {
+            secret_scanning: { status: 'enabled' },
+            secret_scanning_push_protection: { status: 'enabled' },
+            dependabot_security_updates: { status: 'enabled' },
+          },
         },
       });
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/vulnerability-alerts`, { method: 'PUT' });
       await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/automated-security-fixes`, { method: 'PUT' });
+      await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/private-vulnerability-reporting`, { method: 'PUT' });
+      await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions/workflow`, {
+        method: 'PUT',
+        body: {
+          default_workflow_permissions: 'read',
+          can_approve_pull_request_reviews: false,
+        },
+      });
+      // 先读后写避免对组织锁定项盲目 PUT 触发 HTTP 409，并在已对齐时节省一次子请求。
+      const actionsPerms = await request<{
+        enabled?: boolean;
+        allowed_actions?: string;
+        sha_pinning_required?: boolean;
+      }>('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions`);
+      if (actionsPerms.allowed_actions !== 'selected' || actionsPerms.sha_pinning_required !== true) {
+        await request('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions`, {
+          method: 'PUT',
+          body: {
+            enabled: actionsPerms.enabled !== false,
+            allowed_actions: 'selected',
+            sha_pinning_required: true,
+          },
+        });
+      }
+    },
+    auditRepoSecuritySettings: async (repo) => {
+      const drift: string[] = [];
+      const repoData = await request<Record<string, unknown>>('admin', repo, `/repos/${BRAND.orgName}/${repo}`);
+      const saa = (repoData.security_and_analysis ?? {}) as Record<string, { status?: string } | undefined>;
+      if (saa.secret_scanning?.status !== 'enabled') drift.push('secret-scanning-disabled');
+      if (saa.secret_scanning_push_protection?.status !== 'enabled') {
+        drift.push('secret-scanning-push-protection-disabled');
+      }
+      if (saa.dependabot_security_updates?.status !== 'enabled') {
+        drift.push('dependabot-security-updates-disabled');
+      }
+
+      const pvr = await request<{ enabled?: boolean } | null>(
+        'admin',
+        repo,
+        `/repos/${BRAND.orgName}/${repo}/private-vulnerability-reporting`,
+        { allow404: true }
+      );
+      if (pvr?.enabled !== true) drift.push('private-vulnerability-reporting-disabled');
+
+      const workflowPerms = await request<{
+        default_workflow_permissions?: string;
+        can_approve_pull_request_reviews?: boolean;
+      } | null>('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions/workflow`, { allow404: true });
+      if (workflowPerms?.default_workflow_permissions !== 'read') {
+        drift.push('actions-workflow-permissions-drift');
+      }
+      if (workflowPerms?.can_approve_pull_request_reviews !== false) {
+        drift.push('actions-approve-pr-reviews-enabled');
+      }
+
+      const actionsPerms = await request<{
+        allowed_actions?: string;
+        sha_pinning_required?: boolean;
+      } | null>('admin', repo, `/repos/${BRAND.orgName}/${repo}/actions/permissions`, { allow404: true });
+      if (actionsPerms?.allowed_actions !== 'selected') {
+        drift.push('actions-allowed-actions-drift');
+      }
+      if (actionsPerms?.sha_pinning_required !== true) {
+        drift.push('actions-sha-pinning-disabled');
+      }
+      return drift;
     },
     reconcileRepoLabels: async (repo, customLabels = [], options) => {
       // reconcileLabels 内部已包含 MANAGED_GOV_LABELS，此处仅传入协作默认标签与消费仓扩展标签避免重复创建。

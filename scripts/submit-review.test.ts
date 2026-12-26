@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { verifyReviewSubmission } from '../services/security.ts';
-import { parseCliArgs, readPrivateKeySafely, runSubmitReview } from './submit-review.ts';
+import {
+  parseCliArgs,
+  readPrivateKeySafely,
+  resolveDefaultKeyPath,
+  runSubmitReview,
+} from './submit-review.ts';
 
 async function generateEd25519PemPair() {
   const pair = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair;
@@ -133,4 +139,65 @@ test('submit-review.ts 完成本地预检、Ed25519 签名、dry-run 与模拟�
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('resolveDefaultKeyPath 覆盖环境变量、主仓、深层 worktree 与非 Git 回退路径', () => {
+  const workspace = '/tmp/mock-workspace';
+  const mainRepo = join(workspace, 'gov.git');
+  const worktree = join(workspace, '.worktrees', 'gov', 'feat-43-hard-guards');
+
+  // 1. YANTAI_CONFIG_DIR 优先
+  assert.equal(
+    resolveDefaultKeyPath({
+      cwd: worktree,
+      env: { YANTAI_CONFIG_DIR: '/custom/cfg' },
+      gitCommonDir: () => join(mainRepo, '.git'),
+    }),
+    resolve('/custom/cfg', 'review', 'verifier.pkcs8.pem')
+  );
+
+  // 2. 主仓下 git rev-parse --git-common-dir 返回 .git
+  assert.equal(
+    resolveDefaultKeyPath({
+      cwd: mainRepo,
+      env: {},
+      gitCommonDir: () => '.git',
+    }),
+    join(workspace, '.config', 'review', 'verifier.pkcs8.pem')
+  );
+
+  // 3. 深层 worktree 下 git rev-parse --git-common-dir 仍指向主仓 .git
+  assert.equal(
+    resolveDefaultKeyPath({
+      cwd: worktree,
+      env: {},
+      gitCommonDir: () => join(mainRepo, '.git'),
+    }),
+    join(workspace, '.config', 'review', 'verifier.pkcs8.pem')
+  );
+
+  // 4. 非 Git 环境回退脚本相对路径 ../../.config/review/verifier.pkcs8.pem
+  const scriptUrl = pathToFileURL(join(mainRepo, 'scripts', 'submit-review.ts')).href;
+  assert.equal(
+    resolveDefaultKeyPath({
+      cwd: '/tmp/elsewhere',
+      env: {},
+      scriptUrl,
+      gitCommonDir: () => null,
+    }),
+    join(workspace, '.config', 'review', 'verifier.pkcs8.pem')
+  );
+
+  // 5. parseCliArgs 支持 YANTAI_CONFIG_DIR 默认与 --key 显式覆盖
+  const viaEnv = parseCliArgs(
+    ['--repo', 'gov', '--pr', '43', '--review', 'r.json'],
+    { YANTAI_CONFIG_DIR: '/env/config' }
+  );
+  assert.equal(viaEnv.keyPath, resolve('/env/config', 'review', 'verifier.pkcs8.pem'));
+
+  const viaFlag = parseCliArgs(
+    ['--repo', 'gov', '--pr', '43', '--review', 'r.json', '--key', '/explicit/key.pem'],
+    { YANTAI_CONFIG_DIR: '/env/config' }
+  );
+  assert.equal(viaFlag.keyPath, '/explicit/key.pem');
 });

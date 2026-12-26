@@ -508,6 +508,26 @@ export function isSeedOnlyPath(path: string): boolean {
   return path === 'README.md' || path === 'PROJECT.md' || path.startsWith(`${BRAND.extDir}/`);
 }
 
+export function isForbiddenConsumerTemplatePath(path: string): boolean {
+  let normalized = path.replaceAll('\\', '/');
+  while (normalized.startsWith('./') || normalized.startsWith('/')) {
+    normalized = normalized.startsWith('./') ? normalized.slice(2) : normalized.slice(1);
+  }
+  const lower = normalized.toLowerCase();
+  return (
+    lower === '.github/issue_template' ||
+    lower.startsWith('.github/issue_template/') ||
+    lower === '.github/issue_template.md' ||
+    lower === 'issue_template.md' ||
+    lower === 'docs/issue_template.md' ||
+    lower === '.github/pull_request_template.md' ||
+    lower === '.github/pull_request_template' ||
+    lower.startsWith('.github/pull_request_template/') ||
+    lower === 'pull_request_template.md' ||
+    lower === 'docs/pull_request_template.md'
+  );
+}
+
 export function mergeManagedFile(path: string, existing: string | null, desired: string, repo: string): MergeResult {
   fullRepoName(repo);
   if (isSeedOnlyPath(path)) {

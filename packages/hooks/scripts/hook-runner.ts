@@ -8,7 +8,7 @@ const MANAGED_BLOCK_START = '# BEGIN yantai-gov managed';
 const MANAGED_BLOCK_END = '# END yantai-gov managed';
 const MANIFEST_PATH = '.github/gov/MANIFEST.json';
 const EXT_HOOKS_DIR = '.github/gov-ext/hooks';
-const BRANCH_RE = /^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)\/\d+-[a-z0-9-]+$/;
+const BRANCH_RE = /^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)\/[1-9]\d*-[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const CONVENTIONAL_RE = /^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(?:\([^()\r\n]+\))?!?: \S/;
 const HAN_RE = /\p{Script=Han}/u;
 const CLOSE_CMD_RE = /(?:^|[\s(,;])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:[a-z0-9_.-]+\/[a-z0-9_.-]+)?#\d+\b/i;
@@ -84,13 +84,48 @@ function isSecretPath(posixPath: string): boolean {
   if (lower === '.env' || (lower.startsWith('.env.') && lower !== '.env.example' && lower !== '.env.template')) {
     return true;
   }
-  if (lower.endsWith('.pem') || lower.endsWith('.key') || lower.endsWith('.p12') || lower.endsWith('.pfx')) {
+  if (
+    lower.endsWith('.pem') ||
+    lower.endsWith('.key') ||
+    lower.endsWith('.p12') ||
+    lower.endsWith('.pfx') ||
+    lower.endsWith('.secret')
+  ) {
     return true;
   }
   if (/^id_(?:rsa|dsa|ecdsa|ed25519)$/.test(lower)) {
     return true;
   }
   return false;
+}
+
+function isOrgDefaultsRepo(root: string): boolean {
+  const remoteUrl = runGit(['config', '--get', 'remote.origin.url'], { cwd: root, allowFail: true }).stdout.trim();
+  if (/\/\.github(?:\.git)?$/i.test(remoteUrl) || /:\.github(?:\.git)?$/i.test(remoteUrl)) {
+    return true;
+  }
+  const base = basename(root).toLowerCase();
+  return base === 'github.git' || base === '.github';
+}
+
+function isForbiddenTemplatePath(posixPath: string): boolean {
+  let normalized = posixPath.replaceAll('\\', '/');
+  while (normalized.startsWith('./') || normalized.startsWith('/')) {
+    normalized = normalized.startsWith('./') ? normalized.slice(2) : normalized.slice(1);
+  }
+  const lower = normalized.toLowerCase();
+  return (
+    lower === '.github/issue_template' ||
+    lower.startsWith('.github/issue_template/') ||
+    lower === '.github/issue_template.md' ||
+    lower === 'issue_template.md' ||
+    lower === 'docs/issue_template.md' ||
+    lower === '.github/pull_request_template.md' ||
+    lower === '.github/pull_request_template' ||
+    lower.startsWith('.github/pull_request_template/') ||
+    lower === 'pull_request_template.md' ||
+    lower === 'docs/pull_request_template.md'
+  );
 }
 
 function extractManagedBlock(text: string): string | null {
@@ -147,13 +182,20 @@ function handlePreCommit(extraArgs: string[]): void {
       return { status, path: rest.join('\t').replaceAll('\\', '/') };
     });
 
+  const orgDefaultsRepo = isOrgDefaultsRepo(root);
   for (const entry of stagedEntries) {
     if (entry.status === 'D') continue;
     if (entry.path.startsWith('staging/') && entry.path !== 'staging/README.md') {
       fail(`禁止提交 staging/ 下的临时文件：${entry.path}`);
     }
+    if (entry.path === '.config' || entry.path.startsWith('.config/') || entry.path.includes('/.config/')) {
+      fail(`禁止提交本地凭据目录 .config/ 下的文件：${entry.path}`);
+    }
     if (isSecretPath(entry.path)) {
       fail(`检测到疑似私钥或敏感凭据文件，已阻断提交：${entry.path}`);
+    }
+    if (!orgDefaultsRepo && isForbiddenTemplatePath(entry.path)) {
+      fail(`非 YantaiApp/.github 仓库禁止新增、修改或重命名至组织继承模板路径：${entry.path}`);
     }
   }
 

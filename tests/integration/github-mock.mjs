@@ -228,6 +228,16 @@ export function createStatefulGitHubMock() {
     }
     if (sub === '/vulnerability-alerts' && method === 'PUT') return new Response(null, { status: 204 });
     if (sub === '/automated-security-fixes' && method === 'PUT') return new Response(null, { status: 204 });
+    if (sub === '/private-vulnerability-reporting' && method === 'PUT') return new Response(null, { status: 204 });
+    if (sub === '/private-vulnerability-reporting' && method === 'GET') return jsonResp({ enabled: true });
+    if (sub === '/actions/permissions/workflow' && method === 'PUT') return new Response(null, { status: 204 });
+    if (sub === '/actions/permissions/workflow' && method === 'GET') {
+      return jsonResp({ default_workflow_permissions: 'read', can_approve_pull_request_reviews: false });
+    }
+    if (sub === '/actions/permissions' && method === 'GET') {
+      return jsonResp({ enabled: true, allowed_actions: 'selected', sha_pinning_required: true });
+    }
+    if (sub === '/actions/permissions' && method === 'PUT') return new Response(null, { status: 204 });
 
     // Rulesets
     if (sub === '/rulesets' && method === 'GET') return jsonResp(rulesets.get(repoName) ?? []);

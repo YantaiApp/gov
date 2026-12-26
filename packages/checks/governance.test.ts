@@ -593,6 +593,37 @@ test('受管文件保护与局部受管区块校验', async () => {
     },
   });
   assert.equal((await evaluateGovernance(badExt.ctx, badExt.io)).violations[0].code, 'invalid-ext-schema');
+
+  // 非 .github 仓库新增、修改或重命名至组织继承模板路径均阻断；删除误建文件与 .github 本仓维护放行。
+  for (const entry of [
+    { filename: '.github/ISSUE_TEMPLATE/bug.yml', status: 'added' },
+    { filename: '.github/PULL_REQUEST_TEMPLATE.md', status: 'modified' },
+    { filename: '.github/PULL_REQUEST_TEMPLATE/custom.md', previousFilename: 'docs/custom.md', status: 'renamed' },
+  ]) {
+    const blockedTpl = makeFixture({ files: [entry] });
+    const tplRes = await evaluateGovernance(blockedTpl.ctx, blockedTpl.io);
+    assert.equal(tplRes.status, 'blocked');
+    assert.equal(tplRes.violations.some((v) => v.code === 'org-template-override-forbidden'), true);
+  }
+  const writerBlockedTpl = makeFixture({
+    pr: { authorLogin: `${BRAND.appSlugs.writer}[bot]` },
+    files: [{ filename: '.github/ISSUE_TEMPLATE/task.yml', status: 'added' }],
+  });
+  assert.equal(
+    (await evaluateGovernance(writerBlockedTpl.ctx, writerBlockedTpl.io)).violations.some(
+      (v) => v.code === 'org-template-override-forbidden'
+    ),
+    true
+  );
+  const deleteTplOk = makeFixture({
+    files: [{ filename: '.github/ISSUE_TEMPLATE/legacy.yml', status: 'removed' }],
+  });
+  assert.equal((await evaluateGovernance(deleteTplOk.ctx, deleteTplOk.io)).status, 'awaiting-human');
+  const orgDefaultsOk = makeFixture({
+    repo: { name: BRAND.orgDefaultsRepo },
+    files: [{ filename: '.github/ISSUE_TEMPLATE/task.yml', status: 'modified' }],
+  });
+  assert.equal((await evaluateGovernance(orgDefaultsOk.ctx, orgDefaultsOk.io)).status, 'awaiting-human');
 });
 
 test('本地审查门禁：未提交、不通过或缺摘要时严禁推进至人工确认', async () => {

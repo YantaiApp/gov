@@ -4,8 +4,7 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BRAND } from '../packages/core/index.ts';
 import {
@@ -17,10 +16,47 @@ import {
   signReviewSubmission,
 } from '../services/security.ts';
 
-const DEFAULT_KEY_PATH = join(homedir(), '.config', 'yantai-gov', 'keys', 'review-verifier.pkcs8.pem');
 const DEFAULT_ENDPOINT = `https://cfworker-yantaiapp.ipzz.net${BRAND.routePrefix}/review-submit`;
 const DEFAULT_REVIEWER = 'subagent/review';
 const HEAD_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+export type ResolveKeyPathOptions = Readonly<{
+  cwd?: string;
+  env?: Readonly<Record<string, string | undefined>>;
+  scriptUrl?: string;
+  gitCommonDir?: () => string | null;
+}>;
+
+export function resolveDefaultKeyPath(options: ResolveKeyPathOptions = {}): string {
+  const env = options.env ?? process.env;
+  const configDir = env.YANTAI_CONFIG_DIR?.trim();
+  if (configDir) {
+    return resolve(configDir, 'review', 'verifier.pkcs8.pem');
+  }
+  const cwd = options.cwd ?? process.cwd();
+  const readCommonDir =
+    options.gitCommonDir ??
+    (() => {
+      try {
+        const out = execFileSync('git', ['rev-parse', '--git-common-dir'], {
+          cwd,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim();
+        return out || null;
+      } catch {
+        return null;
+      }
+    });
+  const commonDir = readCommonDir();
+  if (commonDir) {
+    const mainRepoRoot = dirname(resolve(cwd, commonDir));
+    const workspaceRoot = dirname(mainRepoRoot);
+    return join(workspaceRoot, '.config', 'review', 'verifier.pkcs8.pem');
+  }
+  const scriptPath = fileURLToPath(options.scriptUrl ?? import.meta.url);
+  return resolve(dirname(scriptPath), '..', '..', '.config', 'review', 'verifier.pkcs8.pem');
+}
 
 export type CliArgs = {
   repo: string;
@@ -34,13 +70,16 @@ export type CliArgs = {
   dryRun: boolean;
 };
 
-export function parseCliArgs(argv: readonly string[]): CliArgs {
+export function parseCliArgs(
+  argv: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env
+): CliArgs {
   const args: CliArgs = {
     repo: '',
     pr: 0,
     reviewPath: '',
     reviewer: DEFAULT_REVIEWER,
-    keyPath: DEFAULT_KEY_PATH,
+    keyPath: '',
     endpoint: DEFAULT_ENDPOINT,
     dryRun: false,
   };
@@ -105,6 +144,9 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       parsedEndpoint.hostname === '[::1]');
   if (parsedEndpoint.protocol !== 'https:' && !isLoopbackHttp) {
     throw new Error('--endpoint 须使用 https 协议（仅回环调试地址允许 http）');
+  }
+  if (!args.keyPath) {
+    args.keyPath = resolveDefaultKeyPath({ env });
   }
   return args;
 }

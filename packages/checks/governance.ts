@@ -13,6 +13,7 @@ import {
   MANAGED_SETTINGS_PATH,
   MANIFEST_PATH,
   evaluateRulesets,
+  isForbiddenConsumerTemplatePath,
   isManagedPath,
   isPartialManagedPath,
   parseExtAgents,
@@ -639,6 +640,16 @@ export async function evaluateGovernance(
   ]);
 
   for (const file of files) {
+    if (
+      repo.name.toLowerCase() !== BRAND.orgDefaultsRepo.toLowerCase() &&
+      file.status !== 'removed' &&
+      isForbiddenConsumerTemplatePath(file.filename)
+    ) {
+      violations.push({
+        code: 'org-template-override-forbidden',
+        message: `非 ${BRAND.orgName}/${BRAND.orgDefaultsRepo} 仓库禁止新增、修改或重命名至组织继承模板路径 ${file.filename}`,
+      });
+    }
     const touchedPaths = file.previousFilename ? [file.filename, file.previousFilename] : [file.filename];
     if (!isGovernanceRepo(repo.name)) {
       if (!writerAuthor) {

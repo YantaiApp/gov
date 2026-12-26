@@ -106,8 +106,8 @@ export type SubmitReviewResult =
 const AWAITING_APPROVAL_LABEL = BRAND.labelAwaitingApproval;
 const SYNC_CMD_RE = /^\/yantai\s+sync$/;
 const M0_PATCH_RE = /^M0\.(\d+)\b/;
-// 单轮 /yantai sync 标签写入预算：为鉴权、Ruleset 详情/更新、文件读取与回读预留安全余量，避免触及 50 次 subrequest 上限。
-const CONSUMER_SYNC_LABEL_MAX_WRITES = 8;
+// 单轮 /yantai sync 标签写入预算：为鉴权、安全/Actions 对齐、Ruleset 详情/更新、文件读取与回读预留安全余量，避免触及 50 次 subrequest 上限。
+const CONSUMER_SYNC_LABEL_MAX_WRITES = 6;
 const GOV_SYNC_LABEL_MAX_WRITES = 20;
 
 function summarizeConfigReconcile(labelRes: ReconcileLabelsResult): {
@@ -938,7 +938,11 @@ export async function runDriftAuditCron(ctx: OrchestratorContext): Promise<reado
       adminAppId: ctx.adminAppId,
       reviewerAppId: ctx.reviewerAppId,
     });
-    if (evalResult.status === 'compliant' && evalResult.hasGovChecks) continue;
+    const securityDrift = ctx.gh.auditRepoSecuritySettings
+      ? await ctx.gh.auditRepoSecuritySettings(repo.name)
+      : [];
+    const rulesetCompliant = evalResult.status === 'compliant' && evalResult.hasGovChecks;
+    if (rulesetCompliant && securityDrift.length === 0) continue;
 
     const driftItems = [...evalResult.drift];
     if (
@@ -948,8 +952,14 @@ export async function runDriftAuditCron(ctx: OrchestratorContext): Promise<reado
     ) {
       driftItems.push('gov-checks-ruleset-missing');
     }
-    const reportedStatus =
-      evalResult.status === 'compliant' && !evalResult.hasGovChecks ? 'missing' : evalResult.status;
+    for (const item of securityDrift) {
+      if (!driftItems.includes(item)) driftItems.push(item);
+    }
+    const reportedStatus = rulesetCompliant
+      ? 'security-drift'
+      : evalResult.status === 'compliant' && !evalResult.hasGovChecks
+        ? 'missing'
+        : evalResult.status;
 
     const title = `[配置漂移] ${BRAND.orgName}/${repo.name}`;
     const existing = govIssues.find((i) => i.title === title);
@@ -959,7 +969,7 @@ export async function runDriftAuditCron(ctx: OrchestratorContext): Promise<reado
         body: [
           '### 实际行为',
           '',
-          `定时巡检发现仓库 \`${BRAND.orgName}/${repo.name}\` 的规则集状态为 \`${reportedStatus}\`，漂移项：\`${driftItems.join(', ')}\`。`,
+          `定时巡检发现仓库 \`${BRAND.orgName}/${repo.name}\` 的配置状态为 \`${reportedStatus}\`，漂移项：\`${driftItems.join(', ')}\`。`,
           '',
           '### 预期行为',
           '',
