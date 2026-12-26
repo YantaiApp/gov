@@ -81,7 +81,7 @@ docs/
 
 ### 6.2 消费仓本地 `staging/` 骨架（不入仓）
 
-除受管的 `staging/README.md` 外全部忽略：按 `staging/issue-<N>/{notes,review,evidence,tmp}` 与 `staging/scratch/` 组织；严禁存放私钥、API Key 或明文 Secret；Issue 关闭并归档脱敏证据后删除对应目录。
+除受管的 `staging/README.md` 外全部忽略：按 `staging/issue-<N>/{notes,review,evidence,tmp}` 与 `staging/scratch/` 组织；约定 `staging/issue-<N>/notes/checkpoint.md` 为滚动检查点（每完成子阶段、通过 `AC-*` 或遇阻塞时立即原地更新，新会话启动交叉校准后自动接力；跨设备通过远端分支与 Issue 评论兜底）。严禁存放私钥、API Key 或明文 Secret；Issue 关闭并归档脱敏证据后删除对应目录。
 
 ### 6.3 工作区外层 `.config/` 与 `.worktrees/`（不入任何 Git 仓库）
 

@@ -51,11 +51,12 @@
 
 - 公开仓库强制使用 SHA-256 对象格式、`main` 默认分支和短期分支；短期分支命名格式为 `<type>/<issue号>-<slug>`（`<issue号>` 不补 0，`<slug>` 为小写字母数字单连字符，建议不超过 48 字符，如 `feat/42-agents-baseline`），系统保留 `main`、`chore/gov-sync-m0*` 与 `dependabot/*`。
 - Git Worktree 严禁建在仓库目录内部，统一放在工作区外层 `../.worktrees/<repo短名>/<type>-<issue号>-<slug>`（分支名 `/` 换 `-`）；独立只读审查使用 detached HEAD `../.worktrees/<repo短名>/review-pr-<pr号>`。
+- 正式提交均须使用真实身份 SSH 签名，提交信息遵循 Conventional Commits（英文类型前缀配中文摘要；`dependabot[bot]` 等白名单合法 GitHub App 豁免英文提交限制）。
 - 禁止任何 AI 工具（Claude、Copilot、Codex、Gemini、Cursor 等）出现在提交作者、提交者、`Co-authored-by` 或自动署名中；合法的 GitHub App `[bot]` 身份不受限制。
 - 每个 PR 必须恰好在正文包含一条独立主引用行（例如 `Refs #12` 或跨仓 `Refs YantaiApp/gov#12`）；仅当 PR 合并即完成全部交付与验收时才可使用 `Closes #12`。提交说明和 PR 正文其他位置禁止写关闭指令。
 - `main` 分支禁止强推和删除，强制线性历史、解决全部审核讨论、仅允许 Squash 合并且无常规绕过。
 - **PR 三阶段硬门禁**：
-  1. 前置自动化审核必须全部完成：确定性检查 `yantai/governance` 对客观规则硬阻断；仓库自有 CI 必需检查（若已配置）必须通过；`yantai/auto-review` 由本地独立只读审查通过 Ed25519 签名提交明确二值结论（`通过` / `不通过`），仅通过（零 `blocker`）才放行至人工确认，不通过或未提交一律硬阻断（`chatgpt-codex-connector` 仅作非阻塞辅助参考）。
+  1. 前置自动化审核必须全部完成：确定性检查 `yantai/governance` 完成前置规则检查（未提交审查前停留在 `awaiting-auto-review` 阶段，对客观规则硬阻断）；仓库自有 CI 必需检查（若已配置）必须通过；`yantai/auto-review` 由本地独立只读审查通过 Ed25519 签名提交明确二值结论（`通过` / `不通过`），仅通过（零 `blocker`）才放行至人工确认，不通过或未提交一律硬阻断（`chatgpt-codex-connector` 仅作非阻塞辅助参考）。
   2. 前置审核完成后打标 `awaiting-approval`，并在 `yantai/governance` 检查页提供原生操作按钮（`批准并合并` 或 `批准暂不关单`）；命令行或手机端备用时支持在 PR 评论上方填写自然中文备注、末行附带 12 位短摘要指令 `/yantai approve <12位短摘要>`（`Refs`）或 `/yantai approve-close <12位短摘要>`（`Closes`，兼容完整 64 位），撤销使用 `/yantai revoke`（写入永久账本，删除评论无法恢复旧授权）。
   3. 二次回读（TOCTOU）校验通过且 D1 熔断开关允许后，由 `yantai-merger` 执行绑定 head SHA 的自动 Squash 合并并删除源分支，再由 `yantai-admin` 显式关闭本仓 `Closes #N` 关联单与开放的 `M0.x` 补丁里程碑。
 - 未经所有者在当前对话中针对具体仓库和 PR 编号给出一次性明确授权，严禁 AI 代理代发审批评论或执行合并；严禁使用 `--admin`、`--auto` 以及任何常驻或间接授权。

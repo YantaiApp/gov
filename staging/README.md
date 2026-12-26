@@ -9,11 +9,19 @@ staging/
 ├── README.md                    # 唯一入仓文件
 ├── issue-<N>/                   # 按关联 Issue 编号隔离（不补 0，如 issue-42/）
 │   ├── notes/                   # 调研笔记、设计草稿、Sub-Agent 交接记录
+│   │   └── checkpoint.md        # 滚动检查点（不入仓，每阶段/AC/阻塞立即原地更新）
 │   ├── review/                  # 本地独立审查 JSON 与 diff 摘要（如 pr-44-review.json）
 │   ├── evidence/                # 原始测试日志、截图、脱敏前验证输出
 │   └── tmp/                     # 临时演练配置（如 wrangler-drift-drill.toml）、一次性脚本
 └── scratch/                     # 跨 Issue 或建单前的临时调研与草稿
 ```
+
+## 滚动检查点与中断接力（`checkpoint.md`）
+
+- **写入时机**：不等会话结束，每完成一个子阶段、通过一条 `AC-*` 或遭遇失败止损时立即原地更新 `staging/issue-<N>/notes/checkpoint.md`。
+- **必需内容**：关联 Issue、分支名、Worktree 路径与最新提交 SHA；逐条 `AC-*` 状态（`已完成 / 进行中 / 未开始 / 阻塞`）及验证证据；已排除的失败尝试与未决假设；下一步最小可执行动作。
+- **同机恢复与核验**：新会话启动发现未清理的 `checkpoint.md` 时，必须先结合 `git status`、`git diff --stat` 及远端 Issue/PR 状态交叉校准（以实际代码和实测结果为准）；工作区干净且下一步明确时简报后继续，存在半截脏改动时先经用户确认。
+- **跨设备兜底**：`staging/` 仅留本机不入仓；关键阶段节点或切换设备前，同步推送短期分支并在 GitHub 关联 Issue 留一条简短进展评论。
 
 ## 生命周期与安全红线
 

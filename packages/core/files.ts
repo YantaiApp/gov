@@ -149,6 +149,7 @@ function agentsMarkdown(repo: string): string {
 
 - **开发理念**：全流程由 Issue 驱动，推进前先规划里程碑并完成独立复核；主会话仅负责调度与汇报，实质性工作派发 Sub-Agent 隔离执行与审核；全程以事实为依据、使用自然简明的中文，遵循 Andrej Karpathy 五条工程原则；正式合并须先通过远端前置自动化与本地独立审查（Ed25519 签名提交），再经人工确认后受控自动 Squash 合并。
 - **启动自检**：先读取本文件、[PROJECT.md](PROJECT.md)、[.github/gov/GOVERNANCE.md](.github/gov/GOVERNANCE.md)、[.github/gov/AGENTS-POLICY.md](.github/gov/AGENTS-POLICY.md) 与 [${EXT_AGENTS_PATH}](${EXT_AGENTS_PATH})，并执行 \`git fetch --prune origin\` 检查分支与工作区状态；自动只读检测本机环境（Git 版本不低于 2.40 且仓库为 SHA-256、Git 身份与 SSH 提交签名、Node.js 不低于 24.0.0、\`core.hooksPath\` 是否指向 \`${BRAND.hooksPath}\`、\`gh\` 登录状态；若存在 \`.github/gov/hooks/doctor.ts\` 则直接运行），发现缺项时先列出建议步骤，**经用户明确确认后再代为配置**（严禁读取或输出任何私钥内容）。
+- **中断恢复自检**：若当前处于特性分支/Worktree 或检测到未清理的 \`staging/issue-<N>/notes/checkpoint.md\`，自动读取该检查点、执行 \`git status\` 与 \`git diff --stat\` 并拉取对应 Issue/PR 最新状态，以实际代码和实测结果校准检查点；工作区干净且下一步清晰时，向用户简报已完成与未完成清单后按原计划续跑；若存在半截脏改动，先列出改动摘要并经用户确认后再继续。
 
 ## 治理内容来源索引
 
@@ -184,14 +185,14 @@ function agentsMarkdown(repo: string): string {
 
 ## 主会话调度与全任务 Sub-Agent 化
 
-- **主会话仅允许执行 4 项动作**：（1）读取入口文件、\`PROJECT.md\`、\`${BRAND.managedDir}/\` 与 \`${EXT_AGENTS_PATH}\`；（2）拆解任务并派发给独立 Sub-Agent；（3）汇总各 Sub-Agent 的已验证事实、未验证项与风险并向用户汇报；（4）在业务取舍、里程碑拍板、环境配置确认或 PR 人工批准时与用户交互。
+- **主会话仅允许执行 4 项动作**：（1）读取入口文件、\`PROJECT.md\`、\`${BRAND.managedDir}/\` 与 \`${EXT_AGENTS_PATH}\`；（2）拆解任务并派发给独立 Sub-Agent；（3）汇总各 Sub-Agent 的已验证事实、未验证项、合理推测与失败阻塞项并向用户汇报；（4）在业务取舍、里程碑拍板、环境配置确认或 PR 人工批准时与用户交互。
 - **显式禁止清单**：严禁主会话直接修改业务代码或文档、严禁主会话直接开展大范围代码库或外部调研、严禁主会话亲自执行代码审查或 Issue 复核。执行者与复核/审核者必须隔离为不同 Sub-Agent。
 - **任务域与默认路由**：涵盖 \`governance\`（Issue 与里程碑）、\`docs\`（文档与链接）、\`code\`（代码与测试）、\`review\`（独立审查，PR 正式审查须派发全新、独立、只读的 \`review\` Sub-Agent）、\`research\`（调研与盘点）；优先读取 \`${EXT_AGENTS_PATH}\`，未定义项统一回退为 \`${BRAND.defaultSubAgent}\`。
 
 ## 消费仓目录、\`docs/\`、\`staging/\` 与编号规范
 
 - **\`docs/\` 推荐标准骨架（按需创建，不建空壳）**：顶层核心文档使用全大写英文名（\`REQUIREMENTS.md\`、\`ARCHITECTURE.md\`、\`DECISIONS.md\`、\`TESTS.md\` 或 \`REVERSE-TESTS.md\`、\`OPERATIONS.md\`），多篇拆分使用子目录加编号前缀（\`adr/ADR-<N>-<slug>.md\`、\`poc/POC-<N>-<slug>.md\`、\`rfc/RFC-<N>-<slug>.md\`、\`incidents/INC-<N>-<slug>.md\`）；多语言镜像预留 BCP 47 子目录 \`docs/en/\`（根入口使用 \`*.en.md\`）。业务专题目录可按需自由扩展并在 \`PROJECT.md\` 中登记，严禁与语言代码目录冲突。
-- **本地非入仓目录 \`staging/\`**：除受管的 \`staging/README.md\` 外全部忽略，按 \`staging/issue-<N>/{notes,review,evidence,tmp}\` 与 \`staging/scratch/\` 组织过程产物；严禁存放私钥、令牌或明文 Secret；Issue 关闭并归档脱敏证据后删除对应目录。
+- **本地非入仓目录 \`staging/\` 与滚动检查点**：除受管的 \`staging/README.md\` 外全部忽略，按 \`staging/issue-<N>/{notes,review,evidence,tmp}\` 与 \`staging/scratch/\` 组织过程产物；严禁存放私钥、令牌或明文 Secret；Issue 关闭并归档脱敏证据后删除对应目录。约定固定路径 \`staging/issue-<N>/notes/checkpoint.md\` 为滚动检查点，每完成一个子阶段、通过一条 \`AC-*\` 或遇阻塞止损时立即原地更新（记录关联 Issue、分支、Worktree、最新 SHA、逐条 \`AC-*\` 状态与验证证据、失败尝试与排除项、下一步最小动作）；关键节点或跨设备切换前同步推送分支并在 GitHub Issue 留简短进展评论，实现同机靠 \`checkpoint.md\`、跨机靠远端分支与 Issue 评论接力。
 - **其他受控与工具目录**：自有 CI 放 \`.github/workflows/\`（外部 Action 锁定 40 位提交 SHA、最小权限）；工具专属规则放 \`.claude/rules/\` 或 \`.agents/rules/\`；**禁止**在本仓自建 \`.github/ISSUE_TEMPLATE/\` 与 \`.github/PULL_REQUEST_TEMPLATE.md\`。
 - **统一编号体系（严格不补 0）**：格式为 \`<PREFIX>-<N>\`（如 \`AC-1\`、\`ADR-10\`），单调递增、永久不复用；不与 GitHub 原生 \`#<N>\` 或里程碑 \`M<N>\` / \`M0.<x>\` 重复。推荐 12 类前缀：需求与规格（\`REQ\`、\`NFR\`、\`US\`）、设计与探索（\`ADR\`、\`POC\`、\`RFC\`）、验证与风险（\`AC\` 为 Issue 内局部编号，跨单写 \`#12/AC-1\`；\`TC\`、\`RT\`、\`RISK\`）、演练与运维（\`DRILL\`、\`INC\`）。消费仓业务前缀须在 \`PROJECT.md\` 登记且不与上述 12 类冲突。
 
@@ -200,7 +201,7 @@ function agentsMarkdown(repo: string): string {
 1. **规划与建单**：盘点里程碑 -> 按组织继承的五类原生 Type（\`Task\`、\`Bug\`、\`Feature\`、\`Design\`、\`Spike\`）起草 Issue，明确可验证的 \`AC-*\` 验收条件（多 PR/模块拆分原生 Sub-issue 并配 \`blocked_by\`）-> 派发独立 Sub-Agent 复核后发布（状态流转：\`Backlog\` -> \`Todo\` -> \`In progress\` -> \`In review\` -> \`Done\` / \`Not planned\` / \`Duplicate\`）。Comment 仅记录复核、进展、阻塞、脱敏证据、交接与关单说明。
 2. **同步并建分支/Worktree**：执行 \`git fetch --prune origin\`，干净的 \`main\` 先 \`git pull --ff-only origin main\`，有未提交改动须先汇报确认严禁擅自丢弃；从最新 \`main\` 切短期分支，格式为 \`<type>/<issue号>-<slug>\`（\`<issue号>\` 不补 0，\`<slug>\` 为小写字母数字单连字符），并行开发统一使用工作区外层 \`../.worktrees/<repo短名>/<type>-<issue号>-<slug>\`（审查使用只读 detached HEAD \`review-pr-<pr号>\`）。
 3. **规范提交**：使用 SHA-256、强制 SSH 签名与 Conventional Commits 英文类型配中文摘要（白名单合法 GitHub App 豁免英文提交）；严禁任何 AI 工具出现在作者、提交者、\`Co-authored-by\` 或自动署名中（合法 GitHub App \`[bot]\` 不受限制）；严禁在提交说明中写 \`Closes/Fixes/Resolves #N\`。
-4. **开 PR 与门禁审查**：PR 正文恰好包含一条独立主引用行（中间交付用 \`Refs #N\`，仅合并即完成全部验收时才用 \`Closes #N\`）；待 \`${BRAND.checkGovernance}\` 与本仓自有 CI（若有）通过后，派发**全新、独立、只读**的 \`review\` Sub-Agent 完成审查并经 \`scripts/submit-review.ts\`（Ed25519 私钥签名）提交 \`${BRAND.checkAutoReview}\` 明确二值结论。
+4. **开 PR 与门禁审查**：PR 正文恰好包含一条独立主引用行（中间交付用 \`Refs #N\`，仅合并即完成全部验收时才用 \`Closes #N\`）；待前置规则检查完成（\`${BRAND.checkGovernance}\` 进入 \`awaiting-auto-review\` 阶段）且本仓自有 CI（若有）通过后，派发**全新、独立、只读**的 \`review\` Sub-Agent 完成审查并经 \`scripts/submit-review.ts\`（Ed25519 私钥签名）提交 \`${BRAND.checkAutoReview}\` 明确二值结论。
 5. **人工确认、合并与清理**：PR 挂上 \`${BRAND.labelAwaitingApproval}\` 后，由活跃组织管理员点击 \`${BRAND.checkGovernance}\` 检查页原生操作按钮或评论备用指令 \`${BRAND.commandPrefix} approve(-close) <12位短摘要>\` 确认 -> \`${BRAND.appSlugs.merger}\` 自动 Squash 合并并删分支 -> \`${BRAND.appSlugs.admin}\` 显式关单 -> 清理本地 Worktree 与 \`staging/issue-<N>/\`。
 - **红线**：同一验收条件连续两轮失败后停止重复修改并换由独立 Sub-Agent 复现定位根因；严禁向任何仓库提交明文私钥或 Secret；未经所有者在当前对话中针对具体仓库与 PR 编号给出一次性明确授权，严禁代发审批评论或执行合并，严禁使用 \`--admin\` 或 \`--auto\`。
 `;
@@ -254,14 +255,14 @@ function governanceGuideMarkdown(repo: string): string {
 ## 目录骨架、分支与 Worktree 规范
 
 - **\`docs/\` 推荐骨架（按需创建，不建空壳）**：顶层 \`REQUIREMENTS.md\`、\`ARCHITECTURE.md\`、\`DECISIONS.md\`、\`TESTS.md\` / \`REVERSE-TESTS.md\`、\`OPERATIONS.md\`；多篇子目录 \`adr/ADR-<N>-<slug>.md\`、\`poc/POC-<N>-<slug>.md\`、\`rfc/RFC-<N>-<slug>.md\`、\`incidents/INC-<N>-<slug>.md\`；多语言镜像预留 \`docs/en/\`（根入口使用 \`*.en.md\`）。业务专题目录可自由扩展并在 \`PROJECT.md\` 登记。
-- **本地非入仓目录 \`staging/\`**：结构与清理要求见受管文件 \`staging/README.md\`（\`staging/issue-<N>/{notes,review,evidence,tmp}\` 与 \`staging/scratch/\`），严禁存放私钥或明文 Secret。
+- **本地非入仓目录 \`staging/\`**：结构与清理要求见受管文件 \`staging/README.md\`（\`staging/issue-<N>/{notes,review,evidence,tmp}\` 与 \`staging/scratch/\`），严禁存放私钥或明文 Secret；使用 \`staging/issue-<N>/notes/checkpoint.md\` 滚动记录任务进度（每完成子阶段、通过 \`AC-*\` 或遇阻塞时立即原地更新），关键节点与跨机切换前同步推送分支并在关联 Issue 留简短进展评论，实现同机/跨机抗中断接力。
 - **本地凭据目录**：工作区外层 \`../.config/\`（\`review/verifier.pkcs8.pem\` 等），不入任何 Git 仓库且排除云同步。
 - **短期分支命名**：\`<type>/<issue号>-<slug>\`（\`<issue号>\` 不补 0，\`<slug>\` 为小写字母数字单连字符，如 \`feat/12-add-parser\`）；系统保留 \`main\`、\`chore/gov-sync-m0*\` 与 \`dependabot/*\`。
 - **Git Worktree 命名**：严禁在仓内建 worktree，统一放 \`../.worktrees/<repo短名>/<type>-<issue号>-<slug>\`；独立只读审查使用 detached HEAD \`../.worktrees/<repo短名>/review-pr-<pr号>\`。
 
 ## PR 三阶段硬门禁
 
-1. 前置审核必须全部完成：\`${BRAND.checkGovernance}\` 对客观规则硬阻断；仓库自有 CI（若有）须通过；\`${BRAND.checkAutoReview}\` 由本地独立只读审查通过 Ed25519 签名提交明确二值结论（\`通过\` / \`不通过\`），仅通过放行至人工确认，不通过硬阻断（ChatGPT Bot 仅作非阻塞辅助参考）。
+1. 前置审核必须全部完成：\`${BRAND.checkGovernance}\` 完成前置规则检查（未提交审查前停留在 \`awaiting-auto-review\` 阶段）；仓库自有 CI（若有）须通过；\`${BRAND.checkAutoReview}\` 由本地独立只读审查通过 Ed25519 签名提交明确二值结论（\`通过\` / \`不通过\`），仅通过放行至人工确认，不通过硬阻断（ChatGPT Bot 仅作非阻塞辅助参考）。
 2. 前置审核完成后自动打标 \`${BRAND.labelAwaitingApproval}\`，\`${BRAND.checkGovernance}\` 检查页会提供原生操作按钮（\`批准并合并\` 或 \`批准暂不关单\`），网页端直接点击即可；命令行或手机端也支持在 PR 评论中填写中文审批意见并在末行附带 12 位短摘要备用指令（兼容完整 64 位）：
    - 中间 PR（\`Refs #N\`）：\`${BRAND.commandPrefix} approve <12位短摘要>\`
    - 最终交付 PR（\`Closes #N\`）：\`${BRAND.commandPrefix} approve-close <12位短摘要>\`
@@ -324,11 +325,19 @@ staging/
 ├── README.md                    # 唯一入仓文件（受管）
 ├── issue-<N>/                   # 按关联 Issue 编号隔离（不补 0，如 issue-12/）
 │   ├── notes/                   # 调研笔记、设计草稿、Sub-Agent 交接记录
+│   │   └── checkpoint.md        # 滚动检查点（不入仓，每阶段/AC/阻塞立即原地更新）
 │   ├── review/                  # 本地独立审查 JSON 与 diff 摘要（如 pr-15-review.json）
 │   ├── evidence/                # 原始测试日志、截图、脱敏前验证输出
 │   └── tmp/                     # 临时演练配置、一次性脚本
 └── scratch/                     # 跨 Issue 或建单前的临时调研与草稿
 \`\`\`
+
+## 滚动检查点与中断接力（\`checkpoint.md\`）
+
+- **写入时机**：不等会话结束，每完成一个子阶段、通过一条 \`AC-*\` 或遭遇失败止损时立即原地更新 \`staging/issue-<N>/notes/checkpoint.md\`。
+- **必需内容**：关联 Issue、分支名、Worktree 路径与最新提交 SHA；逐条 \`AC-*\` 状态（\`已完成 / 进行中 / 未开始 / 阻塞\`）及验证证据；已排除的失败尝试与未决假设；下一步最小可执行动作。
+- **同机恢复与核验**：新会话启动发现未清理的 \`checkpoint.md\` 时，必须先结合 \`git status\`、\`git diff --stat\` 及远端 Issue/PR 状态交叉校准（以实际代码和实测结果为准）；工作区干净且下一步明确时简报后继续，存在半截脏改动时先经用户确认。
+- **跨设备兜底**：\`staging/\` 仅留本机不入仓；关键阶段节点或切换设备前，同步推送短期分支并在 GitHub 关联 Issue 留一条简短进展评论。
 
 ## 生命周期与安全红线
 

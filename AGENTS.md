@@ -6,6 +6,7 @@
 
 - **开发理念**：全流程由 Issue 驱动，推进前先规划里程碑并完成独立复核；主会话仅负责调度与汇报，实质性工作派发 Sub-Agent 隔离执行与审核；全程以事实为依据、使用自然简明的中文，遵循 Andrej Karpathy 五条工程原则；正式合并须先通过远端前置自动化与本地独立审查（Ed25519 签名提交），再经人工确认后受控自动 Squash 合并。
 - **启动自检**：先读取本文件与 [PROJECT.md](PROJECT.md)（按需查阅 `docs/`），执行 `git fetch --prune origin` 检查本地分支与工作区状态；自动只读检测本机治理环境（Git 版本不低于 2.40 且本仓为 SHA-256、Git 身份与 SSH 提交签名配置及 Windows 下的 `gpg.ssh.program`、Node.js 不低于 24.0.0、本仓 `core.hooksPath` 是否指向 `packages/hooks/scripts`、`gh` 登录状态，可直接运行 `node packages/hooks/scripts/doctor.ts`），发现缺失时先列出缺失项和建议操作步骤，**经用户明确确认后再代为执行本地配置**（严禁读取或输出任何私钥内容）；确认当前里程碑、已复核 Issue 与前置依赖后，再按角色分工派发 Sub-Agent。
+- **中断恢复自检**：若当前处于特性分支/Worktree 或检测到未清理的 `staging/issue-<N>/notes/checkpoint.md`，自动读取该检查点、执行 `git status` 与 `git diff --stat` 并拉取对应 Issue/PR 最新状态，以实际代码和实测结果校准检查点；工作区干净且下一步清晰时，向用户简报已完成与未完成清单后按原计划续跑；若存在半截脏改动，先列出改动摘要并经用户确认后再继续。
 
 ## 治理内容来源索引
 
@@ -45,7 +46,7 @@
 ## 目录、`staging/` 与统一编号规范
 
 - **`docs/` 目录规范**：本仓顶层核心文档使用全大写英文名（`REQUIREMENTS.md`、`GOVERNANCE.md`、`AI.md`、`FILE-SKELETON.md`、`DECISIONS.md`、`REVERSE-TESTS.md`、`OPERATIONS.md`），多语言镜像预留 `docs/en/`；消费仓推荐按需创建同名核心文档及 `adr/ADR-<N>-<slug>.md`、`poc/POC-<N>-<slug>.md`、`rfc/RFC-<N>-<slug>.md`、`incidents/INC-<N>-<slug>.md` 子目录。
-- **本地非入仓目录**：过程产物放 `staging/issue-<N>/{notes,review,evidence,tmp}` 或 `staging/scratch/`（详见 [staging/README.md](staging/README.md)）；本机私钥与 Secret 仅存工作区外层 `../.config/`（`0700`/`0600` 并设置 Dropbox 忽略），严禁读取、打印或入仓。
+- **本地非入仓目录**：过程产物放 `staging/issue-<N>/{notes,review,evidence,tmp}` 或 `staging/scratch/`（详见 [staging/README.md](staging/README.md)），并以 `staging/issue-<N>/notes/checkpoint.md` 滚动记录检查点（每完成子阶段、通过 `AC-*` 或遇阻塞时立即原地更新；关键节点同步推送分支并在关联 Issue 留简短进展评论作跨机兜底）；本机私钥与 Secret 仅存工作区外层 `../.config/`（`0700`/`0600` 并设置 Dropbox 忽略），严禁读取、打印或入仓。
 - **统一编号体系（严格不补 0）**：采用 `<PREFIX>-<N>`（单调递增、永久不复用，不与 `#<N>` 和 `M<N>` 重复），推荐 12 类前缀：需求与规格（`REQ`、`NFR`、`US`）、设计与探索（`ADR`、`POC`、`RFC`）、验证与风险（`AC` 为 Issue 内局部编号，跨单写 `#12/AC-1`；`TC`、`RT`、`RISK`）、演练与运维（`DRILL`、`INC`）。本仓既有的 `R-01` 至 `R-13` 反向测试编号保持不变，消费仓与新增反向测试统一使用 `RT-1` 体系。
 
 ## 端到端 Issue-Driven 开发流程与分支/Worktree 规范
@@ -53,6 +54,6 @@
 1. **规划与建单**：盘点里程碑 -> 按五类原生 Type（`Task`、`Bug`、`Feature`、`Design`、`Spike`）起草 Issue，明确可验证的 `AC-*` 验收条件（多 PR/模块拆分原生 Sub-issue 并配 `blocked_by`）-> 派发独立 Sub-Agent 复核后发布（状态流转：`Backlog` -> `Todo` -> `In progress` -> `In review` -> `Done` / `Not planned` / `Duplicate`）。Comment 仅记录复核、进展、阻塞、脱敏证据、交接与关单说明。
 2. **同步并建分支/Worktree**：执行 `git fetch --prune origin`，干净的 `main` 先 `git pull --ff-only origin main`，存在未提交改动时先向人汇报确认严禁擅自丢弃；从最新 `main` 切短期分支，格式为 `<type>/<issue号>-<slug>`（`<issue号>` 不补 0，`<slug>` 为小写字母数字单连字符），并行开发统一放在 `../.worktrees/gov/<type>-<issue号>-<slug>`（只读审查用 detached HEAD `../.worktrees/gov/review-pr-<pr号>`）。
 3. **规范提交**：使用 SHA-256、强制 SSH 签名与 Conventional Commits 英文类型配中文摘要（白名单合法 GitHub App 豁免英文提交）；严禁任何 AI 工具出现在作者、提交者、`Co-authored-by` 或自动署名中（合法 GitHub App `[bot]` 不受限制）；严禁在提交说明中写 `Closes/Fixes/Resolves #N`。
-4. **开 PR 与门禁审查**：PR 正文恰好包含一条独立主引用行（中间交付用 `Refs #N`，仅合并即完成全部验收时才用 `Closes #N`）；待 `yantai/governance` 与 CI 通过后，派发**全新、独立、只读**的 `review` Sub-Agent 审查并经 `scripts/submit-review.ts`（Ed25519 私钥签名）提交 `yantai/auto-review` 明确二值结论。
+4. **开 PR 与门禁审查**：PR 正文恰好包含一条独立主引用行（中间交付用 `Refs #N`，仅合并即完成全部验收时才用 `Closes #N`）；待前置规则检查完成（`yantai/governance` 进入 `awaiting-auto-review` 阶段）且 CI 通过后，派发**全新、独立、只读**的 `review` Sub-Agent 审查并经 `scripts/submit-review.ts`（Ed25519 私钥签名）提交 `yantai/auto-review` 明确二值结论。
 5. **人工确认、合并与清理**：待 PR 挂上 `awaiting-approval` 后，由活跃组织管理员点击 `yantai/governance` 检查页原生按钮或评论 `/yantai approve(-close) <12位短摘要>` 确认 -> `yantai-merger` 自动 Squash 合并并删分支 -> `yantai-admin` 显式关单 -> 清理本地 Worktree 与 `staging/issue-<N>/`。
 - **红线**：同一验收条件连续两轮失败后停止重复修改并由独立 Sub-Agent 复现定位根因；禁止放宽检查掩盖失败；未经所有者在当前对话中针对具体仓库与 PR 编号给出一次性明确授权，严禁代发审批评论或执行合并，严禁使用 `--admin` 或 `--auto`。

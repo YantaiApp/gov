@@ -66,11 +66,19 @@ test('受管文件包含完整三端自动引入入口且 MANIFEST.json 不包�
   assert.ok(files['AGENTS.md'].includes('staging/README.md'));
   assert.ok(files['AGENTS.md'].includes('端到端 Issue-Driven 开发流程'));
   assert.ok(files['AGENTS.md'].includes('客观据实、不迎合不臆断'));
+  assert.ok(files['AGENTS.md'].includes('checkpoint.md'));
+  assert.ok(files['AGENTS.md'].includes('awaiting-auto-review'));
+  assert.ok(files['AGENTS.md'].includes('合理推测与失败阻塞项'));
+  assert.ok(files[STAGING_README_PATH].includes('checkpoint.md'));
+  assert.ok(files[STAGING_README_PATH].includes('跨设备兜底'));
   for (const prefix of ['REQ', 'NFR', 'US', 'ADR', 'POC', 'RFC', 'AC', 'TC', 'RT', 'RISK', 'DRILL', 'INC']) {
     assert.ok(files['AGENTS.md'].includes(`\`${prefix}\``), `AGENTS.md 缺少编号前缀 ${prefix}`);
   }
   assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('严格不补 0'));
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('awaiting-auto-review'));
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('checkpoint.md'));
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('显式禁止清单'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('合理推测与失败阻塞项'));
 });
 
 test('mergeManagedFile 拒绝篡改受管文件并保留局部受管块外的自定义配置', () => {
@@ -116,6 +124,19 @@ test('mergeManagedFile 拒绝篡改受管文件并保留局部受管块外的自
   assert.ok(gitignoreMerged.content.includes('dist/\nnode_modules/'));
   assert.ok(gitignoreMerged.content.includes(BRAND.managedBlockStart));
   assert.ok(gitignoreMerged.content.includes(BRAND.managedBlockEnd));
+
+  // 验证旧版 .gitignore 受管块（仅含 /staging/* 与 !/staging/README.md）可原地升级并保留区块外自定义项。
+  const legacyGitignore = `dist/\n${BRAND.managedBlockStart}\n/staging/*\n!/staging/README.md\n${BRAND.managedBlockEnd}\nbuild/\n`;
+  const upgradedGitignore = mergeManagedFile(
+    MANAGED_GITIGNORE_PATH,
+    legacyGitignore,
+    partials[MANAGED_GITIGNORE_PATH],
+    'yantai-core'
+  );
+  assert.equal(upgradedGitignore.action, 'update');
+  assert.ok(upgradedGitignore.content.includes('dist/\n'));
+  assert.ok(upgradedGitignore.content.includes('\nbuild/\n'));
+  assert.ok(upgradedGitignore.content.includes('/.config/\n/.worktrees/\n/staging/*\n!/staging/README.md'));
 
   const brokenBlock = `${BRAND.managedBlockStart}\n/staging/*\n`;
   assert.equal(
