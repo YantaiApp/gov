@@ -1,4 +1,6 @@
 # BEGIN yantai-gov managed
+/.config/
+/.worktrees/
 /staging/*
 !/staging/README.md
 # END yantai-gov managed

@@ -28,7 +28,7 @@
 
 1. 已在 GitHub 组织 `YantaiApp`（数字 ID `373424930`）中创建四个私有 App，按 [REQUIREMENTS.md](REQUIREMENTS.md) 第 2.2 节授予最小权限；仅 `yantai-admin` 开启 Webhook（指向 `https://cfworker-yantaiapp.ipzz.net/gov/governance/github`，`application/json`，开启 SSL 验证与密钥验签）。
 2. 已在 Cloudflare 创建主队列 `yantai-governance-events`、死信队列 `yantai-governance-dlq` 与 D1 数据库 `yantai-governance` 并执行 `services/schema.sql`。
-3. 四个 App 的 PKCS#8 私钥及 Webhook/队列秘密仅通过 `wrangler secret put` 写入 Cloudflare Workers Secrets（`ADMIN_KEY`、`WRITER_KEY`、`REVIEWER_KEY`、`MERGER_KEY`、`WEBHOOK_SECRET`、`QUEUE_SECRET`），`services/wrangler.toml` 仅保存非密 `REVIEW_VERIFIER_PUBLIC_KEY`（对应私钥仅存本机 `~/.config/yantai-gov/keys/review-verifier.pkcs8.pem`，权限 `0600`），严禁将私钥写入仓库或日志。
+3. 四个 App 的 PKCS#8 私钥及 Webhook/队列秘密仅通过 `wrangler secret put` 写入 Cloudflare Workers Secrets（`ADMIN_KEY`、`WRITER_KEY`、`REVIEWER_KEY`、`MERGER_KEY`、`WEBHOOK_SECRET`、`QUEUE_SECRET`），`services/wrangler.toml` 仅保存非密 `REVIEW_VERIFIER_PUBLIC_KEY`（对应私钥及本地凭据统一存工作区外层 `<workspace>/.config/`，目录 `0700`、敏感文件 `0600`，并设置 Dropbox 忽略属性排除云同步；审查私钥路径为 `<workspace>/.config/review/verifier.pkcs8.pem`，App 私钥为 `github-apps/yantai-*.pkcs8.pem`，对称密钥为 `secrets/{webhook,queue}.secret`），严禁将私钥写入仓库、日志或上传云端。
 4. 已在 `ipzz.net` Zone 配置橙云占位 DNS（`AAAA cfworker-yantaiapp -> 100::`）与 Dashboard 托管的 Workers Route，不在 `wrangler.toml` 中托管路由。
 5. **双治理仓必需检查 Ruleset 已激活（无绕过主体）**：
    - `YantaiApp/gov`：`Yantai governance required checks`（Ruleset ID `30509787`，`enforcement: active`，`bypass_actors: []`，`refs/heads/main`，严格状态检查，绑定 `yantai/governance` -> `6390628` 与 `yantai/auto-review` -> `6390669`）。
@@ -53,7 +53,7 @@ npm run review:submit -- --repo <仓库名> --pr <PR编号> --review <审查JSON
 
 脚本会校验私钥文件为普通文件、权限 `0600`、非符号链接且属主为当前用户，执行本地 Schema 预检，自动获取 PR 最新 `headSha`，生成随机 `nonce` 与短有效期（默认 30 分钟）并完成 Ed25519 签名后 POST 至 `https://cfworker-yantaiapp.ipzz.net/gov/governance/review-submit`。Worker 验签并联动刷新 `yantai/governance` 后，仅「通过」结论会打标 `awaiting-approval` 并提供原生批准按钮。
 
-注：本地如无 `review-verifier.pkcs8.pem`（例如换新设备），须重新生成一对 Ed25519 密钥并同步更新 `services/wrangler.toml` 的 `REVIEW_VERIFIER_PUBLIC_KEY` 后重新部署 Worker。
+注：本地如无 `<workspace>/.config/review/verifier.pkcs8.pem`（例如换新设备），须重新生成一对 Ed25519 密钥并同步更新 `services/wrangler.toml` 的 `REVIEW_VERIFIER_PUBLIC_KEY` 后重新部署 Worker。
 
 ## 4. 多设备本地初始化（Windows / macOS / Linux）
 

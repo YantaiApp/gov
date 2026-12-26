@@ -50,6 +50,7 @@ export {
   partialManagedFiles,
   seedFiles,
   sha256Hex,
+  STAGING_README_PATH,
   type ManagedManifest,
   type ManifestFileEntry,
   type MergeAction,

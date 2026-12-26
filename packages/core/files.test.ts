@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   BRAND,
+  isManagedPath,
   MANAGED_GITATTRIBUTES_PATH,
+  MANAGED_GITIGNORE_BLOCK,
   MANAGED_GITIGNORE_PATH,
   MANAGED_SETTINGS_PATH,
   MANIFEST_PATH,
@@ -13,6 +15,7 @@ import {
   partialManagedFiles,
   seedFiles,
   sha256Hex,
+  STAGING_README_PATH,
   type ManagedManifest,
 } from './index.ts';
 
@@ -50,6 +53,24 @@ test('受管文件包含完整三端自动引入入口且 MANIFEST.json 不包�
   }
   assert.ok(files['AGENTS.md'].includes('核心开发理念与启动自检'));
   assert.ok(files['AGENTS.md'].includes('Karpathy'));
+  assert.equal(Object.hasOwn(files, STAGING_README_PATH), true);
+  assert.equal(isManagedPath(STAGING_README_PATH), true);
+  assert.equal(manifest.files[STAGING_README_PATH]?.mode, 'full');
+  assert.ok(MANAGED_GITIGNORE_BLOCK.includes('/.config/'));
+  assert.ok(MANAGED_GITIGNORE_BLOCK.includes('/.worktrees/'));
+  assert.ok(MANAGED_GITIGNORE_BLOCK.includes('/staging/*'));
+  assert.ok(MANAGED_GITIGNORE_BLOCK.includes('!/staging/README.md'));
+  assert.ok(files['AGENTS.md'].includes('治理内容来源索引'));
+  assert.ok(files['AGENTS.md'].includes('显式禁止清单'));
+  assert.ok(files['AGENTS.md'].includes('docs/'));
+  assert.ok(files['AGENTS.md'].includes('staging/README.md'));
+  assert.ok(files['AGENTS.md'].includes('端到端 Issue-Driven 开发流程'));
+  assert.ok(files['AGENTS.md'].includes('客观据实、不迎合不臆断'));
+  for (const prefix of ['REQ', 'NFR', 'US', 'ADR', 'POC', 'RFC', 'AC', 'TC', 'RT', 'RISK', 'DRILL', 'INC']) {
+    assert.ok(files['AGENTS.md'].includes(`\`${prefix}\``), `AGENTS.md 缺少编号前缀 ${prefix}`);
+  }
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('严格不补 0'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('显式禁止清单'));
 });
 
 test('mergeManagedFile 拒绝篡改受管文件并保留局部受管块外的自定义配置', () => {
