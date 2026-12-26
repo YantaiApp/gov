@@ -35,7 +35,6 @@ import { createGovernanceWorker } from '../../services/index.ts';
 import { runConsumerPatchSync, runDriftAuditCron, runEmptyRepoOnboarding } from '../../services/orchestrator.ts';
 import {
   SECURITY_HEADERS,
-  computeHmacSha256Hex,
   signQueueEnvelope,
   signReviewSubmission,
 } from '../../services/security.ts';
@@ -1005,7 +1004,8 @@ test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且�
   assert.deepEqual(m0Issue.labels.map((l) => l.name), expectedM0.issue.labels);
   assert.equal(m0Issue.body, expectedM0.issue.body);
   assert.equal(m0Issue.body.includes('BEGIN PRIVATE KEY'), false);
-  assert.equal(m0Issue.body.includes('mock-ai-key'), false);
+  assert.equal(m0Issue.body.includes(WEBHOOK_SECRET), false);
+  assert.equal(m0Issue.body.includes(QUEUE_SECRET), false);
 
   // 验证已有消费仓 M0.1 补丁同步蓝图逐字一致且不含敏感数据。
   mock.addRepo('yantai-patch-bp');
@@ -1033,5 +1033,6 @@ test('R-13 消费仓蓝图：空仓 M0 与已有仓 M0.x 产出结构校验且�
   assert.deepEqual(patchIssue.labels.map((l) => l.name), expectedPatch.issue.labels);
   assert.equal(patchIssue.body, expectedPatch.issue.body);
   assert.equal(patchIssue.body.includes('BEGIN PRIVATE KEY'), false);
-  assert.equal(patchIssue.body.includes('mock-ai-key'), false);
+  assert.equal(patchIssue.body.includes(WEBHOOK_SECRET), false);
+  assert.equal(patchIssue.body.includes(QUEUE_SECRET), false);
 });

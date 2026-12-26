@@ -1,14 +1,7 @@
-// 本地独立审查结果校验、静态规则提示与报告渲染引擎（yantai/auto-review）。
+// 本地独立审查结果校验与报告渲染引擎（yantai/auto-review）。
 // 本模块不发起任何外部网络请求，不导入任何 node:* 模块，可在 Node.js 24 与 Cloudflare Workers 直接运行。
-import { BRAND, sha256Hex } from '../core/index.ts';
-
-export type ReviewDiffFile = Readonly<{
-  filename: string;
-  status: string;
-  patch?: string | null;
-  additions?: number;
-  deletions?: number;
-}>;
+import { sha256Hex } from '../core/index.ts';
+import { formatAutoReviewDigestMarker } from './acceptance.ts';
 
 export type ReviewFindingSeverity = 'blocker' | 'warning' | 'suggestion';
 
@@ -31,8 +24,6 @@ export type StructuredReview = Readonly<{
   missing_verifications: readonly string[];
 }>;
 
-export type StructuredAiReview = StructuredReview;
-
 export type ReviewSubmissionPayload = Readonly<{
   repository: string;
   prNumber: number;
@@ -46,12 +37,9 @@ export type ReviewSubmissionPayload = Readonly<{
 }>;
 
 export type SubmittedReviewInput = Readonly<{
-  repository: string;
-  prNumber: number;
   headSha: string;
   reviewer: string;
   model?: string;
-  files?: readonly ReviewDiffFile[];
   review: unknown;
 }>;
 
@@ -61,7 +49,6 @@ export type SubmittedReviewResult = Readonly<{
   checkTitle: string;
   digest: string;
   review: StructuredReview;
-  ruleNotes: readonly string[];
   reviewBody: string;
   checkSummary: string;
 }>;
@@ -69,29 +56,9 @@ export type SubmittedReviewResult = Readonly<{
 const HAN_RE = /\p{Script=Han}/u;
 const VERDICT_SET = new Set<string>(['approve', 'request_changes']);
 const SEVERITY_SET = new Set<string>(['blocker', 'warning', 'suggestion']);
-const TEST_FILE_RE = /(?:^|\/)(?:test\.[^/]+|[^/]+\.test\.[^/]+|__tests__\/.+)$/i;
-const SOURCE_FILE_RE = /^(?:packages|services|scripts|src)\/.+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs)$/i;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
-
-export function runRuleReview(files: readonly ReviewDiffFile[]): readonly string[] {
-  const notes: string[] = [];
-  const hasSourceChange = files.some(
-    (f) => f.status !== 'removed' && SOURCE_FILE_RE.test(f.filename) && !TEST_FILE_RE.test(f.filename)
-  );
-  const hasTestChange = files.some((f) => TEST_FILE_RE.test(f.filename));
-  if (hasSourceChange && !hasTestChange) {
-    notes.push('本次变更修改了源码文件，但未附带对应测试文件改动，请人工核对验证覆盖情况。');
-  }
-  if (files.some((f) => f.filename.startsWith('.github/workflows/'))) {
-    notes.push('本次变更涉及 GitHub Actions 工作流文件，请确认全部外部 Action 已锁定 40 位提交 SHA 且权限最小化。');
-  }
-  if (files.some((f) => f.filename.startsWith(`${BRAND.extDir}/`))) {
-    notes.push(`本次变更修改了扩展配置目录 ${BRAND.extDir}/，请确认符合组织扩展 Schema 与命名规范。`);
-  }
-  return Object.freeze(notes);
-}
 
 export function validateStructuredReview(value: unknown): StructuredReview {
   if (!isRecord(value)) {
@@ -177,13 +144,8 @@ export function validateStructuredReview(value: unknown): StructuredReview {
   });
 }
 
-function formatMarker(digest: string): string {
-  return `<!-- yantai:auto-review-digest sha256="${digest}" -->`;
-}
-
 export function buildSubmittedReviewResult(input: SubmittedReviewInput): SubmittedReviewResult {
   const review = validateStructuredReview(input.review);
-  const ruleNotes = runRuleReview(input.files ?? []);
   const passed = review.verdict === 'approve';
   const checkConclusion: 'success' | 'failure' = passed ? 'success' : 'failure';
   const checkTitle = passed ? '本地审查结论：通过' : '本地审查结论：不通过';
@@ -199,7 +161,7 @@ export function buildSubmittedReviewResult(input: SubmittedReviewInput): Submitt
     })
   );
 
-  const marker = formatMarker(digest);
+  const marker = formatAutoReviewDigestMarker(digest);
   const modelText = input.model?.trim() ? ` / \`${input.model.trim()}\`` : '';
   const lines: string[] = [
     `## 本地独立审查报告（结论：${verdictText}）`,
@@ -209,12 +171,6 @@ export function buildSubmittedReviewResult(input: SubmittedReviewInput): Submitt
     `- 总体结论：${review.summary}`,
     '',
   ];
-
-  if (ruleNotes.length > 0) {
-    lines.push('### 前置规则提示', '');
-    for (const note of ruleNotes) lines.push(`- ${note}`);
-    lines.push('');
-  }
 
   lines.push('### 发现项', '');
   if (review.findings.length === 0) {
@@ -249,7 +205,6 @@ export function buildSubmittedReviewResult(input: SubmittedReviewInput): Submitt
     checkTitle,
     digest,
     review,
-    ruleNotes,
     reviewBody: lines.join('\n'),
     checkSummary,
   });

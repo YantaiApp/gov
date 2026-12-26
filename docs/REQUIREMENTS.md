@@ -47,7 +47,7 @@
 
 | App 标识 | 职责范围 | 最小权限 | Webhook 订阅 |
 | --- | --- | --- | --- |
-| `Yantai Admin`（`yantai-admin`） | 对齐仓库设置与安全开关，管理 Rulesets、Issue、里程碑和标签，接收事件并产出必需检查 `yantai/governance` | 写：`administration`、`checks`、`issues`、`pull_requests`（仅标签与状态维护）；读：`contents`、`members`、`metadata` | 开启：`repository`、`pull_request`、`issues`、`issue_comment`、`issue_dependencies`、`check_run`（仅处理按钮 `requested_action`，其余在入口直接丢弃；不订阅 `check_suite`） |
+| `Yantai Admin`（`yantai-admin`） | 对齐仓库设置与安全开关，管理 Rulesets、Issue、里程碑和标签，接收事件并产出必需检查 `yantai/governance` | 写：`administration`、`checks`、`issues`、`pull_requests`（仅标签与状态维护）；读：`contents`、`members`、`metadata` | 开启：`repository`、`pull_request`、`issue_comment`、`check_run`（入口按事件与动作白名单硬过滤，仅放行必需事件/动作，其余零入队零写入；不订阅 `issues`、`issue_dependencies`、`check_suite`） |
 | `Yantai Writer`（`yantai-writer`） | 为空仓创建签名根提交，推送受管同步分支，创建或更新受管接入与补丁 PR | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
 | `Yantai Reviewer`（`yantai-reviewer`） | 校验本地独立审查的 Ed25519 签名提交，发表结构化中文 Review，产出必需检查 `yantai/auto-review` | 写：`checks`、`pull_requests`（仅评论与 Review）；读：`contents`、`issues`、`metadata` | 关闭 |
 | `Yantai Merger`（`yantai-merger`） | 仅在全部前置检查与人工确认通过且熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支 | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
@@ -57,8 +57,8 @@
 ### 2.3 Cloudflare 云端基础设施配置
 
 - **Worker 路由与安全响应头**：本组织路由为 `https://cfworker-yantaiapp.ipzz.net/gov/governance/*`（遵循 `https://cfworker-{org}.ipzz.net/gov/governance/*` 规范，`ROUTE_PREFIX = "/gov/governance"`，Webhook 入口 `/github`，关闭 `workers_dev`，启用 `fetch_redirect_error` 兼容标志）；全部响应固定携带 `X-Content-Type-Options: nosniff`、`Cache-Control: no-store`、`X-Frame-Options: DENY` 与 `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`，拒绝裸 `/github`、非法前缀和路径穿越。
-- **D1 数据库核心表**：包含 `deliveries`（投递 ID 去重与运行锁，15 分钟过期、30 天清理）、`repository_leases`（按稳定 `repository_id` 串行协调的租约，10 分钟过期）、`revocations`（按 `(repository_id, pr)` 永久记录最大撤销 Unix 秒）、`automation_controls` 与 `automation_control_audit`（受控自动合并熔断开关与同批事务审计记录）。
-- **Queues 队列**：主队列（批大小 1、并发 1、最多重试 5 次）配合死信队列；队列消息使用独立 `QUEUE_SECRET` 签名，且仅存最小公开路由投影，不将评论正文或凭据写入队列。
+- **D1 数据库核心表**：包含 `deliveries`（投递 ID 去重与 30 天终态滚动清理）、`repository_leases`（按仓库名串行协调租约，默认 5 分钟 / 300 秒过期）、`revocations`（按 `(repository_id, pr)` 永久记录最新撤销 ISO-8601 时间戳）、`automation_controls` 与 `automation_control_audit`（受控自动合并熔断开关与同批事务审计记录）。
+- **Queues 队列**：主队列（批大小 1、并发 1、最多重试 5 次）配合死信队列；队列消息使用独立 `QUEUE_SECRET` 签名，仅携带最小路由与指令解析字段，严禁写入任何凭据或私钥。
 - **Cron 定时巡检**：每 15 分钟分页补扫全组织公开仓的开放 PR；每 6 小时核对全组织公开仓配置，发现非受管漂移时幂等维护漂移告警 Issue。
 - **本地独立审查与 Ed25519 验签端点**：Worker 已彻底移除远程 LLM API 调用与相关密钥，仅配置 `REVIEW_VERIFIER_PUBLIC_KEY`（Ed25519 SPKI 公钥）。本地独立只读审查完成（可参考 `chatgpt-codex-connector` 的非阻塞评论）后，通过 `scripts/submit-review.ts` 使用本机 `0600` 私钥签发明确二值结论（`approve` 且零 `blocker` 为通过，`request_changes` 为不通过）并 POST 至 `/gov/governance/review-submit`；Worker 完成流式体积校验、验签、短 TTL 与 nonce 防重放、最新 `headSha` 与撤销时序校验后，由服务端重算摘要并发布 `yantai/auto-review`（`success` 或 `failure`）与中文 PR Review。
 - **Secrets 管理**：四个 App 的 PKCS#8 私钥、`WEBHOOK_SECRET`、`QUEUE_SECRET` 仅存于 Cloudflare Workers Secrets；本地凭据统一置于工作区外层 `<workspace>/.config/`（目录 `0700`、敏感文件 `0600`，按 `review/`、`github-apps/`、`secrets/` 分类，设置 Dropbox 忽略属性排除云同步），本地审查签名私钥为 `<workspace>/.config/review/verifier.pkcs8.pem`，严禁进入任何 Git 仓库或上传云端。
@@ -109,7 +109,7 @@
 
 ### 5.1 技术栈与模块边界
 
-统一采用 Node.js 24 原生 TypeScript 类型擦除（`erasableSyntaxOnly: true`、无构建步骤、零运行时第三方依赖）、npm Workspaces、Cloudflare Workers、D1、Queues 以及内置 `node:test` 与 `node:sqlite`。`packages/core/` 严禁导入任何 `node:*` 模块，确保可在 Cloudflare Workers 与本地 Node.js 两侧直接复用。
+统一采用 Node.js 24 原生 TypeScript 类型擦除（`erasableSyntaxOnly: true`、无构建步骤、零运行时第三方依赖）、Cloudflare Workers、D1、Queues 以及内置 `node:test` 与 `node:sqlite`。`packages/core/` 严禁导入任何 `node:*` 模块，确保可在 Cloudflare Workers 与本地 Node.js 两侧直接复用。
 
 ### 5.2 PR 三阶段硬门禁状态机
 

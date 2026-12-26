@@ -50,15 +50,6 @@ export const MANAGED_GOV_LABELS: readonly LabelDef[] = Object.freeze(
   ].map((item) => Object.freeze(item))
 );
 
-export const DEPRECATED_DEFAULT_LABELS: readonly string[] = Object.freeze([
-  'good first issue',
-  'help wanted',
-  'invalid',
-  'bug',
-  'enhancement',
-  'accessibility',
-]);
-
 const RESERVED_LOWER_NAMES = new Set<string>([
   ...BRAND.nativeIssueTypes.map((t) => t.toLowerCase()),
   'draft',
@@ -78,7 +69,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 function hasDuplicateJsonKeys(content: string): boolean {
   const stack: Array<Set<string>> = [];
   let i = 0;
-  let expectingKey = false;
 
   const readString = (): string => {
     const start = i;
@@ -106,26 +96,11 @@ function hasDuplicateJsonKeys(content: string): boolean {
     }
     if (ch === '{') {
       stack.push(new Set<string>());
-      expectingKey = true;
       i++;
       continue;
     }
     if (ch === '}') {
       stack.pop();
-      expectingKey = false;
-      i++;
-      continue;
-    }
-    if (ch === '[') {
-      expectingKey = false;
-      i++;
-      continue;
-    }
-    if (ch === ',') {
-      if (stack.length > 0) {
-        // 仅在对象上下文内把逗号后视为下一个键（嵌套数组通过单独状态处理更稳妥）。
-        expectingKey = true;
-      }
       i++;
       continue;
     }
@@ -138,10 +113,8 @@ function hasDuplicateJsonKeys(content: string): boolean {
         if (current.has(value)) return true;
         current.add(value);
       }
-      expectingKey = false;
       continue;
     }
-    void expectingKey;
     i++;
   }
   return false;

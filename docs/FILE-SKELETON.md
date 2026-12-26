@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 本仓自用 | 仅服务 `YantaiApp/gov` 自身开发、测试、部署与治理文档维护，不自动同步到消费仓 | `docs/`、`packages/`、`services/`、`tests/`、治理仓根 `package.json`、`tsconfig.json`、`.github/workflows/`、`.github/dependabot.yml` |
 | 同步给消费仓 | 由治理仓生成器写入、合并或首次初始化到消费仓的目标路径 | 本文第 2 节的受管只读区与第 3 节的受控扩展区 |
-| 生成物与过程产物 | 工具输出、缓存、临时证据与日志，不是手工维护的源 | `node_modules/`、`.wrangler/`、`coverage/`、`staging/<issue>/`（除 `staging/README.md`） |
+| 生成物与过程产物 | 工具输出、缓存、临时证据与日志，不是手工维护的源 | `node_modules/`、`.wrangler/`、`coverage/`、`staging/issue-<N>/`（除 `staging/README.md`） |
 
 ## 2. 消费仓受管只读区（Managed）
 
@@ -47,7 +47,7 @@
 
 ## 4. 组织默认仓（`YantaiApp/.github`，本地实体目录 `github.git`）的特殊说明
 
-本地工作区直接使用实体目录 `github.git` 映射远端 `YantaiApp/.github`，禁止使用 `.github` 目录名或软链接以免被其他工具误识别。仓内根目录放置社区健康文件，`profile/README.md` 放置组织主页，`.github/ISSUE_TEMPLATE/` 放置无数字编号的六份默认 YAML 表单，`.github/PULL_REQUEST_TEMPLATE.md` 放置默认 PR 模板。在该仓库内同步治理受管目录 `.github/gov/` 及根目录入口文件不会干扰 GitHub 的组织模板继承机制。
+本地工作区直接使用实体目录 `github.git` 映射远端 `YantaiApp/.github`，禁止使用 `.github` 目录名或软链接以免被其他工具误识别。仓内根目录放置社区健康文件，`profile/README.md` 放置组织主页，`.github/ISSUE_TEMPLATE/` 放置无数字编号的六份默认 YAML 表单，`.github/PULL_REQUEST_TEMPLATE.md` 放置默认 PR 模板。该仓属于治理特殊仓，仅维护组织默认模板、社区健康文档与规则集/配置合规，不生成消费仓受管目录 `.github/gov/`（与第 2 节一致）。
 
 ## 5. 禁止同步黑名单
 

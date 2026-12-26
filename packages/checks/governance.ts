@@ -7,13 +7,13 @@ import {
   EXT_LABELS_PATH,
   MANAGED_ATTRIBUTION,
   MANAGED_GITATTRIBUTES_BLOCK,
-  MANAGED_GITATTRIBUTES_PATH,
   MANAGED_GITIGNORE_BLOCK,
   MANAGED_GITIGNORE_PATH,
   MANAGED_SETTINGS_PATH,
   MANIFEST_PATH,
   evaluateRulesets,
   isForbiddenConsumerTemplatePath,
+  isGovernanceSpecialRepo,
   isManagedPath,
   isPartialManagedPath,
   parseExtAgents,
@@ -234,10 +234,6 @@ export type GovernanceEvaluation = Readonly<{
 
 const KNOWN_MANIFEST_VERSIONS = new Set<string>([BRAND.managedBaselineVersion]);
 const NATIVE_TYPE_SET = new Set<string>(BRAND.nativeIssueTypes);
-
-function isGovernanceRepo(repoName: string): boolean {
-  return repoName === BRAND.govRepo || repoName === BRAND.orgDefaultsRepo;
-}
 
 function normalizeEol(text: string): string {
   return text.replace(/\r\n/g, '\n');
@@ -651,7 +647,7 @@ export async function evaluateGovernance(
       });
     }
     const touchedPaths = file.previousFilename ? [file.filename, file.previousFilename] : [file.filename];
-    if (!isGovernanceRepo(repo.name)) {
+    if (!isGovernanceSpecialRepo(repo.name)) {
       if (!writerAuthor) {
         for (const p of touchedPaths) {
           if (isManagedPath(p)) {

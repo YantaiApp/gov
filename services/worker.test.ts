@@ -173,8 +173,6 @@ function makeFakeGitHub() {
       archived: false,
       defaultBranch: 'main',
       objectFormat: 'sha256',
-      size: 0,
-      hasIssues: true,
       ...overrides,
     };
     repos.set(name, repo);
@@ -318,8 +316,6 @@ function makeFakeGitHub() {
     },
     listPullFiles: async (name, num, page, perPage) =>
       (prFiles.get(`${name}#${num}`) ?? []).slice((page - 1) * perPage, page * perPage),
-    listPullDiffFiles: async (name, num) =>
-      (prFiles.get(`${name}#${num}`) ?? []).map((f) => ({ filename: f.filename, status: f.status, patch: '+const ok = true;\n' })),
     listPullCommits: async (name, num, page, perPage) =>
       (prCommits.get(`${name}#${num}`) ?? []).slice((page - 1) * perPage, page * perPage),
     getIssue: async (_owner, name, num) => issueDetails.get(`${name}#${num}`) ?? null,
@@ -853,8 +849,6 @@ test('PR 三阶段检查、非管理员 /yantai revoke 拦截、熔断保护与�
   // Refs #N 模式合并后严禁关闭关联 Issue。
   assert.equal(fake.actions.includes(`issue:close:yantai-core#${issue.number}`), false);
   assert.equal(fake.issueDetails.get(`yantai-core#${issue.number}`)?.state, 'open');
-  void formatAutoReviewDigestMarker;
-  void sha256Hex;
 });
 
 test('Cron 巡检与配置漂移告警 Issue 幂等创建', async () => {
@@ -1091,6 +1085,9 @@ test('createGitHubGateway 在单次调用内按 role:repo 缓存安装令牌并�
     if (url.pathname === `/repos/${BRAND.orgName}/gov/pulls/24/files`) {
       return new Response(JSON.stringify([]), { status: 200 });
     }
+    if (url.pathname === `/repos/${BRAND.orgName}/gov/pulls/24/reviews` && init?.method === 'POST') {
+      return new Response(JSON.stringify({ id: 1 }), { status: 200 });
+    }
     return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
   };
 
@@ -1102,7 +1099,7 @@ test('createGitHubGateway 在单次调用内按 role:repo 缓存安装令牌并�
   assert.equal(repoGets, 1);
 
   await gw.listPullFiles('gov', 24, 1, 100);
-  await gw.listPullDiffFiles('gov', 24);
+  await gw.postPullReview('gov', 24, BASE_SHA, '测试审查');
   await gw.getRepo('other');
 
   assert.deepEqual(mintedTokens, [
@@ -1852,25 +1849,10 @@ test('processPullRequest 仓库互斥租约：巡检遇忙跳过，队列事件�
   assert.equal(((await busyResp.json()) as { error?: string }).error, 'lease-busy');
 });
 
-test('队列签名升级兼容：新版消费者接收旧版 v1 签名撤销消息写入账本并拒绝夹带未签名新字段的 v1 消息', async () => {
+test('队列严格签名拒收旧版 v1 签名与篡改消息，且 Webhook 入口白名单过滤 issues 与 issue_dependencies 零写入', async () => {
   const { db, raw } = createSqliteD1();
   const fake = makeFakeGitHub();
   const repo = fake.ensureRepo('yantai-upgrade', { id: 1099 });
-  fake.prs.set(repo.name, [
-    {
-      number: 9,
-      state: 'open',
-      draft: false,
-      title: 'fix(core): 升级兼容测试',
-      body: '说明。\n\nRefs #1\n',
-      baseRef: 'main',
-      baseSha: BASE_SHA,
-      headRef: 'fix/9-upgrade',
-      headSha: 'c'.repeat(64),
-      authorLogin: 'alice',
-      labels: [],
-    },
-  ]);
 
   const v1Payload = {
     deliveryId: 'd-v1-revoke',
@@ -1907,51 +1889,68 @@ test('队列签名升级兼容：新版消费者接收旧版 v1 签名撤销消�
   );
   const v1Sig = await computeHmacSha256Hex(QUEUE_SECRET, v1CanonicalBytes);
   const v1Envelope = { payload: v1Payload, signature: v1Sig };
-
-  // 正例：合法旧版 v1 撤销消息通过验签，经队列消费者处理后写入永久撤销账本。
-  const verifiedV1 = await verifyQueueEnvelope(QUEUE_SECRET, v1Envelope);
-  assert.ok(verifiedV1);
-  assert.equal(verifiedV1.commentBody, '/yantai revoke');
-
-  const worker = createGovernanceWorker({
-    ghFactory: () => fake.gh,
-    fetchImpl: makeNoopFetch(),
-    now: () => '2026-12-25T16:00:02Z',
-  });
-  let acked = 0;
-  await worker.queue({ messages: [{ body: v1Envelope, ack: () => { acked++; }, retry: () => {} }] }, makeEnv(db, []));
-  assert.equal(acked, 1);
-  assert.equal(await getLatestRevocationAt(db, repo.id, 9), '2026-12-25T16:00:00Z');
-
-  // 反例：同一 v1 签名夹带未签名新版审批字段或篡改 commentBody 一律拒收且零写入。
   const injectedWithAction = {
     payload: { ...v1Payload, deliveryId: 'd-v1-inject-1', actionIdentifier: 'ap:0123456789abcdef' },
-    signature: v1Sig,
-  };
-  const injectedWithNullField = {
-    payload: { ...v1Payload, checkRunName: null },
     signature: v1Sig,
   };
   const tamperedBody = {
     payload: { ...v1Payload, commentBody: '/yantai approve 0123456789ab' },
     signature: v1Sig,
   };
+
+  assert.equal(await verifyQueueEnvelope(QUEUE_SECRET, v1Envelope), null);
   assert.equal(await verifyQueueEnvelope(QUEUE_SECRET, injectedWithAction), null);
-  assert.equal(await verifyQueueEnvelope(QUEUE_SECRET, injectedWithNullField), null);
   assert.equal(await verifyQueueEnvelope(QUEUE_SECRET, tamperedBody), null);
 
+  const queued: unknown[] = [];
+  const env = makeEnv(db, queued);
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now: () => '2026-12-25T16:00:02Z',
+  });
   let badAcked = 0;
   await worker.queue(
     {
       messages: [
+        { body: v1Envelope, ack: () => { badAcked++; }, retry: () => {} },
         { body: injectedWithAction, ack: () => { badAcked++; }, retry: () => {} },
-        { body: injectedWithNullField, ack: () => { badAcked++; }, retry: () => {} },
         { body: tamperedBody, ack: () => { badAcked++; }, retry: () => {} },
       ],
     },
-    makeEnv(db, [])
+    env
   );
   assert.equal(badAcked, 3);
+  assert.equal(await getLatestRevocationAt(db, repo.id, 9), null);
+
+  // 已通过 HMAC 验签的非白名单事件与动作必须在入口直接丢弃，确保零入队、零 D1 写入。
+  const ignoredEvents = [
+    { event: 'issues', action: 'edited' },
+    { event: 'issue_dependencies', action: 'blocked_by_removed' },
+    { event: 'pull_request', action: 'labeled' },
+    { event: 'issue_comment', action: 'edited' },
+    { event: 'check_run', action: 'completed' },
+  ];
+  for (let i = 0; i < ignoredEvents.length; i++) {
+    const item = ignoredEvents[i];
+    const body = JSON.stringify({ action: item.action, repository: { id: repo.id, name: repo.name } });
+    const sig = 'sha256=' + (await computeHmacSha256Hex(WEBHOOK_SECRET, new TextEncoder().encode(body)));
+    const resp = await worker.fetch(
+      new Request('https://cf.example/gov/governance/github', {
+        method: 'POST',
+        headers: {
+          'x-github-event': item.event,
+          'x-github-delivery': `d-ignore-${i}`,
+          'x-hub-signature-256': sig,
+        },
+        body,
+      }),
+      env
+    );
+    assert.equal(resp.status, 200);
+    assert.deepEqual(await resp.json(), { ok: true, ignored: true });
+  }
+  assert.equal(queued.length, 0);
   const deliveryCount = raw.prepare('SELECT COUNT(*) AS cnt FROM deliveries').get() as { cnt: number };
   assert.equal(deliveryCount.cnt, 0);
 });
@@ -2578,7 +2577,7 @@ test('/yantai sync 漂移恢复、conflict fail-closed 与 50 次 subrequest 预
   // 3. 治理特殊仓 gov 与 .github：仅恢复配置/标签/Rulesets，零受管文件读取且不建 PR。
   for (const specialRepo of [BRAND.govRepo, BRAND.orgDefaultsRepo]) {
     if (!fake.repos.has(specialRepo)) {
-      fake.ensureRepo(specialRepo, { hasIssues: specialRepo === BRAND.govRepo });
+      fake.ensureRepo(specialRepo);
     }
     fake.rulesets.set(specialRepo, [
       { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${specialRepo}` },

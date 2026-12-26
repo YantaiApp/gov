@@ -50,14 +50,11 @@ export {
 } from './governance.ts';
 export {
   buildSubmittedReviewResult,
-  runRuleReview,
   validateStructuredReview,
-  type ReviewDiffFile,
   type ReviewFinding,
   type ReviewFindingSeverity,
   type ReviewSubmissionPayload,
   type ReviewVerdict,
-  type StructuredAiReview,
   type StructuredReview,
   type SubmittedReviewInput,
   type SubmittedReviewResult,

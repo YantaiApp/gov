@@ -17,7 +17,6 @@ import type {
   PrFileEntry,
   PullRequestSnapshot,
   RepoSnapshot,
-  ReviewDiffFile,
 } from '../packages/checks/index.ts';
 import { mintAppJwt } from './security.ts';
 
@@ -31,11 +30,7 @@ export type AppCredentials = Readonly<{
 
 export type FourAppCredentials = Readonly<Record<AppRole, AppCredentials>>;
 
-export type RepoDetails = RepoSnapshot &
-  Readonly<{
-    size: number;
-    hasIssues: boolean;
-  }>;
+export type RepoDetails = RepoSnapshot;
 
 export type MilestoneSummary = Readonly<{
   number: number;
@@ -106,7 +101,6 @@ export type GitHubGateway = Readonly<{
   ) => Promise<PullRequestDetail>;
   getPullRequest: (repo: string, prNumber: number) => Promise<PullRequestDetail>;
   listPullFiles: (repo: string, prNumber: number, page: number, perPage: number) => Promise<readonly PrFileEntry[]>;
-  listPullDiffFiles: (repo: string, prNumber: number) => Promise<readonly ReviewDiffFile[]>;
   listPullCommits: (repo: string, prNumber: number, page: number, perPage: number) => Promise<readonly PrCommitEntry[]>;
   getIssue: (owner: string, repo: string, issueNumber: number) => Promise<IssueSnapshot | null>;
   listBlockedBy: (
@@ -273,8 +267,6 @@ function mapRepo(raw: Record<string, unknown>): RepoDetails {
     archived: Boolean(raw.archived),
     defaultBranch: String(raw.default_branch ?? 'main'),
     objectFormat: rawFormat,
-    size: Number(raw.size ?? 0),
-    hasIssues: raw.has_issues !== false,
   };
 }
 
@@ -823,20 +815,6 @@ export function createGitHubGateway(
         filename: String(f.filename ?? ''),
         previousFilename: typeof f.previous_filename === 'string' ? f.previous_filename : null,
         status: String(f.status ?? 'modified'),
-      }));
-    },
-    listPullDiffFiles: async (repo, prNumber) => {
-      const rows = await request<Array<Record<string, unknown>>>(
-        'reviewer',
-        repo,
-        `/repos/${BRAND.orgName}/${repo}/pulls/${prNumber}/files?per_page=100`
-      );
-      return rows.map((f) => ({
-        filename: String(f.filename ?? ''),
-        status: String(f.status ?? 'modified'),
-        patch: typeof f.patch === 'string' ? f.patch : null,
-        additions: typeof f.additions === 'number' ? f.additions : undefined,
-        deletions: typeof f.deletions === 'number' ? f.deletions : undefined,
       }));
     },
     listPullCommits: async (repo, prNumber, page, perPage) => {
