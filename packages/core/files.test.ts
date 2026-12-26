@@ -53,6 +53,12 @@ test('受管文件包含完整三端自动引入入口且 MANIFEST.json 不包�
   }
   assert.ok(files['AGENTS.md'].includes('置顶硬禁令'));
   assert.ok(files['AGENTS.md'].includes('只能在 `PROJECT.md`'));
+  assert.ok(files['AGENTS.md'].includes('按 `docs/` 骨架管理'));
+  assert.ok(files['AGENTS.md'].includes('docs/references/'));
+  assert.ok(files['AGENTS.md'].includes('禁止引用仓外本地知识文件'));
+  assert.ok(files['AGENTS.md'].includes('../.config/'));
+  assert.ok(files['AGENTS.md'].includes('../.worktrees/'));
+  assert.ok(files['AGENTS.md'].includes('延伸文档冲突前置校验'));
   assert.ok(files['AGENTS.md'].includes('1. 启动自检与中断恢复'));
   assert.ok(files['AGENTS.md'].includes('6. Issue-Driven 端到端流程与不可突破红线'));
   assert.ok(files['AGENTS.md'].includes('Karpathy'));
@@ -91,12 +97,16 @@ test('受管文件包含完整三端自动引入入口且 MANIFEST.json 不包�
   assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('checkpoint.md'));
   assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('1–2 分钟'));
   assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('自主评估修正'));
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('docs/references/'));
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('延伸文档冲突'));
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('显式禁止清单'));
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('合理推测与失败阻塞项'));
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('只读审查 Worktree'));
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('先评估再处理'));
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('/tmp/'));
   assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('%TEMP%'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('禁止引用仓外本地知识文件'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('延伸文档冲突前置校验'));
 });
 
 test('mergeManagedFile 拒绝篡改受管文件并保留局部受管块外的自定义配置', () => {

@@ -162,6 +162,8 @@ function agentsMarkdown(repo: string): string {
   1. **报告、总结、汇总与方案对比**：默认**仅输出在屏幕**；仅在获得用户**显式同意**后才可落盘至合规位置（长期文档进 \`docs/\`，单 Issue 过程材料进 \`staging/issue-<N>/notes/\`），且**落盘前必须先设计并确认规范的文件骨架**；
   2. **确需落盘的极短命临时文件**（大体积日志、一次性调试脚本等）：先写入**系统临时目录**（Linux/macOS 为 \`/tmp/\`，Windows 为 \`%TEMP%\`），写前同样先设计清晰命名骨架（如 \`/tmp/yantai-<repo>-<issue>/\`）；
   3. **规范预先授权的运行状态文件**：仅限实施 Sub-Agent 滚动更新的 \`staging/issue-<N>/notes/checkpoint.md\`（关键节点或跨机切换前同步推送分支并在关联 Issue 留简短进展评论兜底）与审查提交器所需的 \`staging/issue-<N>/review/pr-<M>.json\`。除此以外，严禁未经用户显式同意擅自在仓库内新建任何报告、汇总或草稿文件。
+- **禁止引用仓外本地知识文件**：代码、文档、配置与 AI 任务严禁引用仓库目录之外的本地参考资料、业务输入文档、外部源码或宿主机个人文件；确需参考此类仓外资料时，须先建议用户脱敏并确认无凭据或版权风险后拷入本仓 \`docs/references/\`。仅 3 类基础设施运行路径与受控工具执行豁免（非知识引用）：工作区外层凭据目录 \`../.config/\`（仅签名脚本按相对路径读取，AI 严禁读取或拷入仓库；默认路径迁移于 \`${BRAND.orgName}/${BRAND.govRepo}#43\` 验证后正式生效，过渡期内可受控显式传入 \`--key\`，不扩大 AI 读取权限）、外层 Git Worktree 目录 \`../.worktrees/\`、系统临时目录（\`/tmp/\` 或 \`%TEMP%\`）中的极短命临时文件，以及受控调用治理仓 \`scripts/submit-review.ts\` 执行正式审查签名。
+- **延伸文档冲突前置校验**：编写或修订 \`PROJECT.md\`、\`${BRAND.extDir}/\`、\`docs/\` 等延伸文档前，必须主动核对是否与 \`AGENTS.md\` 冲突或前后不一致，发现冲突须先修正后再写入；若评估确需调整 \`AGENTS.md\`，严禁在本仓直接修改，须先完成评估后回 \`${BRAND.orgName}/${BRAND.govRepo}\` 建单修订，再经 \`M0.x\` 补丁同步。
 
 ## 3. 工程实践五原则（参考 Andrej Karpathy）
 
@@ -191,7 +193,7 @@ function agentsMarkdown(repo: string): string {
 
 | 内容 | 路径 / 来源 | 权限与维护边界 |
 | --- | --- | --- |
-| 本仓项目指南、架构、命令与加严规则 | \`PROJECT.md\` | **自由维护**，治理同步永不覆盖 |
+| 本仓项目专属 AI 指令、架构概览、命令入口与加严规则 | \`PROJECT.md\` | **自由维护**，治理同步永不覆盖 |
 | 治理入口与桥接 | \`AGENTS.md\`、\`CLAUDE.md\`、\`GEMINI.md\` | **整文件受管（只读）**，严禁本仓或 AI 修改 |
 | 自包含治理指南、调度规范与清单 | \`${BRAND.managedDir}/GOVERNANCE.md\`、\`${BRAND.managedDir}/AGENTS-POLICY.md\`、\`${BRAND.managedDir}/MANIFEST.json\` | **整文件受管（只读）**，\`MANIFEST.json\` 不含自身摘要 |
 | 本地 Git 钩子与环境自检 | \`${BRAND.hooksPath}/\`（含 \`doctor.ts\`） | **整文件受管（只读）**，零第三方依赖 |
@@ -204,7 +206,7 @@ function agentsMarkdown(repo: string): string {
 
 ### 5.2 目录约定与统一编号体系
 
-- **\`docs/\` 推荐骨架（按需创建，不建空壳）**：顶层 \`REQUIREMENTS.md\`、\`ARCHITECTURE.md\`、\`DECISIONS.md\`、\`TESTS.md\`（或 \`REVERSE-TESTS.md\`）、\`OPERATIONS.md\`；多篇子目录 \`adr/ADR-<N>-<slug>.md\`、\`poc/POC-<N>-<slug>.md\`、\`rfc/RFC-<N>-<slug>.md\`、\`incidents/INC-<N>-<slug>.md\`；多语言镜像预留 \`docs/en/\`（根入口用 \`*.en.md\`）。业务专题目录可自由扩展并在 \`PROJECT.md\` 登记，严禁与语言代码目录冲突。
+- **\`docs/\` 推荐骨架（按需创建，不建空壳）**：顶层 \`REQUIREMENTS.md\`、\`ARCHITECTURE.md\`、\`DECISIONS.md\`、\`TESTS.md\`（或 \`REVERSE-TESTS.md\`）、\`OPERATIONS.md\`；多篇子目录 \`adr/ADR-<N>-<slug>.md\`、\`poc/POC-<N>-<slug>.md\`、\`rfc/RFC-<N>-<slug>.md\`、\`incidents/INC-<N>-<slug>.md\`；参考文献目录 \`docs/references/\`（存放为开发检索而本地化的外部知识与规范快照，属参考输入且优先级低于本仓权威文档，默认不做 \`docs/en/\` 多语言镜像，严禁存放明文凭据或超大二进制文件，建议注明来源与日期）；多语言镜像预留 \`docs/en/\`（根入口用 \`*.en.md\`）。业务专题目录可自由扩展并在 \`PROJECT.md\` 登记，严禁与语言代码目录冲突。
 - **\`staging/\` 与工具目录**：\`staging/\` 骨架与清理要求见 [staging/README.md](staging/README.md)（Issue 关闭并归档脱敏证据后删除对应 \`staging/issue-<N>/\`）；自有 CI 放 \`.github/workflows/\`（外部 Action 锁定 40 位 SHA、最小权限）；工具专属规则放 \`.claude/rules/\`、\`.agents/rules/\`。
 - **统一编号体系（严格不补 0）**：采用 \`<PREFIX>-<N>\`（如 \`AC-1\`、\`ADR-10\`），单调递增、永久不复用，不与 GitHub 原生 \`#<N>\` 或里程碑 \`M<N>\` / \`M0.<x>\` 重复。推荐 12 类前缀：需求与规格（\`REQ\`、\`NFR\`、\`US\`）、设计与探索（\`ADR\`、\`POC\`、\`RFC\`）、验证与风险（\`AC\` 为 Issue 内局部编号，跨单写 \`#12/AC-1\`；\`TC\`、\`RT\`、\`RISK\`）、演练与运维（\`DRILL\`、\`INC\`）。消费仓业务前缀须在 \`PROJECT.md\` 登记且不与上述 12 类冲突。
 
@@ -272,7 +274,8 @@ function governanceGuideMarkdown(repo: string): string {
 
 ## 目录骨架、分支与 Worktree 规范
 
-- **\`docs/\` 推荐骨架（按需创建，不建空壳）**：顶层 \`REQUIREMENTS.md\`、\`ARCHITECTURE.md\`、\`DECISIONS.md\`、\`TESTS.md\` / \`REVERSE-TESTS.md\`、\`OPERATIONS.md\`；多篇子目录 \`adr/ADR-<N>-<slug>.md\`、\`poc/POC-<N>-<slug>.md\`、\`rfc/RFC-<N>-<slug>.md\`、\`incidents/INC-<N>-<slug>.md\`；多语言镜像预留 \`docs/en/\`（根入口使用 \`*.en.md\`）。业务专题目录可自由扩展并在 \`PROJECT.md\` 登记。
+- **\`docs/\` 推荐骨架（按需创建，不建空壳）**：顶层 \`REQUIREMENTS.md\`、\`ARCHITECTURE.md\`、\`DECISIONS.md\`、\`TESTS.md\` / \`REVERSE-TESTS.md\`、\`OPERATIONS.md\`；多篇子目录 \`adr/ADR-<N>-<slug>.md\`、\`poc/POC-<N>-<slug>.md\`、\`rfc/RFC-<N>-<slug>.md\`、\`incidents/INC-<N>-<slug>.md\`；参考文献目录 \`docs/references/\`（本地化外部参考输入，优先级低于本仓权威文档，默认不做 \`docs/en/\` 镜像，严禁存放明文凭据或超大二进制文件，建议注明来源与日期）；多语言镜像预留 \`docs/en/\`（根入口使用 \`*.en.md\`）。业务专题目录可自由扩展并在 \`PROJECT.md\` 登记。
+- **仓外本地知识文件禁令与延伸文档冲突校验**：严禁引用仓库目录之外的本地知识/业务/源码/个人文件（仅豁免 \`../.config/\`［仅签名脚本按相对路径读取，AI 严禁读取或拷入；默认路径随 \`#43\` 迁移生效］、\`../.worktrees/\`、系统临时目录 \`/tmp/\` 或 \`%TEMP%\` 这 3 类基础设施路径及受控调用治理仓 \`scripts/submit-review.ts\`），确需参考须建议用户脱敏后拷入 \`docs/references/\`；编写或修订 \`PROJECT.md\`、\`${BRAND.extDir}/\`、\`docs/\` 等延伸文档前须核对与 \`AGENTS.md\` 的一致性，发现冲突先修正再写入，确需改 \`AGENTS.md\` 须回 \`${BRAND.orgName}/${BRAND.govRepo}\` 建单修订并经 \`M0.x\` 补丁同步。
 - **本地非入仓目录 \`staging/\`**：结构与清理要求见受管文件 \`staging/README.md\`（\`staging/issue-<N>/{notes,review,evidence,tmp}\` 与 \`staging/scratch/\`），严禁存放私钥或明文 Secret；使用 \`staging/issue-<N>/notes/checkpoint.md\` 绑定 Issue、角色、分支与授权范围滚动记录进度（仅实施 Sub-Agent 可续跑与更新；主会话仅调度汇报；独立只读审查 Worktree 严禁接续实施），关键节点与跨机切换前同步推送分支并在关联 Issue 留简短进展评论。
 - **本地凭据目录**：工作区外层 \`../.config/\`（\`review/verifier.pkcs8.pem\` 等），不入任何 Git 仓库且排除云同步。
 - **短期分支命名**：\`<type>/<issue号>-<slug>\`（\`<issue号>\` 不补 0，\`<slug>\` 为小写字母数字单连字符，如 \`feat/12-add-parser\`）；系统保留 \`main\`、\`chore/gov-sync-m0*\` 与 \`dependabot/*\`。
@@ -301,6 +304,8 @@ function agentsPolicyMarkdown(repo: string): string {
 - **自然准确的中文表达**：所有文档、Issue、PR、审查意见和汇报均使用自然、准确的中文完整句子（代码标识、命令与提交类型前缀除外）；不写电报体，不使用生造词或生搬硬套的黑话，能用一句话说清楚的内容不拆成两句。
 - **客观据实与验证边界**：所有结论必须以实际读取的文件、接口返回或命令输出为准，严禁编造事实、代码行为或测试结果；汇报必须清晰区分已验证事实、未验证项、合理推测与失败阻塞项，未实际执行或未通过验证的任务一律标注未完成，严禁以目测或推断代替验证。
 - **防乱写文件与落盘纪律（三分边界）**：（1）汇报、分析报告、调研总结与方案对比默认**仅输出在屏幕**，仅在用户**显式同意**后方可落盘至合规位置（\`docs/\` 或 \`staging/issue-<N>/notes/\`），且**落盘前必须先设计并确认规范的文件骨架**；（2）确需落盘的极短命临时文件写入**系统临时目录**（Linux/macOS 为 \`/tmp/\`，Windows 为 \`%TEMP%\`），写前先设计清晰命名骨架；（3）仅实施 Sub-Agent 维护的 \`staging/issue-<N>/notes/checkpoint.md\` 与审查提交所需的 \`staging/issue-<N>/review/pr-<M>.json\` 允许按规范直接写入，除此以外严禁未经显式同意擅自在仓内新建报告或草稿文件。
+- **禁止引用仓外本地知识文件**：严禁引用仓库目录之外的本地参考资料、业务输入文档、外部源码或宿主机个人文件（仅豁免 \`../.config/\`［仅签名脚本按相对路径读取，AI 严禁读取或拷入；默认路径随 \`#43\` 迁移生效］、\`../.worktrees/\`、\`/tmp/\` 或 \`%TEMP%\` 这 3 类基础设施路径及受控调用治理仓 \`scripts/submit-review.ts\`）；确需参考须先建议用户脱敏并确认无风险后拷入 \`docs/references/\`。
+- **延伸文档冲突前置校验**：编写或修订 \`PROJECT.md\`、\`${BRAND.extDir}/\`、\`docs/\` 等延伸文档前须主动核对是否与 \`AGENTS.md\` 冲突或不一致，发现冲突先修正再写入；确需修改 \`AGENTS.md\` 时严禁在本仓直接修改，须经评估后回 \`${BRAND.orgName}/${BRAND.govRepo}\` 建单修订并经 \`M0.x\` 补丁同步。
 
 ## 主会话允许动作与显式禁止清单
 
