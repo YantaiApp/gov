@@ -55,3 +55,10 @@ GitHub Free 组织不支持对私有仓库强制生效 Rulesets，因此内部�
 - 命令行与手机端保留 PR 评论指令作为备用路径，摘要缩短为 12 位前缀（向后兼容完整 64 位），并允许在指令上方填写自然中文审批意见（拒绝代码围栏、多条指令与指令后多余文字）。
 - 两种审批路径均严格经过管理员身份校验、撤销时间校验、TOCTOU 二次回读与 D1 熔断开关。
 - 受管待批标签由机器味较重的 `needs-human-review` 更名为 `awaiting-approval`。
+
+## 11. 工作区 `.config/`（排除云同步）、统一 `staging/`、Worktree 与不补 0 编号体系
+
+- **本地凭据位置**：将原家目录独立配置目录迁移至 `<workspace>/.config/`（按 `review/`、`github-apps/`、`secrets/` 分类，`0700`/`0600`），以便脚本按相对路径定位且避免跨仓库硬编码家目录；同时为 `.config/` 设置文件系统 Dropbox 忽略属性（`user.com.dropbox.ignored=1`）并纳入受管 `.gitignore`，确保明文密钥绝不上云、绝不入仓。
+- **`staging/` 受管说明**：将 `staging/README.md` 纳入受管只读区（`MANIFEST.json` 的 `mode: "full"`），全组织统一按 `staging/issue-<N>/{notes,review,evidence,tmp}` 与 `staging/scratch/` 管理本地过程产物。
+- **分支与 Worktree**：短期分支收紧为 `<type>/<issue号>-<slug>`（不补 0、合法单连字符），Worktree 统一放在工作区外层 `.worktrees/<repo短名>/` 下并按 1:1 规则映射（开发 `<type>-<issue号>-<slug>`，独立审查 `review-pr-<pr号>`）。
+- **编号与 `docs/` 骨架**：消费仓与新规范统一采用 `<PREFIX>-<N>` 不补 0 编号体系（12 类推荐前缀），`gov.git` 既有已冻结的 `R-01` 至 `R-13` 反向测试编号保持不变；消费仓 `docs/` 采用“推荐骨架、按需创建、不建空壳、不硬阻断”策略。

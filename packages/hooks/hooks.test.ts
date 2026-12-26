@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { BRAND, managedFiles, partialManagedFiles, seedFiles } from '../core/index.ts';
+import { BRAND, MANAGED_GITIGNORE_BLOCK, managedFiles, partialManagedFiles, seedFiles } from '../core/index.ts';
 import { loadHookFiles } from './index.ts';
 
 function run(cmd: string, args: string[], cwd: string, env?: Record<string, string>) {
@@ -95,7 +95,7 @@ test('pre-commit 拦截 main 直提、受管修改、staging 与密钥，放行�
     run('git', ['reset', 'HEAD', 'AGENTS.md'], fx.root);
 
     // 3. 修改 .gitignore 局部区块外内容必须放行，改区块内必须阻断
-    writeFileSync(join(fx.root, '.gitignore'), `${BRAND.managedBlockStart}\n/staging/*\n!/staging/README.md\n${BRAND.managedBlockEnd}\ndist/\n`, 'utf8');
+    writeFileSync(join(fx.root, '.gitignore'), `${MANAGED_GITIGNORE_BLOCK}\ndist/\n`, 'utf8');
     run('git', ['add', '.gitignore'], fx.root);
     const outsideBlock = run(process.execPath, [runner, 'pre-commit'], fx.root);
     assert.equal(outsideBlock.status, 0, outsideBlock.stderr);
@@ -129,11 +129,16 @@ test('pre-commit 拦截 main 直提、受管修改、staging 与密钥，放行�
     run('git', ['checkout', '--', '.claude/settings.json'], fx.root);
     run('git', ['reset', 'HEAD', '.claude/settings.json'], fx.root);
 
-    // 5. 拦截 staging/ 临时文件与 .env 私钥文件，放行 staging/README.md
+    // 5. 受管仓直接修改 staging/README.md 会被 MANIFEST 拦截，但治理同步（YANTAI_GOV_SYNC=1）放行；同时拦截 staging/draft.txt 与 .env 私钥文件
     mkdirSync(join(fx.root, 'staging'), { recursive: true });
     writeFileSync(join(fx.root, 'staging/README.md'), '# 临时目录说明\n', 'utf8');
     run('git', ['add', 'staging/README.md'], fx.root);
-    assert.equal(run(process.execPath, [runner, 'pre-commit'], fx.root).status, 0);
+    const directStagingReadme = run(process.execPath, [runner, 'pre-commit'], fx.root);
+    assert.notEqual(directStagingReadme.status, 0);
+    assert.match(directStagingReadme.stderr, /staging\/README\.md/);
+    assert.equal(run(process.execPath, [runner, 'pre-commit'], fx.root, { YANTAI_GOV_SYNC: '1' }).status, 0);
+    run('git', ['checkout', '--', 'staging/README.md'], fx.root);
+    run('git', ['reset', 'HEAD', 'staging/README.md'], fx.root);
 
     writeFileSync(join(fx.root, 'staging/draft.txt'), 'tmp\n', 'utf8');
     run('git', ['add', '-f', 'staging/draft.txt'], fx.root);

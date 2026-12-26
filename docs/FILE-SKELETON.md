@@ -1,6 +1,6 @@
 # 治理仓与消费仓文件骨架规范
 
-本文是 `YantaiApp/gov` 维护文件分类、受管区、消费仓受控扩展区、局部受管块与禁止同步边界的唯一权威规范。当前处于 M0 规范阶段，同步生成器与 `MANIFEST.json` 计算逻辑将在 M1 的 `packages/core/` 中实现。
+本文是 `YantaiApp/gov` 维护文件分类、受管区、消费仓受控扩展区、局部受管块与禁止同步边界的唯一权威规范。同步生成器、`MANIFEST.json` 计算逻辑与本地钩子已全部在 `packages/core/` 与 `packages/hooks/` 实现并上线运行。
 
 ## 1. 文件三大分类
 
@@ -17,14 +17,15 @@
 | 路径 | 同步策略 | `MANIFEST.json` 记录方式 | 说明 |
 | --- | --- | --- | --- |
 | `AGENTS.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | 精炼 AI 总入口、文件权限边界、全部铁律与本仓自包含规则索引 |
-| `CLAUDE.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | Claude Code 桥接入口；消费仓受管生成时用 `@` 直接引入 `AGENTS.md`、`PROJECT.md`、`.github/gov/GOVERNANCE.md` 与 `.github/gov/AGENTS-POLICY.md`（M0 阶段暂只引入前两者以避免悬空引用） |
-| `GEMINI.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | Gemini CLI / Antigravity 桥接入口；消费仓受管生成时用 `@` 直接引入 `AGENTS.md`、`PROJECT.md`、`.github/gov/GOVERNANCE.md` 与 `.github/gov/AGENTS-POLICY.md`（M0 阶段暂只引入前两者以避免悬空引用） |
+| `CLAUDE.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | Claude Code 桥接入口；消费仓受管生成时用 `@` 直接引入 `AGENTS.md`、`PROJECT.md`、`.github/gov/GOVERNANCE.md` 与 `.github/gov/AGENTS-POLICY.md`（治理仓与组织默认仓不生成 `.github/gov/`，仅引入前两者以避免悬空引用） |
+| `GEMINI.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | Gemini CLI / Antigravity 桥接入口；消费仓受管生成时用 `@` 直接引入 `AGENTS.md`、`PROJECT.md`、`.github/gov/GOVERNANCE.md` 与 `.github/gov/AGENTS-POLICY.md`（治理仓与组织默认仓不生成 `.github/gov/`，仅引入前两者以避免悬空引用） |
+| `staging/README.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | `staging/` 目录下唯一入仓文件，规范本地非入仓过程产物骨架、生命周期与安全红线 |
 | `.github/gov/GOVERNANCE.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | 消费仓自包含完整中文治理指南 |
-| `.github/gov/AGENTS-POLICY.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | 主会话允许动作、默认 Sub-Agent 路由与交接标准 |
+| `.github/gov/AGENTS-POLICY.md` | 整文件受管 | 精确 SHA-256（`mode: "full"`） | 主会话允许动作、显式禁止清单、默认 Sub-Agent 路由与表达纪律 |
 | `.github/gov/MANIFEST.json` | 整文件受管 | 不包含自身摘要（避免自引用循环） | 记录治理版本、受管路径清单、同步模式与整文件 SHA-256 校验和 |
-| `.github/gov/hooks/*` | 整文件受管 | 逐文件精确 SHA-256（`mode: "full"`） | `pre-commit`、`commit-msg`、`pre-push` 的 2 行 Shell 壳及对应的 Node.js 24 原生 TypeScript 校验脚本 |
+| `.github/gov/hooks/*` | 整文件受管 | 逐文件精确 SHA-256（`mode: "full"`） | `pre-commit`、`commit-msg`、`pre-push` 的 2 行 Shell 壳及对应的 Node.js 24 原生 TypeScript 校验脚本（含 `doctor.ts`） |
 | `.claude/settings.json` | 局部受管 | 标记 `mode: "partial"` | 仅管控 `attribution` 字段（关闭 AI 提交/PR 署名与会话链接），保留其余字段 |
-| `.gitignore` | 局部受管 | 标记 `mode: "partial"` | 仅管控 `# BEGIN yantai-gov managed` 与 `# END yantai-gov managed` 之间的治理忽略项（`/staging/*` 与 `!/staging/README.md`） |
+| `.gitignore` | 局部受管 | 标记 `mode: "partial"` | 仅管控 `# BEGIN yantai-gov managed` 与 `# END yantai-gov managed` 之间的治理忽略项（`/.config/`、`/.worktrees/`、`/staging/*` 与 `!/staging/README.md`） |
 | `.gitattributes` | 局部受管 | 标记 `mode: "partial"` | 仅管控 `# BEGIN yantai-gov managed` 与 `# END yantai-gov managed` 之间的跨平台 `eol=lf` 规则 |
 
 校验规则要求：本地 `pre-commit` 仅拦截局部受管文件的受管区块或 `attribution` 字段变更，消费仓在区块之外新增自身忽略规则或配置字段不会触发误报。
@@ -58,14 +59,59 @@
 - 治理仓自身工程配置：`package.json`、`package-lock.json`、`tsconfig.json`、`.github/workflows/`、`.github/dependabot.yml` 以及治理仓 `README.md` 与 `PROJECT.md` 正文。
 - 构建缓存与系统垃圾：`node_modules/`、`.wrangler/`、`coverage/`、`*.log`、`.DS_Store`。
 
-## 6. 多语言文档预留约定
+## 6. 消费仓 `docs/` 推荐骨架与工作区外层本地目录
+
+### 6.1 消费仓 `docs/` 推荐标准骨架（按需创建，不建空壳）
+
+治理规范仅约定「撰写某类文档时应放哪里、如何命名」，小仓无需预先创建空文件；业务专题目录可自由扩展并在 `PROJECT.md` 中登记（严禁与语言代码目录冲突）：
+
+```text
+docs/
+├── REQUIREMENTS.md              # 需求规格（REQ-*、NFR-*、US-*）
+├── ARCHITECTURE.md              # 系统架构、模块边界与核心数据流
+├── DECISIONS.md                 # 轻量决策台账（中小型仓用单文件记录 ADR-*）
+├── TESTS.md                     # 核心正向测试与验收矩阵（TC-*；反向矩阵可用 REVERSE-TESTS.md 承载 RT-*）
+├── OPERATIONS.md                # 部署、配置、排障、风险与演练手册（RISK-*、DRILL-*）
+├── adr/ADR-<N>-<slug>.md        # 决策较多时的独立 ADR 文件（不补 0）
+├── poc/POC-<N>-<slug>.md        # 技术探索与实验报告
+├── rfc/RFC-<N>-<slug>.md        # 重大变更设计提案（按需）
+├── incidents/INC-<N>-<slug>.md  # 线上故障复盘
+└── en/                          # 多语言预留（BCP 47 目录，镜像同名文件）
+```
+
+### 6.2 消费仓本地 `staging/` 骨架与存量迁移（不入仓）
+
+除受管的 `staging/README.md` 外全部忽略：按 `staging/issue-<N>/{notes,review,evidence,tmp}` 与 `staging/scratch/` 组织；约定 `staging/issue-<N>/notes/checkpoint.md` 为绑定 Issue、角色、分支与授权范围的滚动检查点（仅实施 Sub-Agent 可续跑与更新，主会话仅调度汇报，全新独立只读审查 Worktree 严禁接续实施；跨设备通过远端分支与 Issue 评论兜底）。严禁存放私钥、API Key 或明文 Secret；Issue 关闭并归档脱敏证据后删除对应目录。
+
+**存量消费仓已有非受管 `staging/README.md` 时的迁移路径**：`mergeManagedFile` 对缺少 `yantai:managed-file` 自校验头的既有 `staging/README.md` 按 fail-closed 返回 `conflict` 并零写入中止（防止静默覆盖用户自定义说明）。迁移不得弱化受管保护门禁：
+- **上线前迁移（推荐）**：在部署包含受管 `staging/README.md` 的新版 Worker 之前，将原说明备份至 `PROJECT.md` 或 `docs/`，通过常规 PR 删除旧文件（此时尚未纳入受管只读集合），合并并升级 Worker 后由管理员评论 `/yantai sync` 接入受管 `staging/README.md`；
+- **上线后遗留仓迁移**：新版 `yantai/governance` 已严格禁止非 `yantai-writer[bot]` 删除或修改 `staging/README.md`，常规 PR 会被 `managed-file-unauthorized` 阻断；须先在 `YantaiApp/gov` 建单按治理例外登记范围、理由、补偿与到期时间，或通过受控的 `yantai-writer[bot]` 授权迁移流程完成替换。
+
+### 6.3 工作区外层 `.config/` 与 `.worktrees/`（不入任何 Git 仓库）
+
+```text
+<workspace>/
+├── .config/                                     # 0700，排除云同步（如 Dropbox user.com.dropbox.ignored=1）
+│   ├── review/                                  # verifier.pkcs8.pem (0600)、verifier.spki.pem (0644)
+│   ├── github-apps/                             # yantai-{admin,writer,reviewer,merger}.{pkcs1,pkcs8}.pem (0600)
+│   └── secrets/                                 # webhook.secret (0600)、queue.secret (0600)
+├── .worktrees/                                  # 统一 Worktree 根目录
+│   └── <repo短名>/
+│       ├── <type>-<issue号>-<slug>/             # 开发 Worktree（分支名 / 换 -）
+│       └── review-pr-<pr号>/                    # 只读 detached HEAD 审查 Worktree
+├── gov.git/
+├── github.git/
+└── <Repo>.git/
+```
+
+## 7. 多语言文档预留约定
 
 多语言文档统一采用标准 BCP 47 语言代码（简体中文 `zh-CN`，英文 `en`）：
 
 - GitHub 根目录入口文件（如 `README.md`、`CONTRIBUTING.md`、`SECURITY.md`）默认中文且不加后缀，未来提供英文版时使用 `*.en.md`（如 `README.en.md`）并在文件顶部互相链接。
 - `docs/` 目录默认直放简体中文文档；未来新增其他语言时，按语言代码建立子目录（如 `docs/en/`）镜像同名文件，避免在当前单语阶段增加冗余层级。
-- 治理受管核心文件（`AGENTS.md`、`.github/gov/`）仅维持单一权威中文版，不做双语并行维护，以防规则条款出现漂移冲突。
+- 治理受管核心文件（`AGENTS.md`、`.github/gov/`、`staging/README.md`）仅维持单一权威中文版，不做双语并行维护，以防规则条款出现漂移冲突。
 
-## 7. 变更规则
+## 8. 变更规则
 
 新增、删除、改名受管路径或调整合并策略时，必须在同一 PR 中同步更新本文、`packages/core/` 同步实现及对应正反向测试；若涉及消费仓受管内容变化，发布后须通过 `M0.x` 补丁 PR 经人工确认后逐仓同步。

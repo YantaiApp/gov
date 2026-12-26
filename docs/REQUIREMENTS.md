@@ -25,10 +25,12 @@
 
 ### 1.4 语言与表达总则
 
-全部文档、Issue 标题与正文、PR 标题与正文、提交摘要（Conventional Commits 英文类型前缀配中文摘要）、自动化审核报告、本地独立审查意见、检查摘要与告警通知统一使用中文。所有中文表述必须为自然、准确的完整句子，不写电报体，不自造词语，也不从其他行业搬用偏门词汇；能用一句话说清楚的内容不拆成两句。
+- **自然准确的中文表达**：所有文档、Issue、PR、审查意见和汇报均使用自然、准确的中文完整句子（代码标识、命令与提交类型前缀除外）；不写电报体，不使用生造词或生搬硬套的黑话，能用一句话说清楚的内容不拆成两句。
+- **客观据实、不迎合不臆断**：陈述保持客观克制，不夸大成果、不盲目附和；发现需求前提、规则或方案存在缺陷时直接指出并说明依据。所有结论必须以实际读取的文件、接口返回或命令输出为准，严禁编造事实、代码行为或测试结果。
+- **明确区分验证边界**：汇报进度与结果时，必须清晰区分已验证事实、未验证项、合理推测与失败阻塞项；未实际执行或未通过验证的任务一律标注未完成，严禁以目测或推断代替验证。
 
 - **白名单机器人英文豁免**：`dependabot[bot]` 等白名单内的合法 GitHub App 豁免提交摘要与 PR 标题须含中文的限制，避免自动依赖更新被误拦。
-- **多语言文档预留规范**：语言代码统一采用标准 BCP 47 格式（简体中文 `zh-CN`，英文 `en`）。GitHub 根入口文件（`README.md`、`CONTRIBUTING.md`、`SECURITY.md` 等）默认中文不加后缀，预留 `*.en.md`（如 `README.en.md`）并在顶部互链；`docs/` 下默认直放简体中文，未来新增语言时按语言代码建子目录（如 `docs/en/`）镜像同名文件；治理受管核心文件（`AGENTS.md`、`.github/gov/`）仅保留单一权威中文版，不做双语并行维护。
+- **多语言文档预留规范**：语言代码统一采用标准 BCP 47 格式（简体中文 `zh-CN`，英文 `en`）。GitHub 根入口文件（`README.md`、`CONTRIBUTING.md`、`SECURITY.md` 等）默认中文不加后缀，预留 `*.en.md`（如 `README.en.md`）并在顶部互链；`docs/` 下默认直放简体中文，未来新增语言时按语言代码建子目录（如 `docs/en/`）镜像同名文件；治理受管核心文件（`AGENTS.md`、`.github/gov/`、`staging/README.md`）仅保留单一权威中文版，不做双语并行维护。
 
 ## 2. GitHub 端配置需求
 
@@ -59,7 +61,7 @@
 - **Queues 队列**：主队列（批大小 1、并发 1、最多重试 5 次）配合死信队列；队列消息使用独立 `QUEUE_SECRET` 签名，且仅存最小公开路由投影，不将评论正文或凭据写入队列。
 - **Cron 定时巡检**：每 15 分钟分页补扫全组织公开仓的开放 PR；每 6 小时核对全组织公开仓配置，发现非受管漂移时幂等维护漂移告警 Issue。
 - **本地独立审查与 Ed25519 验签端点**：Worker 已彻底移除远程 LLM API 调用与相关密钥，仅配置 `REVIEW_VERIFIER_PUBLIC_KEY`（Ed25519 SPKI 公钥）。本地独立只读审查完成（可参考 `chatgpt-codex-connector` 的非阻塞评论）后，通过 `scripts/submit-review.ts` 使用本机 `0600` 私钥签发明确二值结论（`approve` 且零 `blocker` 为通过，`request_changes` 为不通过）并 POST 至 `/gov/governance/review-submit`；Worker 完成流式体积校验、验签、短 TTL 与 nonce 防重放、最新 `headSha` 与撤销时序校验后，由服务端重算摘要并发布 `yantai/auto-review`（`success` 或 `failure`）与中文 PR Review。
-- **Secrets 管理**：四个 App 的 PKCS#8 私钥、`WEBHOOK_SECRET`、`QUEUE_SECRET` 仅存于 Cloudflare Workers Secrets，本地审查签名私钥仅存于开发机 `~/.config/yantai-gov/keys/review-verifier.pkcs8.pem`（`0600`），严禁进入任何 Git 仓库或上传云端。
+- **Secrets 管理**：四个 App 的 PKCS#8 私钥、`WEBHOOK_SECRET`、`QUEUE_SECRET` 仅存于 Cloudflare Workers Secrets；本地凭据统一置于工作区外层 `<workspace>/.config/`（目录 `0700`、敏感文件 `0600`，按 `review/`、`github-apps/`、`secrets/` 分类，设置 Dropbox 忽略属性排除云同步），本地审查签名私钥为 `<workspace>/.config/review/verifier.pkcs8.pem`，严禁进入任何 Git 仓库或上传云端。
 
 ### 2.4 私有仓库与多设备密钥边界
 
@@ -98,7 +100,7 @@
 完整的文件分类、同步策略、局部受管块规则和禁止同步黑名单以 [FILE-SKELETON.md](FILE-SKELETON.md) 为准。关键要求如下：
 
 - **组织默认仓（`YantaiApp/.github`）**：根目录维护社区健康文档，`profile/README.md` 维护组织主页，`.github/ISSUE_TEMPLATE/` 维护无数字编号的六份 YAML（`config.yml`、`task.yml`、`bug.yml`、`feature.yml`、`design.yml`、`spike.yml`），`.github/PULL_REQUEST_TEMPLATE.md` 维护默认 PR 模板。
-- **消费仓受管只读区（Managed）**：`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.github/gov/GOVERNANCE.md`、`.github/gov/AGENTS-POLICY.md`、`.github/gov/MANIFEST.json`、`.github/gov/hooks/` 为整文件受管；`.claude/settings.json`（仅 `attribution` 字段）、`.gitignore` 与 `.gitattributes`（均使用 `# BEGIN yantai-gov managed` / `# END yantai-gov managed` 区块）为局部受管。`MANIFEST.json` 不包含自身摘要，避免自引用循环。
+- **消费仓受管只读区（Managed）**：`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`staging/README.md`、`.github/gov/GOVERNANCE.md`、`.github/gov/AGENTS-POLICY.md`、`.github/gov/MANIFEST.json`、`.github/gov/hooks/` 为整文件受管；`.claude/settings.json`（仅 `attribution` 字段）、`.gitignore`（包含 `/.config/`、`/.worktrees/`、`/staging/*` 与 `!/staging/README.md`）与 `.gitattributes`（均使用 `# BEGIN yantai-gov managed` / `# END yantai-gov managed` 区块）为局部受管。`MANIFEST.json` 不包含自身摘要，避免自引用循环。
 - **消费仓受控扩展区（Seed-Once）**：首次 M0 接入时生成 `PROJECT.md`、`README.md`、`.github/gov-ext/labels.json`、`.github/gov-ext/issue-types.json`、`.github/gov-ext/agents.json` 与 `.github/gov-ext/hooks/` 目录占位，第二次及以后永不覆盖。
 - **`AGENTS.md` 精炼自包含**：根目录 `AGENTS.md` 保持精炼自然中文，顶部明确核心开发理念与进入仓库后的自动启动自检，写全全部硬铁律并引导阅读本仓自包含的 `.github/gov/GOVERNANCE.md`、`.github/gov/AGENTS-POLICY.md`、`PROJECT.md` 与 `.github/gov-ext/agents.json`；消费仓受管生成的 `CLAUDE.md` 与 `GEMINI.md` 将直接用 `@` 语法同时引入 `AGENTS.md`、`PROJECT.md`、`.github/gov/GOVERNANCE.md` 和 `.github/gov/AGENTS-POLICY.md`（治理仓与组织默认仓本身不生成消费仓受管目录 `.github/gov/`，故仅引入 `AGENTS.md` 与 `PROJECT.md` 以避免悬空引用），确保 Codex、Claude Code、Gemini CLI 与 Antigravity 启动即完整掌握开发理念与规则，无需跨仓查阅治理仓。
 - **跨平台保障**：通过局部受管 `.gitattributes` 强制代码、文档、JSON、YAML 和钩子脚本统一使用 LF 换行符，防止 Windows CRLF 破坏校验和与钩子执行。

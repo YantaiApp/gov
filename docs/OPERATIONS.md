@@ -28,7 +28,7 @@
 
 1. 已在 GitHub 组织 `YantaiApp`（数字 ID `373424930`）中创建四个私有 App，按 [REQUIREMENTS.md](REQUIREMENTS.md) 第 2.2 节授予最小权限；仅 `yantai-admin` 开启 Webhook（指向 `https://cfworker-yantaiapp.ipzz.net/gov/governance/github`，`application/json`，开启 SSL 验证与密钥验签）。
 2. 已在 Cloudflare 创建主队列 `yantai-governance-events`、死信队列 `yantai-governance-dlq` 与 D1 数据库 `yantai-governance` 并执行 `services/schema.sql`。
-3. 四个 App 的 PKCS#8 私钥及 Webhook/队列秘密仅通过 `wrangler secret put` 写入 Cloudflare Workers Secrets（`ADMIN_KEY`、`WRITER_KEY`、`REVIEWER_KEY`、`MERGER_KEY`、`WEBHOOK_SECRET`、`QUEUE_SECRET`），`services/wrangler.toml` 仅保存非密 `REVIEW_VERIFIER_PUBLIC_KEY`（对应私钥仅存本机 `~/.config/yantai-gov/keys/review-verifier.pkcs8.pem`，权限 `0600`），严禁将私钥写入仓库或日志。
+3. 四个 App 的 PKCS#8 私钥及 Webhook/队列秘密仅通过 `wrangler secret put` 写入 Cloudflare Workers Secrets（`ADMIN_KEY`、`WRITER_KEY`、`REVIEWER_KEY`、`MERGER_KEY`、`WEBHOOK_SECRET`、`QUEUE_SECRET`），`services/wrangler.toml` 仅保存非密 `REVIEW_VERIFIER_PUBLIC_KEY`（对应私钥及本地凭据统一存工作区外层 `<workspace>/.config/`，目录 `0700`、敏感文件 `0600`，并设置 Dropbox 忽略属性排除云同步；审查私钥路径为 `<workspace>/.config/review/verifier.pkcs8.pem`，App 私钥为 `github-apps/yantai-*.pkcs8.pem`，对称密钥为 `secrets/{webhook,queue}.secret`），严禁将私钥写入仓库、日志或上传云端。
 4. 已在 `ipzz.net` Zone 配置橙云占位 DNS（`AAAA cfworker-yantaiapp -> 100::`）与 Dashboard 托管的 Workers Route，不在 `wrangler.toml` 中托管路由。
 5. **双治理仓必需检查 Ruleset 已激活（无绕过主体）**：
    - `YantaiApp/gov`：`Yantai governance required checks`（Ruleset ID `30509787`，`enforcement: active`，`bypass_actors: []`，`refs/heads/main`，严格状态检查，绑定 `yantai/governance` -> `6390628` 与 `yantai/auto-review` -> `6390669`）。
@@ -53,7 +53,7 @@ npm run review:submit -- --repo <仓库名> --pr <PR编号> --review <审查JSON
 
 脚本会校验私钥文件为普通文件、权限 `0600`、非符号链接且属主为当前用户，执行本地 Schema 预检，自动获取 PR 最新 `headSha`，生成随机 `nonce` 与短有效期（默认 30 分钟）并完成 Ed25519 签名后 POST 至 `https://cfworker-yantaiapp.ipzz.net/gov/governance/review-submit`。Worker 验签并联动刷新 `yantai/governance` 后，仅「通过」结论会打标 `awaiting-approval` 并提供原生批准按钮。
 
-注：本地如无 `review-verifier.pkcs8.pem`（例如换新设备），须重新生成一对 Ed25519 密钥并同步更新 `services/wrangler.toml` 的 `REVIEW_VERIFIER_PUBLIC_KEY` 后重新部署 Worker。
+注：本地如无 `<workspace>/.config/review/verifier.pkcs8.pem`（例如换新设备），须重新生成一对 Ed25519 密钥并同步更新 `services/wrangler.toml` 的 `REVIEW_VERIFIER_PUBLIC_KEY` 后重新部署 Worker。
 
 ## 4. 多设备本地初始化（Windows / macOS / Linux）
 
@@ -98,4 +98,5 @@ gh pr comment <pr号> -R YantaiApp/<repo> --body "/yantai revoke"
 - **Webhook 丢事件或限流**：核对 GitHub App 投递记录与 Cloudflare 队列积压/死信队列；必要时重投原事件或在 Issue 评论 `/yantai sync`，或等待下一轮定时巡检。
 - **本地审查提交返回 `401`/`409`**：核对本机私钥与 Worker `REVIEW_VERIFIER_PUBLIC_KEY` 是否匹配、系统时钟是否准确、`headSha` 是否已因新提交过期、是否触发撤销需重新签发，或 `nonce` 是否重复使用。严禁移除 `yantai/auto-review` 或 `yantai/governance` 必需检查强行放行。
 - **配置漂移**：定时巡检检出非受管漂移时会输出脱敏日志并幂等维护唯一告警 Issue；核实原因后通过 `/yantai sync` 或审批后的回退 PR 恢复。
+- **存量仓非受管 `staging/README.md` 同步冲突**：若旧消费仓此前已自建无 `yantai:managed-file` 自校验头的 `staging/README.md`，`/yantai sync` 会按 fail-closed 返回 `conflict` 且零写入中止。迁移不得弱化受管保护门禁：**上线前**先将自定义说明备份至 `PROJECT.md` 或 `docs/`，趁该路径尚未纳入受管集合时通过常规 PR 删除旧文件，待新版 Worker 部署后评论 `/yantai sync` 接入受管版本；**上线后**常规 PR 删除会被 `yantai/governance`（`managed-file-unauthorized`）阻断，须先在 `YantaiApp/gov` 按治理例外建单登记或走受控 `yantai-writer[bot]` 授权迁移流程。
 - **凭据疑似泄露**：立即在 Cloudflare 侧关闭熔断开关停用自动合并，吊销并轮换受影响 App 私钥或 Webhook/队列密钥及本地审查 Ed25519 密钥对，审计受影响时间窗内的提交与合并记录后重新验收。

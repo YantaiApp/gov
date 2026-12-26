@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   BRAND,
+  isManagedPath,
   MANAGED_GITATTRIBUTES_PATH,
+  MANAGED_GITIGNORE_BLOCK,
   MANAGED_GITIGNORE_PATH,
   MANAGED_SETTINGS_PATH,
   MANIFEST_PATH,
@@ -13,6 +15,7 @@ import {
   partialManagedFiles,
   seedFiles,
   sha256Hex,
+  STAGING_README_PATH,
   type ManagedManifest,
 } from './index.ts';
 
@@ -48,8 +51,52 @@ test('受管文件包含完整三端自动引入入口且 MANIFEST.json 不包�
     assert.ok(files[entry].includes(`${BRAND.managedDir}/GOVERNANCE.md`));
     assert.ok(files[entry].includes(`${BRAND.managedDir}/AGENTS-POLICY.md`));
   }
-  assert.ok(files['AGENTS.md'].includes('核心开发理念与启动自检'));
+  assert.ok(files['AGENTS.md'].includes('置顶硬禁令'));
+  assert.ok(files['AGENTS.md'].includes('只能在 `PROJECT.md`'));
+  assert.ok(files['AGENTS.md'].includes('1. 启动自检与中断恢复'));
+  assert.ok(files['AGENTS.md'].includes('6. Issue-Driven 端到端流程与不可突破红线'));
   assert.ok(files['AGENTS.md'].includes('Karpathy'));
+  assert.equal(Object.hasOwn(files, STAGING_README_PATH), true);
+  assert.equal(isManagedPath(STAGING_README_PATH), true);
+  assert.equal(manifest.files[STAGING_README_PATH]?.mode, 'full');
+  assert.ok(MANAGED_GITIGNORE_BLOCK.includes('/.config/'));
+  assert.ok(MANAGED_GITIGNORE_BLOCK.includes('/.worktrees/'));
+  assert.ok(MANAGED_GITIGNORE_BLOCK.includes('/staging/*'));
+  assert.ok(MANAGED_GITIGNORE_BLOCK.includes('!/staging/README.md'));
+  assert.ok(files['AGENTS.md'].includes('治理内容来源与文件权限总表'));
+  assert.ok(files['AGENTS.md'].includes('显式禁止清单'));
+  assert.ok(files['AGENTS.md'].includes('docs/'));
+  assert.ok(files['AGENTS.md'].includes('staging/README.md'));
+  assert.ok(files['AGENTS.md'].includes('先评估再处理、不迎合不吹捧'));
+  assert.ok(files['AGENTS.md'].includes('显式同意'));
+  assert.ok(files['AGENTS.md'].includes('/tmp/'));
+  assert.ok(files['AGENTS.md'].includes('%TEMP%'));
+  assert.ok(files['AGENTS.md'].includes('文件骨架'));
+  assert.ok(files['AGENTS.md'].includes('checkpoint.md'));
+  assert.ok(files['AGENTS.md'].includes('awaiting-auto-review'));
+  assert.ok(files['AGENTS.md'].includes('合理推测与失败阻塞项'));
+  assert.ok(files['AGENTS.md'].includes('仅实施'));
+  assert.ok(files['AGENTS.md'].includes('只读审查'));
+  assert.ok(files['AGENTS.md'].includes('1–2 分钟'));
+  assert.ok(files['AGENTS.md'].includes('自主评估修正'));
+  assert.ok(files[STAGING_README_PATH].includes('checkpoint.md'));
+  assert.ok(files[STAGING_README_PATH].includes('跨设备兜底'));
+  assert.ok(files[STAGING_README_PATH].includes('仅**实施 Sub-Agent**'));
+  assert.ok(files[STAGING_README_PATH].includes('只读审查 Worktree'));
+  for (const prefix of ['REQ', 'NFR', 'US', 'ADR', 'POC', 'RFC', 'AC', 'TC', 'RT', 'RISK', 'DRILL', 'INC']) {
+    assert.ok(files['AGENTS.md'].includes(`\`${prefix}\``), `AGENTS.md 缺少编号前缀 ${prefix}`);
+  }
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('严格不补 0'));
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('awaiting-auto-review'));
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('checkpoint.md'));
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('1–2 分钟'));
+  assert.ok(files[`${BRAND.managedDir}/GOVERNANCE.md`].includes('自主评估修正'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('显式禁止清单'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('合理推测与失败阻塞项'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('只读审查 Worktree'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('先评估再处理'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('/tmp/'));
+  assert.ok(files[`${BRAND.managedDir}/AGENTS-POLICY.md`].includes('%TEMP%'));
 });
 
 test('mergeManagedFile 拒绝篡改受管文件并保留局部受管块外的自定义配置', () => {
@@ -74,6 +121,19 @@ test('mergeManagedFile 拒绝篡改受管文件并保留局部受管块外的自
     'conflict'
   );
 
+  // 存量消费仓 staging/README.md 迁移双场景：无旧文件时创建，已有无自校验头旧文件时 fail-closed 返回 conflict。
+  assert.equal(
+    mergeManagedFile(STAGING_README_PATH, null, desired[STAGING_README_PATH], 'yantai-core').action,
+    'create'
+  );
+  const legacyStagingConflict = mergeManagedFile(
+    STAGING_README_PATH,
+    '# 本仓自建的旧 staging 说明\n',
+    desired[STAGING_README_PATH],
+    'yantai-core'
+  );
+  assert.equal(legacyStagingConflict.action, 'conflict');
+
   const settingsMerged = mergeManagedFile(
     MANAGED_SETTINGS_PATH,
     JSON.stringify({ permissions: { allow: ['read'] }, attribution: { commit: 'AI' } }),
@@ -95,6 +155,19 @@ test('mergeManagedFile 拒绝篡改受管文件并保留局部受管块外的自
   assert.ok(gitignoreMerged.content.includes('dist/\nnode_modules/'));
   assert.ok(gitignoreMerged.content.includes(BRAND.managedBlockStart));
   assert.ok(gitignoreMerged.content.includes(BRAND.managedBlockEnd));
+
+  // 验证旧版 .gitignore 受管块（仅含 /staging/* 与 !/staging/README.md）可原地升级并保留区块外自定义项。
+  const legacyGitignore = `dist/\n${BRAND.managedBlockStart}\n/staging/*\n!/staging/README.md\n${BRAND.managedBlockEnd}\nbuild/\n`;
+  const upgradedGitignore = mergeManagedFile(
+    MANAGED_GITIGNORE_PATH,
+    legacyGitignore,
+    partials[MANAGED_GITIGNORE_PATH],
+    'yantai-core'
+  );
+  assert.equal(upgradedGitignore.action, 'update');
+  assert.ok(upgradedGitignore.content.includes('dist/\n'));
+  assert.ok(upgradedGitignore.content.includes('\nbuild/\n'));
+  assert.ok(upgradedGitignore.content.includes('/.config/\n/.worktrees/\n/staging/*\n!/staging/README.md'));
 
   const brokenBlock = `${BRAND.managedBlockStart}\n/staging/*\n`;
   assert.equal(

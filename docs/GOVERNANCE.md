@@ -7,8 +7,9 @@
 - **治理仓 `YantaiApp/gov`**（本地 `gov.git`）：全组织唯一治理权威源和全部治理类 Issue 的唯一入口。
 - **组织默认仓 `YantaiApp/.github`**（本地直接使用实体目录 `github.git` 映射远端 `.github`，禁止在本地保留 `.github` 目录名或软链接）：仅承载组织主页、默认社区文档和默认 Issue/PR 模板，关闭自身 Issues，变更通过跨仓引用 `YantaiApp/gov#<编号>` 推进。
 - **消费仓 `YantaiApp/<Repo>`**（本地 `<Repo>.git`）：所有业务、工具和文档仓库，远端名称仅允许大驼峰或小写连字符风格，连字符 `-` 最多 2 个，禁止首尾连字符、连续 `--` 和混用风格。
-- 全部文档、Issue、PR、审查意见和汇报统一使用自然、准确的中文完整句子，不写电报体、不自造词、不挪用偏门行业词，能一句话说清楚不拆两句。
-- 多语言文档采用标准 BCP 47 代码预留（简体中文 `zh-CN`，英文 `en`）：根目录入口文件默认中文不加后缀，预留 `*.en.md`（如 `README.en.md`）；`docs/` 下默认直放简体中文，未来按语言代码建子目录（如 `docs/en/`）镜像同名文件；治理受管核心文件（`AGENTS.md`、`.github/gov/`）仅保留单一权威中文版，不做双语并行维护。
+- 全部文档、Issue、PR、审查意见和汇报均使用自然、准确的中文完整句子（代码标识、命令与提交类型前缀除外）；不写电报体，不使用生造词或生搬硬套的黑话，能用一句话说清楚的内容不拆成两句。
+- 多语言文档采用标准 BCP 47 代码预留（简体中文 `zh-CN`，英文 `en`）：根目录入口文件默认中文不加后缀，预留 `*.en.md`（如 `README.en.md`）；`docs/` 下默认直放简体中文，未来按语言代码建子目录（如 `docs/en/`）镜像同名文件；治理受管核心文件（`AGENTS.md`、`.github/gov/`、`staging/README.md`）仅保留单一权威中文版，不做双语并行维护。
+- **消费仓 `docs/` 推荐骨架（按需创建，不建空壳）**：顶层 `REQUIREMENTS.md`、`ARCHITECTURE.md`、`DECISIONS.md`、`TESTS.md`（或 `REVERSE-TESTS.md`）、`OPERATIONS.md`，多篇子目录 `adr/ADR-<N>-<slug>.md`、`poc/POC-<N>-<slug>.md`、`rfc/RFC-<N>-<slug>.md`、`incidents/INC-<N>-<slug>.md`；业务专题目录可自由扩展并在 `PROJECT.md` 登记，详见 [FILE-SKELETON.md](FILE-SKELETON.md)。
 
 ## Issue 生命周期与模板
 
@@ -33,14 +34,29 @@
 - 消费仓业务里程碑命名为 `M<正整数> <简洁中文交付目标>`，调整目标时原地修改名称和描述，保留 GitHub 编号。
 - 组织默认标签排除 `good first issue`、`help wanted`、`invalid`、`bug` 与 `enhancement`，保留 `documentation`、`dependencies`、`duplicate`、`wontfix`、`question` 以及受管标签 `governance`、`awaiting-approval`、`risk:low`、`risk:high`、`priority:urgent`、`priority:high`、`priority:medium`、`priority:low`。消费仓在 `.github/gov-ext/labels.json` 中按约定命名空间（如 `area:*`、`module:*`）派生自定义标签，禁止与原生类型、状态或治理保留前缀冲突。
 
+## 统一编号体系（严格不补 0）
+
+所有非 GitHub 原生条目统一采用 `<PREFIX>-<N>` 格式（全大写前缀加不补前导零的正整数，如 `AC-1`、`ADR-10`），单调递增且永久不复用；废弃条目保留编号并注明状态。里程碑沿用 `M0`、`M0.1`、`M1`，Issue/PR 沿用 GitHub 原生 `#<N>`，不重复自造编号。
+
+| 分组 | 前缀 | 含义与适用场景 | 作用域 | 示例 |
+| --- | --- | --- | --- | --- |
+| 需求与规格 | `REQ`、`NFR`、`US` | 功能需求、非功能需求、用户故事 | 仓库级 | `REQ-1`、`NFR-1`、`US-1` |
+| 设计与探索 | `ADR`、`POC`、`RFC` | 架构决策、概念验证实验、重大变更提案 | 仓库级 | `ADR-1`、`POC-1`、`RFC-1` |
+| 验证与风险 | `AC`、`TC`、`RT`、`RISK` | 验收条件（Issue 内局部编号，跨单写 `#12/AC-1`）、正向用例、反向用例、风险台账 | `AC` 局部，其余仓库级 | `AC-1`、`TC-1`、`RT-1`、`RISK-1` |
+| 演练与运维 | `DRILL`、`INC` | 实测演练记录、线上故障复盘 | 仓库级 | `DRILL-1`、`INC-1` |
+
+说明：`YantaiApp/gov` 既有已冻结的 `R-01` 至 `R-13` 反向测试编号保持不变；消费仓与新增反向测试统一采用不补 0 的 `RT-1` 体系。消费仓领域专属前缀须在 `PROJECT.md` 登记且不得与上述 12 类冲突。
+
 ## 提交、审核与合并
 
-- 公开仓库强制使用 SHA-256 对象格式、`main` 默认分支和短期分支；正式提交均须使用真实身份 SSH 签名，提交信息遵循 Conventional Commits（英文类型前缀配中文摘要；`dependabot[bot]` 等白名单合法 GitHub App 豁免英文提交限制）。
+- 公开仓库强制使用 SHA-256 对象格式、`main` 默认分支和短期分支；短期分支命名格式为 `<type>/<issue号>-<slug>`（`<issue号>` 不补 0，`<slug>` 为小写字母数字单连字符，建议不超过 48 字符，如 `feat/42-agents-baseline`），系统保留 `main`、`chore/gov-sync-m0*` 与 `dependabot/*`。
+- Git Worktree 严禁建在仓库目录内部，统一放在工作区外层 `../.worktrees/<repo短名>/<type>-<issue号>-<slug>`（分支名 `/` 换 `-`）；独立只读审查使用 detached HEAD `../.worktrees/<repo短名>/review-pr-<pr号>`。中断恢复时须遵循 [staging/README.md](../staging/README.md) 中的 `checkpoint.md` 角色边界（仅实施 Sub-Agent 可在原授权范围内续跑，主会话仅调度汇报，只读审查 Worktree 严禁接续实施）。
+- 正式提交均须使用真实身份 SSH 签名，提交信息遵循 Conventional Commits（英文类型前缀配中文摘要；`dependabot[bot]` 等白名单合法 GitHub App 豁免英文提交限制）。
 - 禁止任何 AI 工具（Claude、Copilot、Codex、Gemini、Cursor 等）出现在提交作者、提交者、`Co-authored-by` 或自动署名中；合法的 GitHub App `[bot]` 身份不受限制。
 - 每个 PR 必须恰好在正文包含一条独立主引用行（例如 `Refs #12` 或跨仓 `Refs YantaiApp/gov#12`）；仅当 PR 合并即完成全部交付与验收时才可使用 `Closes #12`。提交说明和 PR 正文其他位置禁止写关闭指令。
 - `main` 分支禁止强推和删除，强制线性历史、解决全部审核讨论、仅允许 Squash 合并且无常规绕过。
 - **PR 三阶段硬门禁**：
-  1. 前置自动化审核必须全部完成：确定性检查 `yantai/governance` 对客观规则硬阻断；仓库自有 CI 必需检查（若已配置）必须通过；`yantai/auto-review` 由本地独立只读审查通过 Ed25519 签名提交明确二值结论（`通过` / `不通过`），仅通过（零 `blocker`）才放行至人工确认，不通过或未提交一律硬阻断（`chatgpt-codex-connector` 仅作非阻塞辅助参考）。
+  1. 前置审核与监听闭环：PR 推送后以 1–2 分钟作为首次等待窗口（非阻塞，超时可继续，迟到意见仍按当前完整 `headSha` 核对）等待远端辅助审查（`chatgpt-codex-connector` 等非阻塞参考）出结果；确定性检查 `yantai/governance` 完成前置规则检查（未提交审查前停留在 `awaiting-auto-review` 阶段，对客观规则硬阻断）；仓库自有 CI 必需检查（若已配置）必须通过；`yantai/auto-review` 由本地独立只读审查通过 Ed25519 签名提交明确二值结论（`通过` / `不通过`）。若远端辅助审查指出有效实质问题或本地审查判定 `不通过`，无需等待人工介入，直接自主评估修正并重审（遵守连续两轮失败止损红线）；仅 `通过`（零 `blocker`）才放行至人工确认，不通过或未提交一律硬阻断。
   2. 前置审核完成后打标 `awaiting-approval`，并在 `yantai/governance` 检查页提供原生操作按钮（`批准并合并` 或 `批准暂不关单`）；命令行或手机端备用时支持在 PR 评论上方填写自然中文备注、末行附带 12 位短摘要指令 `/yantai approve <12位短摘要>`（`Refs`）或 `/yantai approve-close <12位短摘要>`（`Closes`，兼容完整 64 位），撤销使用 `/yantai revoke`（写入永久账本，删除评论无法恢复旧授权）。
   3. 二次回读（TOCTOU）校验通过且 D1 熔断开关允许后，由 `yantai-merger` 执行绑定 head SHA 的自动 Squash 合并并删除源分支，再由 `yantai-admin` 显式关闭本仓 `Closes #N` 关联单与开放的 `M0.x` 补丁里程碑。
 - 未经所有者在当前对话中针对具体仓库和 PR 编号给出一次性明确授权，严禁 AI 代理代发审批评论或执行合并；严禁使用 `--admin`、`--auto` 以及任何常驻或间接授权。
