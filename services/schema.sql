@@ -84,3 +84,12 @@ CREATE TABLE IF NOT EXISTS automation_control_audit (
 
 CREATE INDEX IF NOT EXISTS idx_automation_control_audit_key
   ON automation_control_audit (control_key, changed_at);
+
+CREATE TABLE IF NOT EXISTS sweep_cursors (
+  cursor_key TEXT PRIMARY KEY,
+  repo_page INTEGER NOT NULL DEFAULT 1,
+  repo_name TEXT,
+  pr_page INTEGER NOT NULL DEFAULT 1,
+  last_pr_number INTEGER,
+  updated_at TEXT NOT NULL
+);
