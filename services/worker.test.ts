@@ -5,11 +5,14 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
   BRAND,
+  COLLAB_DEFAULT_LABELS,
+  MANAGED_GOV_LABELS,
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
   evaluateRulesets,
   managedFiles,
   partialManagedFiles,
+  reconcileLabels,
   seedFiles,
   sha256Hex,
   type LabelDef,
@@ -297,6 +300,9 @@ function makeFakeGitHub() {
       const arr = issues.get(name) ?? [];
       arr.push(item);
       issues.set(name, arr);
+      const ms = item.milestoneNumber !== null
+        ? (milestones.get(name) ?? []).find((m) => m.number === item.milestoneNumber) ?? null
+        : null;
       issueDetails.set(`${name}#${item.number}`, {
         repositoryId: repos.get(name)?.id ?? 0,
         number: item.number,
@@ -305,6 +311,10 @@ function makeFakeGitHub() {
         body: input.body,
         type: input.type ?? 'Task',
         labels: input.labels ?? [],
+        milestone: ms
+          ? { number: ms.number, title: ms.title, state: ms.state === 'open' ? 'open' : 'closed' }
+          : null,
+        authorLogin: item.authorLogin,
       });
       actions.push(`issue:create:${name}:${input.title}`);
       return item;
@@ -761,9 +771,11 @@ test('PR 三阶段检查、非管理员 /yantai revoke 拦截、熔断保护与�
     { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/yantai-core` },
   ]);
 
+  const coreMs = await fake.gh.createMilestone('yantai-core', 'M1 核心功能交付', '测试里程碑');
   const issue = await fake.gh.createIssue('yantai-core', {
     title: '实现核心功能',
-    body: '完成最小核心实现。',
+    body: '完成最小核心实现。\n\n- [ ] AC-1 核心功能通过全链路检查。\n',
+    milestoneNumber: coreMs.number,
     type: 'Feature',
     labels: ['governance'],
   });
@@ -1165,7 +1177,16 @@ test('createGitHubGateway 在单次调用内按 role:repo 缓存安装令牌并�
     }
     if (url.pathname === `/repos/${BRAND.orgName}/gov/issues/19`) {
       return new Response(
-        JSON.stringify({ number: 19, state: 'open', title: '测试', body: '正文', type: { name: 'Task' }, labels: [] }),
+        JSON.stringify({
+          number: 19,
+          state: 'open',
+          title: '测试',
+          body: '正文\n\n- [ ] AC-1 完成测试。\n',
+          type: { name: 'Task' },
+          labels: [{ name: 'governance' }],
+          milestone: { number: 6, title: 'M4 治理可靠性修正与消费仓验收', state: 'open' },
+          user: { login: 'janssenkm' },
+        }),
         { status: 200 }
       );
     }
@@ -1183,6 +1204,9 @@ test('createGitHubGateway 在单次调用内按 role:repo 缓存安装令牌并�
   assert.equal(repo.id, 987654);
   const issue = await gw.getIssue(BRAND.orgName, 'gov', 19);
   assert.equal(issue?.repositoryId, 987654);
+  assert.deepEqual(issue?.milestone, { number: 6, title: 'M4 治理可靠性修正与消费仓验收', state: 'open' });
+  assert.equal(issue?.authorLogin, 'janssenkm');
+  assert.deepEqual(issue?.labels, ['governance']);
   assert.equal(repoGets, 1);
 
   await gw.listPullFiles('gov', 24, 1, 100);
@@ -1194,6 +1218,82 @@ test('createGitHubGateway 在单次调用内按 role:repo 缓存安装令牌并�
     { installationId: '13', repos: ['gov'] },
     { installationId: '11', repos: ['other'] },
   ]);
+});
+
+test('getIssue 透传 milestone 与 authorLogin 并按 fail-closed 归一化异常字段', async () => {
+  const pem = await generateEphemeralPkcs8Pem();
+  const creds: FourAppCredentials = {
+    admin: { appId: ADMIN_APP_ID, installationId: 11, privateKeyPem: pem },
+    writer: { appId: 103, installationId: 12, privateKeyPem: pem },
+    reviewer: { appId: REVIEWER_APP_ID, installationId: 13, privateKeyPem: pem },
+    merger: { appId: 104, installationId: 14, privateKeyPem: pem },
+  };
+  const fixtures: Record<number, Record<string, unknown>> = {
+    1: {
+      number: 1, state: 'open', title: '缺失', body: 'b', type: { name: 'Task' }, labels: [],
+      milestone: null, user: null,
+    },
+    2: {
+      number: 2, state: 'open', title: '非法编号零', body: 'b', type: { name: 'Task' }, labels: [],
+      milestone: { number: 0, title: 'M0', state: 'open' }, user: { login: '   ' },
+    },
+    3: {
+      number: 3, state: 'open', title: '非法编号负数', body: 'b', type: { name: 'Task' }, labels: [],
+      milestone: { number: -2, title: 'Bad', state: 'open' }, user: { login: 'alice' },
+    },
+    4: {
+      number: 4, state: 'open', title: '非法编号小数', body: 'b', type: { name: 'Task' }, labels: [],
+      milestone: { number: 1.5, title: 'Bad', state: 'open' }, user: { login: 'alice' },
+    },
+    5: {
+      number: 5, state: 'open', title: '异常状态', body: 'b', type: { name: 'Task' }, labels: [],
+      milestone: { number: 6, title: 'M4', state: 'draft' }, user: { login: ' yantai-admin[bot] ' },
+    },
+    6: {
+      number: 6, state: 'open', title: '合规开放', body: 'b', type: { name: 'Feature' },
+      labels: [{ name: 'governance' }],
+      milestone: { number: 6, title: 'M4', state: 'open' }, user: { login: 'janssenkm' },
+    },
+  };
+  const fakeFetch: typeof fetch = async (rawUrl, init) => {
+    const url = new URL(String(rawUrl));
+    if (/^\/app\/installations\/\d+\/access_tokens$/.test(url.pathname)) {
+      return new Response(JSON.stringify({ token: 'tok' }), { status: 201 });
+    }
+    if (url.pathname === `/repos/${BRAND.orgName}/gov`) {
+      return new Response(JSON.stringify({ id: 42, owner: { login: BRAND.orgName }, name: 'gov' }), { status: 200 });
+    }
+    const match = /^\/repos\/YantaiApp\/gov\/issues\/(\d+)$/.exec(url.pathname);
+    if (match && fixtures[Number(match[1])]) {
+      return new Response(JSON.stringify(fixtures[Number(match[1])]), { status: 200 });
+    }
+    return new Response(JSON.stringify({ message: `unexpected ${init?.method ?? 'GET'} ${url.pathname}` }), { status: 404 });
+  };
+  const gw = createGitHubGateway(creds, { fetchImpl: fakeFetch });
+
+  const i1 = await gw.getIssue(BRAND.orgName, 'gov', 1);
+  assert.equal(i1?.milestone, null);
+  assert.equal(i1?.authorLogin, null);
+
+  const i2 = await gw.getIssue(BRAND.orgName, 'gov', 2);
+  assert.equal(i2?.milestone, null);
+  assert.equal(i2?.authorLogin, null);
+
+  const i3 = await gw.getIssue(BRAND.orgName, 'gov', 3);
+  assert.equal(i3?.milestone, null);
+  assert.equal(i3?.authorLogin, 'alice');
+
+  const i4 = await gw.getIssue(BRAND.orgName, 'gov', 4);
+  assert.equal(i4?.milestone, null);
+
+  const i5 = await gw.getIssue(BRAND.orgName, 'gov', 5);
+  assert.deepEqual(i5?.milestone, { number: 6, title: 'M4', state: 'closed' });
+  assert.equal(i5?.authorLogin, 'yantai-admin[bot]');
+
+  const i6 = await gw.getIssue(BRAND.orgName, 'gov', 6);
+  assert.deepEqual(i6?.milestone, { number: 6, title: 'M4', state: 'open' });
+  assert.equal(i6?.authorLogin, 'janssenkm');
+  assert.deepEqual(i6?.labels, ['governance']);
 });
 
 test('受控合并后 Closes 显式关单且仅关闭 M0.x 补丁里程碑，不关闭普通业务里程碑', async () => {
@@ -1222,7 +1322,7 @@ test('受控合并后 Closes 显式关单且仅关闭 M0.x 补丁里程碑，不
   const patchMs = await fake.gh.createMilestone('yantai-close-test', 'M0.1 治理能力同步：更新基线', '补丁');
   const patchIssue = await fake.gh.createIssue('yantai-close-test', {
     title: '同步 M0.1 治理基线',
-    body: '同步补丁。',
+    body: '同步补丁。\n\n- [ ] AC-1 完成 M0.1 补丁同步。\n',
     milestoneNumber: patchMs.number,
     type: 'Task',
     labels: ['governance'],
@@ -1308,7 +1408,7 @@ test('受控合并后 Closes 显式关单且仅关闭 M0.x 补丁里程碑，不
   const bizMs = await fake.gh.createMilestone('yantai-close-test', 'M1 业务交付', '业务');
   const bizIssue = await fake.gh.createIssue('yantai-close-test', {
     title: '完成业务接口',
-    body: '业务需求。',
+    body: '业务需求。\n\n- [ ] AC-1 业务接口上线可用。\n',
     milestoneNumber: bizMs.number,
     type: 'Feature',
     labels: ['governance'],
@@ -1392,7 +1492,8 @@ test('受控合并后 Closes 显式关单且仅关闭 M0.x 补丁里程碑，不
   // 3. deleteBranch 遇瞬时错误时不得阻断 Closes 关联单的显式关闭。
   const flakyIssue = await fake.gh.createIssue('yantai-close-test', {
     title: '验证删分支异常隔离',
-    body: '验证。',
+    body: '验证。\n\n- [ ] AC-1 删分支异常不阻断关单。\n',
+    milestoneNumber: bizMs.number,
     type: 'Task',
     labels: ['governance'],
   });
@@ -1498,9 +1599,11 @@ test('check_run 边缘过滤零写入与原生按钮端到端审批合并关单'
     { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/yantai-btn` },
     { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/yantai-btn` },
   ]);
+  const btnMs = await fake.gh.createMilestone('yantai-btn', 'M1 按钮审批', '测试里程碑');
   const issue = await fake.gh.createIssue('yantai-btn', {
     title: '按钮审批测试',
-    body: '验证按钮审批与 awaiting-approval 标签。',
+    body: '验证按钮审批与 awaiting-approval 标签。\n\n- [ ] AC-1 支持按钮审批。\n',
+    milestoneNumber: btnMs.number,
     type: 'Task',
     labels: ['governance'],
   });
@@ -1742,9 +1845,11 @@ test('yantai/auto-review 瞬时失败后允许重试且合并前按检查名取�
     { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/yantai-retry` },
     { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/yantai-retry` },
   ]);
+  const retryMs = await fake.gh.createMilestone('yantai-retry', 'M1 审查重试', '测试里程碑');
   const issue = await fake.gh.createIssue('yantai-retry', {
     title: '审查重试测试',
-    body: '验证失败后自动重试。',
+    body: '验证失败后自动重试。\n\n- [ ] AC-1 审查失败后可重试。\n',
+    milestoneNumber: retryMs.number,
     type: 'Task',
     labels: ['governance'],
   });
@@ -2078,9 +2183,11 @@ test('POST /gov/governance/review-submit Ed25519 验签正反例、防重放、�
     { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${repo.name}` },
     { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${repo.name}` },
   ]);
+  const reviewApiMs = await fake.gh.createMilestone(repo.name, 'M1 审查端点', '测试里程碑');
   const issue = await fake.gh.createIssue(repo.name, {
     title: '本地审查端点验收',
-    body: '验证 Ed25519 提交、413 限制与投递清理。',
+    body: '验证 Ed25519 提交、413 限制与投递清理。\n\n- [ ] AC-1 本地审查提交验证通过。\n',
+    milestoneNumber: reviewApiMs.number,
     type: 'Feature',
     labels: ['governance'],
   });
@@ -2484,9 +2591,11 @@ test('治理特殊仓 gov 与 .github 强制校验 Yantai governance required ch
     if (isDefaultsRepo) {
       fake.ensureRepo(repoName);
     }
+    const govMs = await fake.gh.createMilestone(BRAND.govRepo, 'M4 激活双治理仓必需检查', '测试里程碑');
     const issue = await fake.gh.createIssue(BRAND.govRepo, {
       title: `激活 ${repoName} 治理必需检查`,
-      body: `验收治理特殊仓 ${repoName} 的必需检查 ruleset 强门禁。`,
+      body: `验收治理特殊仓 ${repoName} 的必需检查 ruleset 强门禁。\n\n- [ ] AC-1 完成必需检查激活。\n`,
+      milestoneNumber: govMs.number,
       type: 'Task',
       labels: ['governance'],
     });
@@ -3437,8 +3546,8 @@ function seedReadyPr(fake: ReturnType<typeof makeFakeGitHub>, repoName: string, 
     number: 1,
     title: '投递可靠性测试单',
     state: 'open',
-    milestoneNumber: null,
-    body: '验证入队失败恢复与去重。',
+    milestoneNumber: 1,
+    body: '验证入队失败恢复与去重。\n\n- [ ] AC-1 完成入队恢复测试。\n',
     authorLogin: 'janssenkm',
     type: 'Task',
   };
@@ -3451,6 +3560,8 @@ function seedReadyPr(fake: ReturnType<typeof makeFakeGitHub>, repoName: string, 
     body: issue.body,
     type: 'Task',
     labels: [],
+    milestone: { number: 1, title: 'M1 投递可靠性', state: 'open' },
+    authorLogin: 'janssenkm',
   });
   fake.prs.set(repoName, [
     {
@@ -4561,9 +4672,11 @@ async function setupGovernedPrFixture(
       number: issueNo,
       state: 'open',
       title: `治理任务 ${issueNo}`,
-      body: '用于验证 Issue 依赖变化驱动的开放 PR 重评。',
+      body: '用于验证 Issue 依赖变化驱动的开放 PR 重评。\n\n- [ ] AC-1 依赖变化可驱动开放 PR 重评。\n',
       type: 'Task',
       labels: ['governance'],
+      milestone: { number: 1, title: 'M1 依赖重评测试', state: 'open' },
+      authorLogin: 'janssenkm',
     });
   }
   const refLine = options.primaryRefText ?? `Refs #${issueNo}`;
@@ -4756,7 +4869,7 @@ test('Issue 依赖变化（#59 AC-1）：新增阻塞阻断、多阻塞部分解
   // 4. 在阻塞解除前预先写入审批评论与撤销记录 -> 验证解除后单调撤销仍生效，绝不自动合并。
   const issueDigest = computeIssueDigest({
     title: '治理任务 10',
-    body: '用于验证 Issue 依赖变化驱动的开放 PR 重评。',
+    body: '用于验证 Issue 依赖变化驱动的开放 PR 重评。\n\n- [ ] AC-1 依赖变化可驱动开放 PR 重评。\n',
     state: 'open',
     type: 'Task',
     labels: ['governance'],
@@ -5267,9 +5380,11 @@ test('Issue 依赖变化（#59 AC-2）：大规模查询边界、租约忙延后
             number: 10,
             state: 'open',
             title: '预算任务',
-            body: '正文。',
+            body: '正文。\n\n- [ ] AC-1 完成预算测试。\n',
             type: { name: 'Task' },
             labels: [{ name: 'governance' }],
+            milestone: { number: 1, title: 'M1 预算测试', state: 'open' },
+            user: { login: 'janssenkm' },
           }),
           { status: 200 }
         );
@@ -5642,7 +5757,7 @@ test('PR 合并末段预算预留与共享预算干净度判定（#59 二次复�
   });
   const issueDigest = computeIssueDigest({
     title: '治理任务 10',
-    body: '用于验证 Issue 依赖变化驱动的开放 PR 重评。',
+    body: '用于验证 Issue 依赖变化驱动的开放 PR 重评。\n\n- [ ] AC-1 依赖变化可驱动开放 PR 重评。\n',
     state: 'open',
     type: 'Task',
     labels: ['governance'],
@@ -7422,9 +7537,11 @@ test('消费仓业务 CI 门禁（#57）：listCheckRuns 透传 head_sha、Rules
     { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
     repoChecksRule,
   ]);
+  const milestone = await fake.gh.createMilestone(repoName, 'M1 业务 CI 门禁验证', '验证消费仓业务 CI 门禁');
   const issue = await fake.gh.createIssue(repoName, {
     title: '落实消费仓业务 CI 门禁',
-    body: '核验业务 CI。',
+    body: '核验业务 CI。\n\n- [ ] AC-1 必需业务 CI 通过全部检查后方可放行。\n',
+    milestoneNumber: milestone.number,
     type: 'Feature',
     labels: ['governance'],
   });
@@ -7660,4 +7777,261 @@ test('消费仓业务 CI 门禁（#57）：listCheckRuns 透传 head_sha、Rules
     const swapRes = await processPullRequest(swapCtx, repoName, 71);
     assert.equal(swapRes.action, expectAction, `TOCTOU 规则集 ${label} 预期 ${expectAction}`);
   }
+});
+
+test('Issue #58：特殊治理仓 /yantai sync 零覆盖治理文件、普通消费仓保护不受影响及扩展标签管理员手动恢复', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const hookFiles = loadHookFiles();
+  const labelStores = new Map<string, Map<string, LabelDef>>();
+  const labelWriteCounts = new Map<string, number>();
+
+  const ghWithLabels: GitHubGateway = {
+    ...fake.gh,
+    reconcileRepoLabels: async (repoName, customLabels = [], options) => {
+      fake.actions.push(`labels:${repoName}:${customLabels.map((l) => l.name).join(',')}`);
+      const store = labelStores.get(repoName) ?? new Map<string, LabelDef>();
+      labelStores.set(repoName, store);
+      const extras = [...COLLAB_DEFAULT_LABELS, ...customLabels].filter(
+        (l, idx, arr) => arr.findIndex((x) => x.name.toLowerCase() === l.name.toLowerCase()) === idx
+      );
+      return reconcileLabels(
+        extras,
+        {
+          list: async () => [...store.values()],
+          create: async (label) => {
+            labelWriteCounts.set(repoName, (labelWriteCounts.get(repoName) ?? 0) + 1);
+            store.set(label.name, label);
+            return label;
+          },
+          update: async (name, label) => {
+            labelWriteCounts.set(repoName, (labelWriteCounts.get(repoName) ?? 0) + 1);
+            store.set(name, label);
+            return label;
+          },
+        },
+        options
+      );
+    },
+  };
+  const ctx = { db, gh: ghWithLabels, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, hookFiles };
+
+  // 1. 双治理特殊仓（gov 与 .github）：即便预置 AGENTS.md 与 .github/gov-ext/labels.json，
+  //    非管理员 /yantai sync 零写入被拒；管理员 /yantai sync 仅对齐设置、标准 13 标签与治理 Rulesets，
+  //    零读取或覆盖治理文件、不建 PR，且保留第三方标签 javascript。
+  for (const specialRepo of [BRAND.govRepo, BRAND.orgDefaultsRepo] as const) {
+    fake.ensureRepo(specialRepo);
+    fake.files.set(
+      specialRepo,
+      new Map([
+        ['AGENTS.md', '# 特殊仓自定义权威说明\n'],
+        ['.github/gov-ext/labels.json', JSON.stringify({ labels: [{ name: 'area:ignored', description: '不应被特殊仓同步' }] })],
+      ])
+    );
+    fake.rulesets.set(specialRepo, [
+      { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${specialRepo}` },
+    ]);
+    const store = new Map<string, LabelDef>([
+      ['documentation', { name: 'documentation', color: '0075ca', description: 'Old English desc' }],
+      ['javascript', { name: 'javascript', color: '168700', description: 'Pull requests that update javascript code' }],
+    ]);
+    labelStores.set(specialRepo, store);
+
+    fake.actions.splice(0);
+    const denied = await handleQueueEvent(ctx, {
+      deliveryId: `d-58-deny-${specialRepo}`,
+      event: 'issue_comment',
+      action: 'created',
+      repository: specialRepo,
+      repositoryId: fake.repos.get(specialRepo)?.id ?? 1,
+      commentAuthor: 'outside-user',
+      commentBody: '/yantai sync',
+      isPullRequestComment: false,
+      receivedAt: '2026-12-27T06:00:00Z',
+    });
+    assert.equal(denied, 'comment:unauthorized');
+    assert.equal(fake.actions.length, 0);
+    assert.equal(labelWriteCounts.get(specialRepo) ?? 0, 0);
+
+    fake.fileReadCount.delete(specialRepo);
+    const allowed = await handleQueueEvent(ctx, {
+      deliveryId: `d-58-allow-${specialRepo}`,
+      event: 'issue_comment',
+      action: 'created',
+      repository: specialRepo,
+      repositoryId: fake.repos.get(specialRepo)?.id ?? 1,
+      commentAuthor: 'janssenkm',
+      commentBody: '/yantai sync',
+      isPullRequestComment: false,
+      receivedAt: '2026-12-27T06:01:00Z',
+    });
+    assert.equal(allowed, 'sync:up-to-date');
+    assert.equal(fake.fileReadCount.get(specialRepo) ?? 0, 0);
+    assert.ok(fake.actions.includes(`align:${specialRepo}`));
+    assert.ok(fake.actions.includes(`labels:${specialRepo}:`));
+    assert.ok(fake.actions.includes(`ruleset:${specialRepo}:${BRAND.rulesetGovChecks}`));
+    assert.equal(fake.prs.get(specialRepo)?.length ?? 0, 0);
+    assert.equal(fake.files.get(specialRepo)?.get('AGENTS.md'), '# 特殊仓自定义权威说明\n');
+    assert.equal(store.size, 14);
+    assert.equal(store.get('documentation')?.description, '文档更新与补充');
+    assert.equal(store.get('javascript')?.description, 'Pull requests that update javascript code');
+    assert.equal(store.has('area:ignored'), false);
+  }
+
+  // 2. 普通消费仓对照：非 yantai-writer[bot] 修改受管文件仍阻断；缺失受管文件时 /yantai sync 仍开 M0.1 补丁 PR。
+  const consumerGuard = 'yantai-guard';
+  fake.ensureRepo(consumerGuard);
+  const guardBaseline = { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${consumerGuard}` };
+  const guardGovChecks = { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${consumerGuard}` };
+  fake.rulesets.set(consumerGuard, [guardBaseline, guardGovChecks]);
+  fake.files.set(consumerGuard, new Map(Object.entries(partialManagedFiles())));
+  const guardMilestone = await fake.gh.createMilestone(
+    consumerGuard,
+    'M1 普通仓保护验收',
+    '用于验证规划门禁兼容与普通消费仓受管保护。'
+  );
+  const guardIssue = await fake.gh.createIssue(consumerGuard, {
+    title: '验证普通仓受管保护',
+    body: '确保特殊仓同步分支不影响普通消费仓。\n\n- [ ] AC-1 非 yantai-writer[bot] 修改受管文件被精确阻断',
+    milestoneNumber: guardMilestone.number,
+    type: 'Task',
+  });
+  fake.prs.set(consumerGuard, [
+    {
+      number: 1,
+      state: 'open',
+      draft: false,
+      title: 'chore(test): 模拟篡改受管文件',
+      body: `说明。\n\nRefs #${guardIssue.number}\n`,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'chore/1-tamper-managed',
+      headSha: 'c'.repeat(64),
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+  fake.prFiles.set(`${consumerGuard}#1`, [{ filename: 'AGENTS.md', status: 'modified' }]);
+  fake.prCommits.set(`${consumerGuard}#1`, [
+    { sha: 'c'.repeat(64), message: 'chore(test): 模拟篡改受管文件', verified: true, authorLogin: 'alice' },
+  ]);
+  const blockedConsumer = await processPullRequest(ctx, consumerGuard, 1);
+  assert.equal(blockedConsumer.action, 'blocked');
+  const guardCheck = (fake.checkRuns.get(`${consumerGuard}@${'c'.repeat(64)}`) ?? []).find(
+    (c) => c.name === BRAND.checkGovernance
+  );
+  assert.match(guardCheck?.outputSummary ?? '', /managed-file-unauthorized/);
+
+  const patchReceipt = await handleQueueEvent(ctx, {
+    deliveryId: 'd-58-consumer-patch',
+    event: 'issue_comment',
+    action: 'created',
+    repository: consumerGuard,
+    repositoryId: fake.repos.get(consumerGuard)?.id ?? 3,
+    commentAuthor: 'janssenkm',
+    commentBody: '/yantai sync',
+    isPullRequestComment: false,
+    receivedAt: '2026-12-27T06:02:00Z',
+  });
+  assert.equal(patchReceipt, 'sync:patch-pr-opened:deferred');
+  const patchPr = (fake.prs.get(consumerGuard) ?? []).find((p) => p.headRef === 'chore/gov-sync-m0-1');
+  assert.ok(patchPr);
+  assert.equal(patchPr.state, 'open');
+
+  // 3. 普通消费仓扩展标签与派生子类型：非管理员拒收，管理员多轮有界 /yantai sync 手动恢复并保留第三方标签，
+  //    重复同步幂等零写，遇无受管前缀冲突标签返回 manual-required 且不覆盖手工标签。
+  const consumerExt = 'yantai-extsync';
+  fake.ensureRepo(consumerExt);
+  fake.rulesets.set(consumerExt, [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${consumerExt}` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${consumerExt}` },
+  ]);
+  fake.files.set(
+    consumerExt,
+    new Map([
+      ...Object.entries(managedFiles(consumerExt, hookFiles)),
+      ...Object.entries(partialManagedFiles()),
+      ...Object.entries(seedFiles(consumerExt)),
+      [
+        '.github/gov-ext/labels.json',
+        JSON.stringify({ labels: [{ name: 'area:core', color: '0052cc', description: '核心领域' }] }),
+      ],
+      [
+        '.github/gov-ext/issue-types.json',
+        JSON.stringify({ subtypes: [{ name: 'adr', extends: 'Design', description: '架构决策' }] }),
+      ],
+    ])
+  );
+  const extStore = new Map<string, LabelDef>([
+    ['javascript', { name: 'javascript', color: '168700', description: 'Pull requests that update javascript code' }],
+  ]);
+  labelStores.set(consumerExt, extStore);
+
+  const extDenied = await handleQueueEvent(ctx, {
+    deliveryId: 'd-58-ext-deny',
+    event: 'issue_comment',
+    action: 'created',
+    repository: consumerExt,
+    repositoryId: fake.repos.get(consumerExt)?.id ?? 4,
+    commentAuthor: 'non-admin',
+    commentBody: '/yantai sync',
+    isPullRequestComment: false,
+    receivedAt: '2026-12-27T06:03:00Z',
+  });
+  assert.equal(extDenied, 'comment:unauthorized');
+  assert.equal(labelWriteCounts.get(consumerExt) ?? 0, 0);
+
+  // 单轮消费仓 maxWrites=6，15 个目标标签分 3 轮管理员 /yantai sync 完成恢复。
+  const receipts: string[] = [];
+  for (let i = 1; i <= 3; i++) {
+    receipts.push(
+      await handleQueueEvent(ctx, {
+        deliveryId: `d-58-ext-allow-${i}`,
+        event: 'issue_comment',
+        action: 'created',
+        repository: consumerExt,
+        repositoryId: fake.repos.get(consumerExt)?.id ?? 4,
+        commentAuthor: 'janssenkm',
+        commentBody: '/yantai sync',
+        isPullRequestComment: false,
+        receivedAt: `2026-12-27T06:0${3 + i}:00Z`,
+      })
+    );
+  }
+  assert.deepEqual(receipts, ['sync:up-to-date:partial', 'sync:up-to-date:partial', 'sync:up-to-date']);
+  assert.equal(extStore.size, MANAGED_GOV_LABELS.length + COLLAB_DEFAULT_LABELS.length + 3);
+  assert.equal(extStore.get('area:core')?.description, '[Ext] 核心领域');
+  assert.equal(extStore.get('subtype:adr')?.description, '[Ext] Design 子类型：架构决策');
+  assert.equal(extStore.get('javascript')?.description, 'Pull requests that update javascript code');
+
+  const writesAfterSync = labelWriteCounts.get(consumerExt) ?? 0;
+  const extIdempotent = await handleQueueEvent(ctx, {
+    deliveryId: 'd-58-ext-idem',
+    event: 'issue_comment',
+    action: 'created',
+    repository: consumerExt,
+    repositoryId: fake.repos.get(consumerExt)?.id ?? 4,
+    commentAuthor: 'janssenkm',
+    commentBody: '/yantai sync',
+    isPullRequestComment: false,
+    receivedAt: '2026-12-27T06:07:00Z',
+  });
+  assert.equal(extIdempotent, 'sync:up-to-date');
+  assert.equal(labelWriteCounts.get(consumerExt), writesAfterSync);
+
+  // 人为植入无 [Ext] 标记的同名手工标签后，管理员手动 /yantai sync 返回 manual-required 且零覆盖。
+  extStore.set('area:core', { name: 'area:core', color: '000000', description: '手工保留标签' });
+  const extConflict = await handleQueueEvent(ctx, {
+    deliveryId: 'd-58-ext-conflict',
+    event: 'issue_comment',
+    action: 'created',
+    repository: consumerExt,
+    repositoryId: fake.repos.get(consumerExt)?.id ?? 4,
+    commentAuthor: 'janssenkm',
+    commentBody: '/yantai sync',
+    isPullRequestComment: false,
+    receivedAt: '2026-12-27T06:08:00Z',
+  });
+  assert.equal(extConflict, 'sync:up-to-date:manual-required');
+  assert.equal(extStore.get('area:core')?.description, '手工保留标签');
 });

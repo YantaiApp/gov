@@ -43,6 +43,7 @@ export {
   type GovernanceIO,
   type GovernanceStage,
   type GovernanceViolation,
+  type IssueMilestoneSnapshot,
   type IssueSnapshot,
   type PrCommentEntry,
   type PrCommitEntry,

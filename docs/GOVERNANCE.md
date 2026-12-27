@@ -6,6 +6,7 @@
 
 - **治理仓 `YantaiApp/gov`**（本地 `gov.git`）：全组织唯一治理权威源和全部治理类 Issue 的唯一入口。
 - **组织默认仓 `YantaiApp/.github`**（本地直接使用实体目录 `github.git` 映射远端 `.github`，禁止在本地保留 `.github` 目录名或软链接）：仅承载组织主页、默认社区文档和默认 Issue/PR 模板，关闭自身 Issues，变更通过跨仓引用 `YantaiApp/gov#<编号>` 推进。
+- **特殊治理仓（`gov` 与 `.github`）治理文件策略**：两仓均不由 `yantai-writer[bot]` 自动覆盖同步受管治理文件；在这两个仓库执行 `/yantai sync` 仅恢复仓库设置、13 个组织标准标签与治理 Rulesets，不读取或覆盖治理文件，也不创建补丁 PR。`AGENTS.md` 第 2 节（特别是 `YantaiApp/.github` 与消费仓受管入口）中的「受控同步更新」在治理特殊仓下指通过各自仓的正式 PR、独立审查与活跃组织管理员审批合入，而非消费仓的自动文件覆盖同步；涉及受管基线修订时，统一先在 `YantaiApp/gov` 建单修订权威源，再按各仓正式 PR 流程合入（`YantaiApp/.github` 须跨仓引用 `YantaiApp/gov#<编号>`）。普通消费仓的受管只读文件保护与 `M0.x` 受控补丁同步不受此策略影响。
 - **消费仓 `YantaiApp/<Repo>`**（本地 `<Repo>.git`）：所有业务、工具和文档仓库，远端名称仅允许大驼峰或小写连字符风格，连字符 `-` 最多 2 个，禁止首尾连字符、连续 `--` 和混用风格。
 - 全部文档、Issue、PR、审查意见和汇报均使用自然、准确的中文完整句子（代码标识、命令与提交类型前缀除外）；不写电报体，不使用生造词或生搬硬套的黑话，能用一句话说清楚的内容不拆成两句。
 - 多语言文档采用标准 BCP 47 代码预留（简体中文 `zh-CN`，英文 `en`）：根目录入口文件默认中文不加后缀，预留 `*.en.md`（如 `README.en.md`）；`docs/` 下默认直放简体中文，未来按语言代码建子目录（如 `docs/en/`）镜像同名文件；治理受管核心文件（`AGENTS.md`、`.github/gov/`、`staging/README.md`）仅保留单一权威中文版，不做双语并行维护。
@@ -28,12 +29,28 @@
 - **Sub-issue 与 Comment 边界**：单一 PR 能收口的内部步骤不拆子单；跨模块或多 PR 独立验收时使用原生 Sub-issue（建议最多两层、2 至 7 个），并同步建立原生 `blocked_by` 阻塞关系。Comment 仅用于记录复核结论、进展与阻塞、脱敏验收证据、交接记录和关单说明，禁止在评论中口头修改需求而不更新正文。
 - **派生子类型**：消费仓可在 `.github/gov-ext/issue-types.json` 中登记派生子类型（对应 `subtype:<名称>` 标签），但必须声明 `extends` 指向上述五类原生 Type 之一；云端检查强制核验二者一致，不一致时阻断放行。
 
+### Issue 规划门禁、人工职责、豁免与存量策略
+
+| 维度 | 强制范围 / 规则 | 判定主体 | 例外与边界 |
+| --- | --- | --- | --- |
+| 正文验收条件 | 开放且属五类原生 Type 的主 Issue 正文至少含一条**无前导缩进的顶层** `- [ ] AC-<N>` 或 `- [x] AC-<N>`（允许 `[X]`；`<N>` 为严格不补前导零的正整数，拒绝 `AC-01`、`AC-0`、非任务列表、缩进或嵌套子列表、代码围栏、缩进代码块及 HTML 注释内伪条目） | 机器强制（`yantai/governance` 含 TOCTOU 二次回读） | 见下表最小豁免 |
+| 关联里程碑 | 开放主 Issue 默认关联**开放**里程碑（`milestone !== null && milestone.state === 'open'`）；跨仓主引用按主 Issue 所在仓判定，缺失或已关闭均阻断 | 机器强制（`yantai/governance` 含 TOCTOU 二次回读） | 见下表最小豁免；消费仓 `M0`/`M0.x` 蓝图单已自带开放里程碑与 `- [ ] AC-1`，天然通过 |
+| AC 质量与独立规划复核 | 验收条件是否具体可验证、查重是否完整、拆单与里程碑是否合理 | 人工与规划复核负责 | 不做易伪造的纯正文关键词硬阻断；各实施 PR 另行执行 `yantai/auto-review` 独立审查 |
+| Projects v2 / Planning Status | 组织授权令牌当前缺少 `read:project` 权限范围 | 待核验（暂不接入） | 补齐只读权限后另单核实配置并评估是否纳入 |
+
+- **精确、最小的豁免矩阵**（仅豁免上述 `AC-<N>` 与开放里程碑两项规划检查；开放状态、标题正文非空、原生 Type、`subtype:*` 一致及 `blocked_by` 阻塞依赖仍强制校验）：
+  1. 带有 `dependencies` 标签的依赖升级维护单（如 Dependabot 关联单）：属于**明示标签豁免**，信任边界依赖仓库标签管理与评审权限；
+  2. 由 `yantai-admin[bot]` 创建、且标题以 `[投递异常]` 或 `[配置漂移]` 开头的自动运维告警单：必须同时校验标题前缀与 `authorLogin === 'yantai-admin[bot]'`，普通用户伪造标题或缺失作者身份一律阻断，且 `yantai-admin[bot]` 创建的非告警标题普通单仍须满足 `AC-<N>` 与开放里程碑。
+- **存量与模板策略**：规划门禁仅对生效后的新 PR 或重新评估的开放 PR 生效，不追溯已合并、已关闭的历史单（如早期无里程碑合并的 `#48`）。消费仓 `M0` 与 `M0.x` 蓝图引导单已在 `packages/core/blueprints.ts` 中自带 `- [ ] AC-1` 与开放里程碑，天然通过检查；组织默认仓 `YantaiApp/.github` 现有五份 Issue 模板暂未内置 `- [ ] AC-1` 占位提示，后续在默认仓单独 PR 同步。
+
 ## 里程碑与标签
 
 - 治理仓 `YantaiApp/gov` 可自由规划多个里程碑。
 - 每个消费仓仅有**一个**治理主里程碑 `M0 Yantai治理能力建设`，随首次自动接入完成后关闭且永不重开；后续治理能力同步使用点分补丁里程碑 `M0.1`、`M0.2`……（例如 `M0.1 治理能力同步：<摘要>`）并同步创建消费仓补丁 Issue，补丁 PR 合并核验通过后自动关闭。
 - 消费仓业务里程碑命名为 `M<正整数> <简洁中文交付目标>`，调整目标时原地修改名称和描述，保留 GitHub 编号。
-- 组织默认标签排除 `good first issue`、`help wanted`、`invalid`、`bug` 与 `enhancement`，保留 `documentation`、`dependencies`、`duplicate`、`wontfix`、`question` 以及受管标签 `governance`、`awaiting-approval`、`risk:low`、`risk:high`、`priority:urgent`、`priority:high`、`priority:medium`、`priority:low`。消费仓在 `.github/gov-ext/labels.json` 中按约定命名空间（如 `area:*`、`module:*`）派生自定义标签，禁止与原生类型、状态或治理保留前缀冲突。
+- 组织默认标签排除 `good first issue`、`help wanted`、`invalid`、`bug` 与 `enhancement`，统一采用 **13 个标准标签**：5 个协作默认标签（`documentation`、`dependencies`、`duplicate`、`wontfix`、`question`，中文描述）与 8 个受管治理标签（`governance`、`awaiting-approval`、`risk:low`、`risk:high`、`priority:urgent`、`priority:high`、`priority:medium`、`priority:low`，描述带 `[Yantai] ` 前缀）。标签同步工具 `reconcileLabels` 遵循**零自动删除业务与第三方标签**原则（无删除端点），已有且无受管前缀冲突的业务标签及第三方标签（如 `YantaiApp/gov` 保留的 `javascript`）绝不会被自动删除或覆盖；若存在与受管/扩展命名冲突但缺少 `[Yantai] ` / `[Ext] ` 标记的手工标签，同步会返回 `manual-required` 交人工核实。
+- **双仓对齐现状与待核实项**：`YantaiApp/gov#58` Part A 已完成双仓标准标签对齐（证据见 [gov#58 对齐评论](https://github.com/YantaiApp/gov/issues/58#issuecomment-8113290298)）：`YantaiApp/.github` 删除 6 个零引用旧/非标标签（`bug`、`enhancement`、`good first issue`、`help wanted`、`invalid`、`accessibility`）并对齐至 `13/13`；`YantaiApp/gov` 更新 4 个协作默认标签为标准中文描述并严格保留第三方标签 `javascript`（其余 9 个标准标签原已一致）。GitHub 组织默认标签的网页端设置目前无只读 REST 端点，需由组织管理员在网页设置页或通过创建隔离新仓核实默认继承行为。
+- 消费仓在 `.github/gov-ext/labels.json` 中按约定命名空间（`area:*`、`module:*`）派生自定义标签，禁止与 5 类原生 Issue Type、状态名、受管治理标签、`subtype:*` 或 `[Yantai]`/`[Ext]` 保留前缀冲突。
 
 ## 统一编号体系（严格不补 0）
 

@@ -6,6 +6,7 @@
 // 本模块不导入任何 node:* 依赖，可在 Cloudflare Workers 原生运行。
 import {
   BRAND,
+  TASK_TEMPLATE_SECTIONS,
   buildM0OnboardingBlueprint,
   buildM0PatchBlueprint,
   desiredBaselineRuleset,
@@ -409,10 +410,16 @@ export async function runEmptyRepoOnboarding(
     }
 
     const milestoneNumber = m0.number;
+    // 兼容部署前旧版 Worker 已创建的在途 M0 接入单（仅允许精确匹配去除 `- [ ] AC-1 ` 前缀的唯一旧版正文）。
+    const legacyM0IssueBody = m0Blueprint.issue.body.replace(
+      `${TASK_TEMPLATE_SECTIONS[3]}\n\n- [ ] AC-1 `,
+      `${TASK_TEMPLATE_SECTIONS[3]}\n\n`
+    );
+    const trustedIssueBodies = new Set<string>([m0Blueprint.issue.body, legacyM0IssueBody]);
     const isTrustedIssue = (item: OpenIssueSummary) =>
       Number.isSafeInteger(item.number) && item.number > 0 && item.milestoneNumber === milestoneNumber &&
       item.authorLogin === adminLogin && item.type === m0Blueprint.issue.type &&
-      item.title === m0Blueprint.issue.title && item.body === m0Blueprint.issue.body;
+      item.title === m0Blueprint.issue.title && trustedIssueBodies.has(item.body);
     const issues = await ctx.gh.listIssues(repo.name, 'all', milestoneNumber);
     let m0Issue: OpenIssueSummary | undefined;
     if (progress.issue_number !== null) {
@@ -425,7 +432,9 @@ export async function runEmptyRepoOnboarding(
         };
       }
     } else {
-      const candidates = issues.filter((issue) => issue.title === m0Blueprint.issue.title || issue.body === m0Blueprint.issue.body);
+      const candidates = issues.filter(
+        (issue) => issue.title === m0Blueprint.issue.title || trustedIssueBodies.has(issue.body)
+      );
       if (candidates.length > 1 || (candidates[0] && !isTrustedIssue(candidates[0]))) {
         return {
           action: 'manual-required',
