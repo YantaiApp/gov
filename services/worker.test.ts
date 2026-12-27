@@ -1217,6 +1217,82 @@ test('createGitHubGateway 在单次调用内按 role:repo 缓存安装令牌并�
   ]);
 });
 
+test('getIssue 透传 milestone 与 authorLogin 并按 fail-closed 归一化异常字段', async () => {
+  const pem = await generateEphemeralPkcs8Pem();
+  const creds: FourAppCredentials = {
+    admin: { appId: ADMIN_APP_ID, installationId: 11, privateKeyPem: pem },
+    writer: { appId: 103, installationId: 12, privateKeyPem: pem },
+    reviewer: { appId: REVIEWER_APP_ID, installationId: 13, privateKeyPem: pem },
+    merger: { appId: 104, installationId: 14, privateKeyPem: pem },
+  };
+  const fixtures: Record<number, Record<string, unknown>> = {
+    1: {
+      number: 1, state: 'open', title: '缺失', body: 'b', type: { name: 'Task' }, labels: [],
+      milestone: null, user: null,
+    },
+    2: {
+      number: 2, state: 'open', title: '非法编号零', body: 'b', type: { name: 'Task' }, labels: [],
+      milestone: { number: 0, title: 'M0', state: 'open' }, user: { login: '   ' },
+    },
+    3: {
+      number: 3, state: 'open', title: '非法编号负数', body: 'b', type: { name: 'Task' }, labels: [],
+      milestone: { number: -2, title: 'Bad', state: 'open' }, user: { login: 'alice' },
+    },
+    4: {
+      number: 4, state: 'open', title: '非法编号小数', body: 'b', type: { name: 'Task' }, labels: [],
+      milestone: { number: 1.5, title: 'Bad', state: 'open' }, user: { login: 'alice' },
+    },
+    5: {
+      number: 5, state: 'open', title: '异常状态', body: 'b', type: { name: 'Task' }, labels: [],
+      milestone: { number: 6, title: 'M4', state: 'draft' }, user: { login: ' yantai-admin[bot] ' },
+    },
+    6: {
+      number: 6, state: 'open', title: '合规开放', body: 'b', type: { name: 'Feature' },
+      labels: [{ name: 'governance' }],
+      milestone: { number: 6, title: 'M4', state: 'open' }, user: { login: 'janssenkm' },
+    },
+  };
+  const fakeFetch: typeof fetch = async (rawUrl, init) => {
+    const url = new URL(String(rawUrl));
+    if (/^\/app\/installations\/\d+\/access_tokens$/.test(url.pathname)) {
+      return new Response(JSON.stringify({ token: 'tok' }), { status: 201 });
+    }
+    if (url.pathname === `/repos/${BRAND.orgName}/gov`) {
+      return new Response(JSON.stringify({ id: 42, owner: { login: BRAND.orgName }, name: 'gov' }), { status: 200 });
+    }
+    const match = /^\/repos\/YantaiApp\/gov\/issues\/(\d+)$/.exec(url.pathname);
+    if (match && fixtures[Number(match[1])]) {
+      return new Response(JSON.stringify(fixtures[Number(match[1])]), { status: 200 });
+    }
+    return new Response(JSON.stringify({ message: `unexpected ${init?.method ?? 'GET'} ${url.pathname}` }), { status: 404 });
+  };
+  const gw = createGitHubGateway(creds, { fetchImpl: fakeFetch });
+
+  const i1 = await gw.getIssue(BRAND.orgName, 'gov', 1);
+  assert.equal(i1?.milestone, null);
+  assert.equal(i1?.authorLogin, null);
+
+  const i2 = await gw.getIssue(BRAND.orgName, 'gov', 2);
+  assert.equal(i2?.milestone, null);
+  assert.equal(i2?.authorLogin, null);
+
+  const i3 = await gw.getIssue(BRAND.orgName, 'gov', 3);
+  assert.equal(i3?.milestone, null);
+  assert.equal(i3?.authorLogin, 'alice');
+
+  const i4 = await gw.getIssue(BRAND.orgName, 'gov', 4);
+  assert.equal(i4?.milestone, null);
+
+  const i5 = await gw.getIssue(BRAND.orgName, 'gov', 5);
+  assert.deepEqual(i5?.milestone, { number: 6, title: 'M4', state: 'closed' });
+  assert.equal(i5?.authorLogin, 'yantai-admin[bot]');
+
+  const i6 = await gw.getIssue(BRAND.orgName, 'gov', 6);
+  assert.deepEqual(i6?.milestone, { number: 6, title: 'M4', state: 'open' });
+  assert.equal(i6?.authorLogin, 'janssenkm');
+  assert.deepEqual(i6?.labels, ['governance']);
+});
+
 test('受控合并后 Closes 显式关单且仅关闭 M0.x 补丁里程碑，不关闭普通业务里程碑', async () => {
   const { db } = createSqliteD1();
   await setAutomationControl(db, {

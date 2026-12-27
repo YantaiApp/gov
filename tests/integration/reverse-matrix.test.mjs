@@ -1841,13 +1841,14 @@ test('RT-7 Issue 规划门禁：缺 AC、补零、缺/闭里程碑、伪造告�
   assert.equal(commentAc?.conclusion, 'failure');
   assert.ok(commentAc?.output?.summary?.includes('issue-missing-ac'));
 
-  const nestedAcOk = await checkCase('nested-ac-ok', 22, {
-    title: '合法嵌套子列表 AC 单',
-    body: '- 验收清单\n  - [ ] AC-1 合法 2 空格子列表。\n',
+  const nestedAcBlocked = await checkCase('nested-ac-blocked', 22, {
+    title: '嵌套子列表伪 AC 单',
+    body: '- 验收清单\n  - [ ] AC-1 缩进或嵌套子列表须顶层书写。\n',
     type: 'Task',
     milestone: openMs.number,
   });
-  assert.equal(nestedAcOk?.conclusion, 'action_required');
+  assert.equal(nestedAcBlocked?.conclusion, 'failure');
+  assert.ok(nestedAcBlocked?.output?.summary?.includes('issue-missing-ac'));
 
   const noMs = await checkCase('no-ms', 12, { title: '缺里程碑单', body: '- [ ] AC-1 有 AC 无里程碑。', type: 'Feature', milestone: null });
   assert.equal(noMs?.conclusion, 'failure');

@@ -971,7 +971,11 @@ export function createGitHubGateway(
             .filter(Boolean)
         : [];
       const milestone =
-        milestoneRaw && typeof milestoneRaw === 'object' && typeof milestoneRaw.number === 'number'
+        milestoneRaw &&
+        typeof milestoneRaw === 'object' &&
+        typeof milestoneRaw.number === 'number' &&
+        Number.isSafeInteger(milestoneRaw.number) &&
+        milestoneRaw.number > 0
           ? {
               number: milestoneRaw.number,
               title: String(milestoneRaw.title ?? ''),

@@ -243,9 +243,8 @@ export type GovernanceEvaluation = Readonly<{
 const KNOWN_MANIFEST_VERSIONS = new Set<string>([BRAND.managedBaselineVersion]);
 const NATIVE_TYPE_SET = new Set<string>(BRAND.nativeIssueTypes);
 const FENCE_LINE_RE = /^[ ]{0,3}(`{3,}|~{3,})/;
-// 合法 AC 行：严格匹配顶层或嵌套普通列表项 `- [ ] AC-<N>` / `- [x] AC-<N>`（N 为不补前导零的正整数）。
-const VALID_AC_LINE_RE = /^[ \t]*-\s+\[[ xX]\]\s+AC-([1-9]\d*)(?=$|[\s:：,，.。;；)）\]】])/;
-const LIST_MARKER_RE = /^[ \t]*((?:[-*+]|\d+[.)])[ \t]+)/;
+// 合法 AC 行：仅接受无前导缩进的顶层任务列表项 `- [ ] AC-<N>` / `- [x] AC-<N>` / `- [X] AC-<N>`（N 为严格不补前导零的正整数）。
+const VALID_AC_LINE_RE = /^-\s+\[[ xX]\]\s+AC-([1-9]\d*)(?=$|[\s:：,，.。;；)）\]】])/;
 const ALERT_ISSUE_TITLE_PREFIXES = Object.freeze(['[投递异常]', '[配置漂移]'] as const);
 const ADMIN_BOT_LOGIN = `${BRAND.appSlugs.admin}[bot]`.toLowerCase();
 
@@ -294,8 +293,6 @@ function hasValidAcceptanceCriterion(body: string): boolean {
   let fenceChar: string | null = null;
   let fenceLen = 0;
   const commentState = { inComment: false };
-  // 维护当前有效外层列表项的内容起始列宽，用于区分嵌套子列表与孤立的 4 空格/Tab 缩进代码块。
-  const listContentIndents: number[] = [];
 
   for (const rawLine of normalizeEol(body).split('\n')) {
     if (fenceChar !== null) {
@@ -312,14 +309,9 @@ function hasValidAcceptanceCriterion(body: string): boolean {
       continue;
     }
 
-    // 若当前不在 HTML 注释内且该行构成缩进代码块，直接跳过以免代码块中的 `<!--` 污染注释状态。
-    if (!commentState.inComment) {
-      const rawIndent = leadingColumns(rawLine);
-      const rawParentIndent =
-        listContentIndents.length > 0 ? listContentIndents[listContentIndents.length - 1] : null;
-      if (rawLine.trim().length > 0 && rawIndent >= 4 && (rawParentIndent === null || rawIndent < rawParentIndent)) {
-        continue;
-      }
+    // 非注释态先跳过 4 空格/Tab 缩进代码块，防止代码块内未闭合 `<!--` 污染后续状态。
+    if (!commentState.inComment && rawLine.trim().length > 0 && leadingColumns(rawLine) >= 4) {
+      continue;
     }
 
     const line = stripHtmlCommentsForLine(rawLine, commentState);
@@ -327,12 +319,7 @@ function hasValidAcceptanceCriterion(body: string): boolean {
       continue;
     }
 
-    // 仅在非缩进代码块位置识别围栏代码块开启符。
-    const indent = leadingColumns(line);
-    const parentIndent =
-      listContentIndents.length > 0 ? listContentIndents[listContentIndents.length - 1] : null;
-    const isIndentedCode = indent >= 4 && (parentIndent === null || indent < parentIndent);
-    if (isIndentedCode) {
+    if (leadingColumns(line) >= 4) {
       continue;
     }
 
@@ -343,28 +330,8 @@ function hasValidAcceptanceCriterion(body: string): boolean {
       continue;
     }
 
-    // 回退已结束的外层列表层级（仅在当前行缩进小于父级内容起始列且不是更深子项时弹出）。
-    while (
-      listContentIndents.length > 0 &&
-      indent < listContentIndents[listContentIndents.length - 1]
-    ) {
-      listContentIndents.pop();
-    }
-
-    const inListContext = listContentIndents.length > 0 && indent >= listContentIndents[listContentIndents.length - 1];
-    if (indent >= 4 && !inListContext) {
-      continue;
-    }
-
     if (VALID_AC_LINE_RE.test(line)) {
       return true;
-    }
-
-    const markerMatch = LIST_MARKER_RE.exec(line);
-    if (markerMatch && (indent < 4 || inListContext)) {
-      listContentIndents.push(indent + markerMatch[1].length);
-    } else if (indent < 4) {
-      listContentIndents.length = 0;
     }
   }
   return false;
