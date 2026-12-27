@@ -132,6 +132,12 @@ export type PrCommitEntry = Readonly<{
   committerLogin?: string | null;
 }>;
 
+export type IssueMilestoneSnapshot = Readonly<{
+  number: number;
+  title: string;
+  state: 'open' | 'closed';
+}>;
+
 export type IssueSnapshot = Readonly<{
   repositoryId: number;
   number: number;
@@ -140,6 +146,8 @@ export type IssueSnapshot = Readonly<{
   body: string;
   type: string | null;
   labels: readonly string[];
+  milestone?: IssueMilestoneSnapshot | null;
+  authorLogin?: string | null;
   isPullRequest?: boolean;
 }>;
 
@@ -234,6 +242,70 @@ export type GovernanceEvaluation = Readonly<{
 
 const KNOWN_MANIFEST_VERSIONS = new Set<string>([BRAND.managedBaselineVersion]);
 const NATIVE_TYPE_SET = new Set<string>(BRAND.nativeIssueTypes);
+const FENCE_LINE_RE = /^\s*(`{3,}|~{3,})/;
+// 合法 AC 行：严格匹配 `- [ ] AC-<N>` 或 `- [x] AC-<N>`（N 为不补前导零的正整数）。
+const VALID_AC_LINE_RE = /^[ \t]*-\s+\[[ xX]\]\s+AC-([1-9]\d*)(?=$|[\s:：,，.。;；)）\]】])/;
+const ALERT_ISSUE_TITLE_PREFIXES = Object.freeze(['[投递异常]', '[配置漂移]'] as const);
+const ADMIN_BOT_LOGIN = `${BRAND.appSlugs.admin}[bot]`.toLowerCase();
+
+function hasValidAcceptanceCriterion(body: string): boolean {
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  for (const rawLine of normalizeEol(body).split('\n')) {
+    const fence = FENCE_LINE_RE.exec(rawLine);
+    if (fenceChar === null) {
+      if (fence) {
+        fenceChar = fence[1][0];
+        fenceLen = fence[1].length;
+        continue;
+      }
+      if (VALID_AC_LINE_RE.test(rawLine)) return true;
+    } else if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLen && rawLine.trim().length === fence[1].length) {
+      fenceChar = null;
+      fenceLen = 0;
+    }
+  }
+  return false;
+}
+
+function getIssuePlanningExemption(issue: IssueSnapshot): 'dependencies' | 'admin-alert' | null {
+  if (issue.labels.some((label) => label.trim().toLowerCase() === 'dependencies')) {
+    return 'dependencies';
+  }
+  const trimmedTitle = issue.title.trimStart();
+  const isAlertTitle = ALERT_ISSUE_TITLE_PREFIXES.some((prefix) => trimmedTitle.startsWith(prefix));
+  const authorLower = typeof issue.authorLogin === 'string' ? issue.authorLogin.trim().toLowerCase() : '';
+  if (isAlertTitle && authorLower === ADMIN_BOT_LOGIN) {
+    return 'admin-alert';
+  }
+  return null;
+}
+
+function validateIssuePlanningGates(issue: IssueSnapshot): GovernanceViolation[] {
+  if (getIssuePlanningExemption(issue) !== null) {
+    return [];
+  }
+  const out: GovernanceViolation[] = [];
+  if (!hasValidAcceptanceCriterion(issue.body)) {
+    out.push({
+      code: 'issue-missing-ac',
+      message: `主 Issue #${issue.number} 正文必须至少包含一条合法的验收条件（- [ ] AC-<N> 或 - [x] AC-<N>，<N> 为不补前导零的正整数，例如 AC-1，拒绝 AC-01 与 AC-0）`,
+    });
+  }
+  const milestone = issue.milestone ?? null;
+  if (!milestone) {
+    out.push({
+      code: 'issue-missing-milestone',
+      message: `主 Issue #${issue.number} 必须关联一个开放的里程碑（缺失里程碑已阻断放行；仅 dependencies 标签单或 ${BRAND.appSlugs.admin}[bot] 自动运维告警单可豁免）`,
+    });
+  } else if (milestone.state !== 'open') {
+    out.push({
+      code: 'issue-closed-milestone',
+      message: `主 Issue #${issue.number} 关联的里程碑「${milestone.title || `#${milestone.number}`}」当前状态为 ${milestone.state}，必须关联开放的里程碑`,
+    });
+  }
+  return out;
+}
 
 function normalizeEol(text: string): string {
   return text.replace(/\r\n/g, '\n');
@@ -551,6 +623,8 @@ export async function evaluateGovernance(
           code: 'issue-invalid-type',
           message: `主 Issue #${issue1.number} 必须设置五类原生 Issue Type 之一（${BRAND.nativeIssueTypes.join('、')}）`,
         });
+      } else if (issue1.state === 'open') {
+        violations.push(...validateIssuePlanningGates(issue1));
       }
 
       // 若主 Issue 带有 subtype:* 标签，须核验已在对应仓库 .github/gov-ext/issue-types.json 登记且 extends 一致。
@@ -967,6 +1041,10 @@ export async function evaluateGovernance(
     });
     if (issueDigest2 !== issueDigest1) {
       driftViolations.push({ code: 'toctou-issue-changed', message: 'TOCTOU 回读发现主 Issue 内容已发生变化，请重新确认' });
+    } else if (issue2.type && NATIVE_TYPE_SET.has(issue2.type)) {
+      for (const v of validateIssuePlanningGates(issue2)) {
+        driftViolations.push({ code: `toctou-${v.code}`, message: `TOCTOU 回读失败：${v.message}` });
+      }
     }
   }
 

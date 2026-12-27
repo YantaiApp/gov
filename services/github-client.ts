@@ -963,11 +963,25 @@ export function createGitHubGateway(
       );
       if (!raw) return null;
       const issueType = raw.type as Record<string, unknown> | null | undefined;
+      const milestoneRaw = raw.milestone as Record<string, unknown> | null | undefined;
+      const userRaw = raw.user as Record<string, unknown> | null | undefined;
       const labels = Array.isArray(raw.labels)
         ? raw.labels
             .map((l) => (l && typeof l === 'object' ? String((l as Record<string, unknown>).name ?? '') : ''))
             .filter(Boolean)
         : [];
+      const milestone =
+        milestoneRaw && typeof milestoneRaw === 'object' && typeof milestoneRaw.number === 'number'
+          ? {
+              number: milestoneRaw.number,
+              title: String(milestoneRaw.title ?? ''),
+              state: (milestoneRaw.state === 'open' ? 'open' : 'closed') as 'open' | 'closed',
+            }
+          : null;
+      const authorLogin =
+        typeof userRaw?.login === 'string' && userRaw.login.trim().length > 0
+          ? userRaw.login.trim()
+          : null;
       const repoKey = `${owner.toLowerCase()}/${repo.toLowerCase()}`;
       let repositoryId = repoIdCache.get(repoKey);
       if (repositoryId === undefined) {
@@ -985,6 +999,8 @@ export function createGitHubGateway(
         body: String(raw.body ?? ''),
         type: typeof issueType?.name === 'string' ? issueType.name : null,
         labels,
+        milestone,
+        authorLogin,
         isPullRequest: Boolean(raw.pull_request),
       };
     },
