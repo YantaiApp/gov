@@ -1030,6 +1030,20 @@ type EscalationCandidateRow = {
   received_at: string;
 };
 
+export const LEASE_BUSY_OUTCOMES: readonly string[] = Object.freeze([
+  'onboarding:lease-busy',
+  'sync:lease-busy',
+  'pr:lease-busy',
+  'comment:approve:lease-busy',
+  'comment:approve-close:lease-busy',
+  'comment:revoke:lease-busy',
+  'check-run:lease-busy',
+]);
+
+export function isLeaseBusyOutcome(outcome: string): boolean {
+  return LEASE_BUSY_OUTCOMES.some((base) => outcome === base || outcome.startsWith(`${base}:`));
+}
+
 export async function escalateStuckAndUnrecoverableDeliveries(
   db: D1Like,
   nowIso: string,
@@ -1286,7 +1300,7 @@ export async function escalateStuckAndUnrecoverableDeliveries(
     const pendingStaleCutoff = addSecondsIso(nowIso, -ENQUEUED_STALE_SECONDS);
     const { results } = await db
       .prepare(
-        `SELECT o.delivery_id, d.event, d.action, d.repository, d.received_at
+        `SELECT o.delivery_id, d.event, d.action, d.repository, d.received_at, o.last_error
          FROM delivery_outbox o
          INNER JOIN deliveries d ON d.delivery_id = o.delivery_id
          WHERE d.status != 'done'
@@ -1314,10 +1328,14 @@ export async function escalateStuckAndUnrecoverableDeliveries(
         nowIso,
         remaining()
       )
-      .all<EscalationCandidateRow>();
+      .all<EscalationCandidateRow & { last_error: string | null }>();
 
     for (const row of results) {
-      const outboxError = 'enqueue_retries_exhausted:compensation_exhausted';
+      const detail =
+        typeof row.last_error === 'string' && isLeaseBusyOutcome(row.last_error)
+          ? 'lease_busy_exhausted'
+          : 'compensation_exhausted';
+      const outboxError = `enqueue_retries_exhausted:${detail}`;
       const deliveryError = `manual_required:${outboxError}`;
       const fenceToken = crypto.randomUUID();
       const res = await db.batch([
@@ -1379,7 +1397,7 @@ export async function escalateStuckAndUnrecoverableDeliveries(
           repository: row.repository,
           receivedAt: row.received_at,
           reason: 'enqueue_retries_exhausted',
-          detail: 'compensation_exhausted',
+          detail,
         });
       }
     }
@@ -1577,6 +1595,22 @@ export async function acquireRepoLease(
     .bind(repository, holder, nowIso, expiresIso, nowIso)
     .run();
   return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function verifyRepoLease(
+  db: D1Like,
+  repository: string,
+  holder: string,
+  nowIso: string
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS ok FROM repository_leases
+       WHERE repository = ? AND holder = ? AND expires_at > ?`
+    )
+    .bind(repository, holder, nowIso)
+    .first<{ ok?: number }>();
+  return row?.ok === 1;
 }
 
 export async function releaseRepoLease(db: D1Like, repository: string, holder: string): Promise<void> {
