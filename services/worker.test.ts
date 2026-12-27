@@ -31,6 +31,7 @@ import {
   acquireRepoLease,
   completeDeliveryProcessing,
   getLatestRevocationAt,
+  getOnboardingProgress,
   isAutomationEnabled,
   markManualDeliveriesAlerted,
   markOutboxEnqueueFailed,
@@ -4506,6 +4507,199 @@ test('AC-1/AC-2/AC-3 ChatGPT 复审回归：第 5 次失步宽限、持久化 al
   );
 });
 
+test('消费仓建仓准入分类、预置内容保护、未知对象格式 SHA-1 试探隔离与 /yantai sync 空仓拒绝', async () => {
+  const { db } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const ctx = { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID };
+
+  // 1. 熔断关闭属于可恢复失败（recoverable-failure）。
+  const disabledRepo = fake.ensureRepo('yantai-adm-off', { objectFormat: 'empty' });
+  fake.emptyRepos.add(disabledRepo.name);
+  const offRes = await runEmptyRepoOnboarding(ctx, disabledRepo.name, 'adm-off', disabledRepo.id);
+  assert.equal(offRes.action, 'disabled');
+  assert.equal(offRes.admissionStatus, 'recoverable-failure');
+  assert.equal(
+    await handleQueueEvent(ctx, {
+      deliveryId: 'adm-off-1',
+      event: 'repository',
+      action: 'created',
+      repository: disabledRepo.name,
+      repositoryId: disabledRepo.id,
+      receivedAt: '2026-12-26T14:00:00Z',
+    }),
+    'onboarding:disabled:admission=recoverable-failure:D1 开关 onboarding_enabled 未开启'
+  );
+  assert.equal(await getOnboardingProgress(db, disabledRepo.id), null);
+
+  await setAutomationControl(db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: '2026-12-26T14:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '启用建仓准入测试',
+  });
+
+  // 2. 未满足条件：私有仓、已知 SHA-1、unknown、fork、归档、非法仓名、非 main 默认分支。
+  const notAdmittedCases: Array<[string, Partial<RepoDetails>, string, 'skipped' | 'manual-required']> = [
+    ['yantai-adm-priv', { private: true }, '私有仓库', 'skipped'],
+    ['yantai-adm-sha1', { objectFormat: 'sha1' }, 'sha1', 'skipped'],
+    ['yantai-adm-unknown', { objectFormat: 'unknown' }, 'unknown', 'skipped'],
+    ['yantai-adm-fork', { fork: true }, 'fork', 'skipped'],
+    ['yantai-adm-arch', { archived: true }, '已归档', 'skipped'],
+    ['bad-name-with-too-many', {}, '连字符', 'skipped'],
+    ['yantai-adm-master', { defaultBranch: 'master', objectFormat: 'empty' }, 'main', 'manual-required'],
+  ];
+  for (const [name, overrides, expectedText, expectedAction] of notAdmittedCases) {
+    const repo = fake.ensureRepo(name, overrides);
+    if (overrides.objectFormat === 'empty') fake.emptyRepos.add(name);
+    const res = await runEmptyRepoOnboarding(ctx, name, `adm-${name}`, repo.id);
+    assert.equal(res.action, expectedAction, name);
+    assert.equal(res.admissionStatus, 'not-admitted', name);
+    assert.ok(res.reason?.includes(expectedText), `${name}: ${res.reason}`);
+    assert.equal(res.reason?.includes('已完成'), false, `${name} 不得误报已完成`);
+    assert.equal(await getOnboardingProgress(db, repo.id), null, name);
+    const outcome = await handleQueueEvent(ctx, {
+      deliveryId: `d-${name}`,
+      event: 'repository',
+      action: 'created',
+      repository: name,
+      repositoryId: repo.id,
+      receivedAt: '2026-12-26T14:00:00Z',
+    });
+    assert.equal(outcome, `onboarding:${expectedAction}:admission=not-admitted:${res.reason}`);
+  }
+  assert.equal(fake.actions.length, 0);
+
+  // 3. 预置 README.md / 许可证 / 其他文件的仓库：保护已有内容，绝不误报 M0 已完成，零写入。
+  const readmeSha256 = fake.ensureRepo('yantai-adm-readme', { objectFormat: 'sha256' });
+  fake.files.set('yantai-adm-readme', new Map([['README.md', '# 用户原有内容\n'], ['LICENSE', 'MIT\n']]));
+  const readmeRes = await runEmptyRepoOnboarding(ctx, readmeSha256.name, 'adm-readme', readmeSha256.id);
+  assert.equal(readmeRes.action, 'manual-required');
+  assert.equal(readmeRes.admissionStatus, 'not-admitted');
+  assert.equal(readmeRes.reason?.includes('已完成'), false);
+  assert.equal(readmeRes.reason?.includes('未改动已有内容'), true);
+  assert.equal(fake.files.get('yantai-adm-readme')?.get('README.md'), '# 用户原有内容\n');
+  assert.equal(fake.files.get('yantai-adm-readme')?.get('LICENSE'), 'MIT\n');
+  assert.equal(await getOnboardingProgress(db, readmeSha256.id), null);
+  assert.equal(fake.actions.length, 0);
+
+  const readmeSha1 = fake.ensureRepo('yantai-adm-rsha1', { objectFormat: 'sha1' });
+  fake.files.set('yantai-adm-rsha1', new Map([['.gitignore', 'node_modules/\n']]));
+  const readmeSha1Res = await runEmptyRepoOnboarding(ctx, readmeSha1.name, 'adm-rsha1', readmeSha1.id);
+  assert.equal(readmeSha1Res.action, 'skipped');
+  assert.equal(readmeSha1Res.admissionStatus, 'not-admitted');
+  assert.ok(readmeSha1Res.reason?.includes('sha1'));
+  assert.equal(readmeSha1Res.reason?.includes('已完成'), false);
+  assert.equal(fake.files.get('yantai-adm-rsha1')?.get('.gitignore'), 'node_modules/\n');
+  assert.equal(fake.actions.length, 0);
+
+  // 3b. 同名已关闭 M0 里程碑但缺少可信接入进度：零写入且绝不误判为 onboarded。
+  const fakeClosedM0 = fake.ensureRepo('yantai-adm-closedm0', { objectFormat: 'sha256' });
+  fake.milestones.set(fakeClosedM0.name, [
+    {
+      number: 99,
+      title: BRAND.m0Title,
+      state: 'closed',
+      description: '伪造或历史遗留里程碑',
+      creatorLogin: 'alice',
+    },
+  ]);
+  const closedM0Res = await runEmptyRepoOnboarding(ctx, fakeClosedM0.name, 'adm-closedm0', fakeClosedM0.id);
+  assert.equal(closedM0Res.action, 'manual-required');
+  assert.equal(closedM0Res.admissionStatus, 'not-admitted');
+  assert.equal(closedM0Res.reason?.includes('未认定为已接入'), true);
+  assert.equal(await getOnboardingProgress(db, fakeClosedM0.id), null);
+  assert.equal(fake.actions.length, 0);
+  const closedM0Outcome = await handleQueueEvent(ctx, {
+    deliveryId: 'd-closedm0',
+    event: 'repository',
+    action: 'created',
+    repository: fakeClosedM0.name,
+    repositoryId: fakeClosedM0.id,
+    receivedAt: '2026-12-26T14:00:00Z',
+  });
+  assert.equal(closedM0Outcome, `onboarding:manual-required:admission=not-admitted:${closedM0Res.reason}`);
+
+  // 4. 无法事前确认对象格式的空仓试探提交返回 40 位 SHA-1：零规则集/标签/设置/里程碑/PR 遗留且 completed=0。
+  const probeRepo = fake.ensureRepo('yantai-adm-probesha1', { objectFormat: 'empty' });
+  fake.emptyRepos.add(probeRepo.name);
+  let probeCommits = 0;
+  let afterProbe = false;
+  const probeGh: GitHubGateway = {
+    ...fake.gh,
+    getRepo: async (name) => {
+      const r = await fake.gh.getRepo(name);
+      return name === probeRepo.name && afterProbe ? { ...r, objectFormat: 'sha1' } : r;
+    },
+    createInitialRootCommit: async (name) => {
+      assert.equal(name, probeRepo.name);
+      probeCommits += 1;
+      afterProbe = true;
+      return '8'.repeat(40);
+    },
+  };
+  const probeCtx = { ...ctx, gh: probeGh };
+  const probeRes = await runEmptyRepoOnboarding(probeCtx, probeRepo.name, 'adm-probe-1', probeRepo.id);
+  assert.equal(probeCommits, 1);
+  assert.equal(probeRes.action, 'manual-required');
+  assert.equal(probeRes.admissionStatus, 'not-admitted');
+  assert.ok(probeRes.reason?.includes('sha1'));
+  assert.equal(probeRes.reason?.includes('已完成'), false);
+  assert.equal(fake.actions.length, 0);
+  const probeProgress = await getOnboardingProgress(db, probeRepo.id);
+  assert.deepEqual(
+    { root_sha: probeProgress?.root_sha, completed: probeProgress?.completed },
+    { root_sha: null, completed: 0 }
+  );
+  // 重投时 getRepo 通过 main 上 40 位提交识别为 sha1，直接跳过且零追加写入。
+  const retryProbe = await runEmptyRepoOnboarding(probeCtx, probeRepo.name, 'adm-probe-2', probeRepo.id);
+  assert.equal(retryProbe.action, 'skipped');
+  assert.equal(retryProbe.admissionStatus, 'not-admitted');
+  assert.ok(retryProbe.reason?.includes('sha1'));
+  assert.equal(probeCommits, 1);
+  assert.equal(fake.actions.length, 0);
+
+  // 5. 试探提交返回非十六进制异常值：归类为 recoverable-failure 且 completed=0，零规则集/标签/设置。
+  const malformedRepo = fake.ensureRepo('yantai-adm-badsha', { objectFormat: 'empty' });
+  fake.emptyRepos.add(malformedRepo.name);
+  const malformedRes = await runEmptyRepoOnboarding(
+    { ...ctx, gh: { ...fake.gh, createInitialRootCommit: async () => '' } },
+    malformedRepo.name,
+    'adm-badsha',
+    malformedRepo.id
+  );
+  assert.equal(malformedRes.action, 'manual-required');
+  assert.equal(malformedRes.admissionStatus, 'recoverable-failure');
+  assert.equal((await getOnboardingProgress(db, malformedRepo.id))?.completed, 0);
+  assert.equal(fake.actions.length, 0);
+
+  // 6. runEmptyRepoOnboarding 公开 SHA-256 空仓完整状态机：in-progress -> onboarded -> skipped(onboarded)。
+  const okRepo = fake.ensureRepo('yantai-adm-ok', { objectFormat: 'empty' });
+  fake.emptyRepos.add(okRepo.name);
+  const okStep1 = await runEmptyRepoOnboarding(ctx, okRepo.name, 'adm-ok-1', okRepo.id);
+  assert.equal(okStep1.action, 'finalizing');
+  assert.equal(okStep1.admissionStatus, 'in-progress');
+  const okStep2 = await runEmptyRepoOnboarding(ctx, okRepo.name, 'adm-ok-2', okRepo.id);
+  assert.equal(okStep2.action, 'onboarded');
+  assert.equal(okStep2.admissionStatus, 'onboarded');
+  const okStep3 = await runEmptyRepoOnboarding(ctx, okRepo.name, 'adm-ok-3', okRepo.id);
+  assert.equal(okStep3.action, 'skipped');
+  assert.equal(okStep3.admissionStatus, 'onboarded');
+  assert.equal(okStep3.reason, 'M0 接入已完成');
+
+  // 7. runConsumerPatchSync 拒绝 empty 与 unknown 对象格式，零设置/标签/规则集写入。
+  fake.actions.length = 0;
+  const syncEmptyRepo = fake.ensureRepo('yantai-adm-sempty', { objectFormat: 'empty' });
+  fake.emptyRepos.add(syncEmptyRepo.name);
+  const syncEmpty = await runConsumerPatchSync(ctx, syncEmptyRepo.name, 'sync-empty');
+  assert.equal(syncEmpty.action, 'skipped');
+  assert.ok(syncEmpty.reason?.includes('sha256'));
+  const syncUnknown = await runConsumerPatchSync(ctx, 'yantai-adm-unknown', 'sync-unknown');
+  assert.equal(syncUnknown.action, 'skipped');
+  assert.ok(syncUnknown.reason?.includes('unknown'));
+  assert.equal(fake.actions.length, 0);
+});
+
 test('Issue #54 AC-1：并发模拟 M0、/yantai sync、PR 事件、评论指令与 check_run 按钮租约竞争不误记 done 或 ack', async () => {
   const { db, raw } = createSqliteD1();
   const fake = makeFakeGitHub();
@@ -4534,7 +4728,7 @@ test('Issue #54 AC-1：并发模拟 M0、/yantai sync、PR 事件、评论指令
   const digest = 'a'.repeat(64);
   const cases = [
     {
-      expectedOutcome: 'onboarding:lease-busy',
+      expectedOutcome: 'onboarding:lease-busy:admission=recoverable-failure',
       payload: {
         deliveryId: 'race-m0',
         event: 'repository',
@@ -5017,7 +5211,7 @@ test('Issue #54 AC-3：普通 skipped、成功与永久失败分支语义保持�
       repository: priv.name,
       repositoryId: priv.id,
       receivedAt: now(),
-      expected: 'onboarding:skipped',
+      expected: 'onboarding:skipped:admission=not-admitted:跳过私有仓库',
     },
     {
       deliveryId: 'ac3-skip-sync',
@@ -5511,4 +5705,177 @@ test('Issue #54 P2 复审回归：review-submit 发表前失约返回 409，发�
     'review-submit:success:lease-busy'
   );
   assert.equal(await verifyRepoLease(db, repo.name, 'holder-after-review', now()), true);
+});
+
+test('跨 PR 兼容：onboarding 带 admission 后缀的租约忙与 finalizing 延迟重试及 lease_busy_exhausted 升级', async () => {
+  const { db, raw } = createSqliteD1();
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo('yantai-cross-pr', { objectFormat: 'empty' });
+  fake.emptyRepos.add(repo.name);
+  let clock = Date.parse('2026-12-26T20:00:00.000Z');
+  const now = () => new Date(clock).toISOString();
+  const logs: string[] = [];
+  const env = makeEnv(db, []);
+
+  await setAutomationControl(db, {
+    controlKey: 'onboarding_enabled',
+    enabled: true,
+    changedAt: now(),
+    changedBy: 'test',
+    reason: '启用跨 PR 回归测试',
+  });
+
+  // 1. isLeaseBusyOutcome 兼容无后缀与冒号后缀，不误匹配其他结果。
+  for (const base of [
+    'onboarding:lease-busy',
+    'sync:lease-busy',
+    'pr:lease-busy',
+    'comment:approve:lease-busy',
+    'comment:approve-close:lease-busy',
+    'comment:revoke:lease-busy',
+    'check-run:lease-busy',
+  ]) {
+    assert.equal(isLeaseBusyOutcome(base), true, base);
+    assert.equal(isLeaseBusyOutcome(`${base}:admission=recoverable-failure`), true, `${base}:admission=recoverable-failure`);
+    assert.equal(isLeaseBusyOutcome(`${base}-extra`), false, `${base}-extra`);
+  }
+  assert.equal(isLeaseBusyOutcome('onboarding:skipped:admission=not-admitted:跳过私有仓库'), false);
+  assert.equal(isLeaseBusyOutcome('onboarding:onboarded:admission=onboarded'), false);
+  assert.equal(isLeaseBusyOutcome('onboarding:manual-required:lease-busy'), false);
+  assert.equal(isLeaseBusyOutcome('onboarding:manual-required:admission=not-admitted:lease-busy'), false);
+  assert.equal(isLeaseBusyOutcome('pr:blocked'), false);
+
+  // 2. onboarding:lease-busy:admission=recoverable-failure 遇忙不误记 done，进入 300s 延迟重试。
+  assert.equal(await acquireRepoLease(db, repo.name, 'busy-holder', now(), DEFAULT_REPO_LEASE_TTL_SECONDS), true);
+  const worker = createGovernanceWorker({
+    ghFactory: () => fake.gh,
+    fetchImpl: makeNoopFetch(),
+    now,
+    logger: (_level, msg) => logs.push(msg),
+  });
+  const deliveryId = 'cross-m0-busy';
+  const payload = {
+    deliveryId,
+    event: 'repository',
+    action: 'created',
+    repository: repo.name,
+    repositoryId: repo.id,
+    receivedAt: now(),
+  };
+  await recordDelivery(db, {
+    deliveryId,
+    event: payload.event,
+    action: payload.action,
+    repository: payload.repository,
+    receivedAt: payload.receivedAt,
+  });
+  const envMsg = await signQueueEnvelope(QUEUE_SECRET, payload);
+  let acked = false;
+  let retried = false;
+  let retryOpts: { delaySeconds?: number } | undefined;
+  await worker.queue(
+    {
+      messages: [
+        {
+          body: envMsg,
+          ack: () => { acked = true; },
+          retry: (opts) => { retried = true; retryOpts = opts; },
+        },
+      ],
+    },
+    env
+  );
+  assert.equal(acked, false);
+  assert.equal(retried, true);
+  assert.deepEqual(retryOpts, { delaySeconds: DEFAULT_REPO_LEASE_TTL_SECONDS });
+  assert.deepEqual(
+    { ...(raw.prepare('SELECT status, error_summary FROM deliveries WHERE delivery_id = ?').get(deliveryId) as object) },
+    { status: 'queued', error_summary: 'onboarding:lease-busy:admission=recoverable-failure' }
+  );
+  assert.ok(logs.some((m) => m.includes('delivery_lease_busy') && m.includes('outcome=onboarding:lease-busy:admission=recoverable-failure')));
+
+  // 3. 带 :admission=recoverable-failure 的租约忙在 attempt_count=5 且过延迟窗口后升级为 lease_busy_exhausted。
+  raw.prepare(
+    `UPDATE delivery_outbox
+     SET attempt_count = 5, next_retry_at = ?, updated_at = ?
+     WHERE delivery_id = ?`
+  ).run(now(), now(), deliveryId);
+  clock += 301 * 1000;
+  const cronRes = await runDeliveryCompensationCron(
+    { db, gh: fake.gh, adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID, now },
+    env,
+    { now, logger: (_l, m) => logs.push(m) }
+  );
+  const esc = cronRes.escalated.find((item) => item.deliveryId === deliveryId);
+  assert.ok(esc);
+  assert.equal(esc.detail, 'lease_busy_exhausted');
+  assert.deepEqual(
+    { ...(raw.prepare('SELECT state, payload_json, last_error FROM delivery_outbox WHERE delivery_id = ?').get(deliveryId) as object) },
+    { state: 'manual_required', payload_json: null, last_error: 'enqueue_retries_exhausted:lease_busy_exhausted' }
+  );
+  assert.deepEqual(
+    { ...(raw.prepare('SELECT status, error_summary FROM deliveries WHERE delivery_id = ?').get(deliveryId) as object) },
+    { status: 'failed', error_summary: 'manual_required:enqueue_retries_exhausted:lease_busy_exhausted' }
+  );
+
+  // 4. onboarding:finalizing:admission=in-progress 触发延迟续跑（acked: false, retried: true），随后完成闭环。
+  const finRepo = fake.ensureRepo('yantai-cross-fin', { objectFormat: 'empty' });
+  fake.emptyRepos.add(finRepo.name);
+  const finPayload = {
+    deliveryId: 'cross-m0-fin',
+    event: 'repository',
+    action: 'created',
+    repository: finRepo.name,
+    repositoryId: finRepo.id,
+    receivedAt: now(),
+  };
+  await recordDelivery(db, {
+    deliveryId: finPayload.deliveryId,
+    event: finPayload.event,
+    action: finPayload.action,
+    repository: finPayload.repository,
+    receivedAt: finPayload.receivedAt,
+  });
+  const finMsg = await signQueueEnvelope(QUEUE_SECRET, finPayload);
+  let finAcked = false;
+  let finRetried = false;
+  await worker.queue(
+    {
+      messages: [
+        {
+          body: finMsg,
+          ack: () => { finAcked = true; },
+          retry: () => { finRetried = true; },
+        },
+      ],
+    },
+    env
+  );
+  assert.equal(finAcked, false);
+  assert.equal(finRetried, true);
+  assert.deepEqual(
+    { ...(raw.prepare('SELECT status, error_summary FROM deliveries WHERE delivery_id = ?').get(finPayload.deliveryId) as object) },
+    { status: 'queued', error_summary: 'onboarding:finalizing:admission=in-progress' }
+  );
+
+  finAcked = false;
+  finRetried = false;
+  await worker.queue(
+    {
+      messages: [
+        {
+          body: finMsg,
+          ack: () => { finAcked = true; },
+          retry: () => { finRetried = true; },
+        },
+      ],
+    },
+    env
+  );
+  assert.equal(finAcked, true);
+  assert.equal(finRetried, false);
+  assert.deepEqual(
+    { ...(raw.prepare('SELECT status, error_summary FROM deliveries WHERE delivery_id = ?').get(finPayload.deliveryId) as object) },
+    { status: 'done', error_summary: 'onboarding:onboarded:admission=onboarded' }
+  );
 });

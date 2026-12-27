@@ -771,8 +771,10 @@ export function createGovernanceWorker(deps: WorkerDeps = {}) {
 
         try {
           const outcome = await handleQueueEvent(ctx, verified);
+          const isOnboardingFinalizing =
+            outcome === 'onboarding:finalizing' || outcome.startsWith('onboarding:finalizing:');
           const leaseBusy = isLeaseBusyOutcome(outcome);
-          if (outcome === 'onboarding:finalizing' || leaseBusy) {
+          if (isOnboardingFinalizing || leaseBusy) {
             const delay = leaseBusy ? DEFAULT_REPO_LEASE_TTL_SECONDS : undefined;
             const requeued = await requeueDeliveryProcessing(env.DB, {
               deliveryId: verified.deliveryId,

@@ -1030,6 +1030,20 @@ type EscalationCandidateRow = {
   received_at: string;
 };
 
+export const LEASE_BUSY_OUTCOMES: readonly string[] = Object.freeze([
+  'onboarding:lease-busy',
+  'sync:lease-busy',
+  'pr:lease-busy',
+  'comment:approve:lease-busy',
+  'comment:approve-close:lease-busy',
+  'comment:revoke:lease-busy',
+  'check-run:lease-busy',
+]);
+
+export function isLeaseBusyOutcome(outcome: string): boolean {
+  return LEASE_BUSY_OUTCOMES.some((base) => outcome === base || outcome.startsWith(`${base}:`));
+}
+
 export async function escalateStuckAndUnrecoverableDeliveries(
   db: D1Like,
   nowIso: string,
@@ -1318,7 +1332,7 @@ export async function escalateStuckAndUnrecoverableDeliveries(
 
     for (const row of results) {
       const detail =
-        typeof row.last_error === 'string' && row.last_error.endsWith(':lease-busy')
+        typeof row.last_error === 'string' && isLeaseBusyOutcome(row.last_error)
           ? 'lease_busy_exhausted'
           : 'compensation_exhausted';
       const outboxError = `enqueue_retries_exhausted:${detail}`;
