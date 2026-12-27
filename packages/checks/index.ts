@@ -33,6 +33,8 @@ export {
   BoundedPaginationError,
   collectBoundedPages,
   evaluateGovernance,
+  pickLatestCheckRun,
+  validateRequiredRepoChecks,
   type BlockerEntry,
   type ButtonApprovalInput,
   type CheckRunSnapshot,

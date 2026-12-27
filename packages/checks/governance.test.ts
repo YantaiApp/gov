@@ -29,8 +29,10 @@ import {
   parseApprovalComment,
   parseCheckRunActionId,
   parsePrIssueReferences,
+  pickLatestCheckRun,
   shortAcceptanceDigest,
   validateCommitMessage,
+  validateRequiredRepoChecks,
   type CheckRunSnapshot,
   type GovernanceContext,
   type GovernanceIO,
@@ -1014,4 +1016,380 @@ test('规划门禁（#56）：AC-<N> 不补零、开放里程碑、跨仓判定�
     },
   });
   assert.equal((await evaluateGovernance(patchCheck.ctx, patchCheck.io)).status, 'awaiting-human');
+});
+
+const CI_APP_ID = 15368;
+
+function repoChecksRuleset(
+  repoName: string,
+  checks: Array<{ context: string; integration_id: number }> = [{ context: 'CI / test', integration_id: CI_APP_ID }]
+): Record<string, unknown> {
+  return {
+    name: BRAND.rulesetRepoChecks,
+    target: 'branch',
+    enforcement: 'active',
+    source_type: 'Repository',
+    source: `${BRAND.orgName}/${repoName}`,
+    bypass_actors: [],
+    conditions: { ref_name: { include: ['refs/heads/main'], exclude: [] } },
+    rules: [
+      {
+        type: 'required_status_checks',
+        parameters: {
+          strict_required_status_checks_policy: true,
+          required_status_checks: checks,
+        },
+      },
+    ],
+  };
+}
+
+test('业务 CI 门禁（#57）：未激活规则集放行，激活后逐项严格核验且辅助检查不阻断', async () => {
+  // 1. 未激活 Yantai repository required checks 时，首次提交 CI workflow 引导 PR 与 .github 特殊仓均不阻断。
+  const bootstrapPr = makeFixture({
+    files: [{ filename: '.github/workflows/ci.yml', status: 'added' }],
+    checkRuns: [],
+  });
+  const bootstrapRes = await evaluateGovernance(bootstrapPr.ctx, bootstrapPr.io);
+  assert.equal(bootstrapRes.status, 'blocked');
+  assert.equal(bootstrapRes.stage, 'awaiting-auto-review');
+
+  const orgDefaults = makeFixture({
+    repo: { name: BRAND.orgDefaultsRepo },
+    files: [{ filename: 'profile/README.md', status: 'modified' }],
+  });
+  assert.equal((await evaluateGovernance(orgDefaults.ctx, orgDefaults.io)).status, 'awaiting-human');
+
+  const autoRun: CheckRunSnapshot = {
+    name: BRAND.checkAutoReview,
+    status: 'completed',
+    conclusion: 'success',
+    headSha: HEAD_SHA,
+    appId: REVIEWER_APP_ID,
+    completedAt: '2026-12-25T10:00:00Z',
+    outputSummary: `自动化审查已完成。\n${formatAutoReviewDigestMarker(AUTO_DIGEST)}`,
+  };
+  const activeRulesets = [...compliantRulesets('yantai-core'), repoChecksRuleset('yantai-core')];
+
+  // 2. 缺失必需检查阻断。
+  const missing = makeFixture({ rulesets: activeRulesets, checkRuns: [autoRun] });
+  const missingRes = await evaluateGovernance(missing.ctx, missing.io);
+  assert.equal(missingRes.status, 'blocked');
+  assert.equal(missingRes.stage, 'precheck');
+  assert.equal(missingRes.violations[0].code, 'required-check-missing');
+  assert.ok(missingRes.violations[0].message.includes('CI / test'));
+
+  // 3. 等待中（in_progress / queued）阻断。
+  for (const status of ['in_progress', 'queued']) {
+    const waiting = makeFixture({
+      rulesets: activeRulesets,
+      checkRuns: [
+        autoRun,
+        { name: 'CI / test', status, conclusion: null, headSha: HEAD_SHA, appId: CI_APP_ID },
+      ],
+    });
+    const res = await evaluateGovernance(waiting.ctx, waiting.io);
+    assert.equal(res.status, 'blocked');
+    assert.equal(res.violations[0].code, 'required-check-incomplete');
+    assert.ok(res.violations[0].message.includes(status));
+  }
+
+  // 4. 所有非 success 结论一律阻断。
+  for (const conclusion of ['failure', 'neutral', 'skipped', 'cancelled', 'timed_out', 'action_required']) {
+    const bad = makeFixture({
+      rulesets: activeRulesets,
+      checkRuns: [
+        autoRun,
+        {
+          name: 'CI / test',
+          status: 'completed',
+          conclusion,
+          headSha: HEAD_SHA,
+          appId: CI_APP_ID,
+          completedAt: '2026-12-25T10:01:00Z',
+        },
+      ],
+    });
+    const res = await evaluateGovernance(bad.ctx, bad.io);
+    assert.equal(res.status, 'blocked', `conclusion=${conclusion} 必须阻断`);
+    assert.equal(res.violations[0].code, 'required-check-failed');
+    assert.ok(res.violations[0].message.includes(conclusion));
+  }
+
+  // 5. 来源 appId 不匹配/冒充阻断。
+  const spoofed = makeFixture({
+    rulesets: activeRulesets,
+    checkRuns: [
+      autoRun,
+      {
+        name: 'CI / test',
+        status: 'completed',
+        conclusion: 'success',
+        headSha: HEAD_SHA,
+        appId: 99999,
+        completedAt: '2026-12-25T10:01:00Z',
+      },
+    ],
+  });
+  const spoofRes = await evaluateGovernance(spoofed.ctx, spoofed.io);
+  assert.equal(spoofRes.status, 'blocked');
+  assert.equal(spoofRes.violations[0].code, 'required-check-source-mismatch');
+  assert.ok(spoofRes.violations[0].message.includes('99999'));
+
+  // 6. 旧 headSha 阻断（含混入冒充当前 headSha 的场景）。
+  const stale = makeFixture({
+    rulesets: activeRulesets,
+    checkRuns: [
+      autoRun,
+      {
+        name: 'CI / test',
+        status: 'completed',
+        conclusion: 'success',
+        headSha: 'd'.repeat(40),
+        appId: CI_APP_ID,
+        completedAt: '2026-12-25T10:01:00Z',
+      },
+      {
+        name: 'CI / test',
+        status: 'completed',
+        conclusion: 'success',
+        headSha: HEAD_SHA,
+        appId: 99999,
+        completedAt: '2026-12-25T10:02:00Z',
+      },
+    ],
+  });
+  const staleRes = await evaluateGovernance(stale.ctx, stale.io);
+  assert.equal(staleRes.status, 'blocked');
+  assert.equal(staleRes.violations[0].code, 'required-check-head-mismatch');
+
+  // 7. 必需检查全部通过且存在非必需辅助检查 neutral/skipped 时，正常推进至 awaiting-human 与 approved。
+  const happy = makeFixture({
+    rulesets: activeRulesets,
+    checkRuns: [
+      autoRun,
+      {
+        name: 'CI / test',
+        status: 'completed',
+        conclusion: 'success',
+        headSha: HEAD_SHA,
+        appId: CI_APP_ID,
+        completedAt: '2026-12-25T10:01:00Z',
+      },
+      {
+        name: 'chatgpt-codex-connector',
+        status: 'completed',
+        conclusion: 'neutral',
+        headSha: HEAD_SHA,
+        appId: 1144995,
+        completedAt: '2026-12-25T10:01:00Z',
+      },
+    ],
+  });
+  const waitingHuman = await evaluateGovernance(happy.ctx, happy.io);
+  assert.equal(waitingHuman.status, 'awaiting-human');
+  const digest = happy.expectedDigest(false);
+  happy.setComments([
+    {
+      id: 1,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${digest}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+  assert.equal((await evaluateGovernance(happy.ctx, happy.io)).status, 'approved');
+
+  // 8. TOCTOU 二次回读发现必需业务检查失败时阻断。
+  let checkReads = 0;
+  const ciDriftIo: GovernanceIO = {
+    ...happy.io,
+    listCheckRuns: async () => {
+      checkReads++;
+      if (checkReads === 1) {
+        return [
+          autoRun,
+          { name: 'CI / test', status: 'completed', conclusion: 'success', headSha: HEAD_SHA, appId: CI_APP_ID, completedAt: '2026-12-25T10:01:00Z' },
+        ];
+      }
+      return [
+        autoRun,
+        { name: 'CI / test', status: 'completed', conclusion: 'skipped', headSha: HEAD_SHA, appId: CI_APP_ID, completedAt: '2026-12-25T10:06:00Z' },
+      ];
+    },
+  };
+  const driftRes = await evaluateGovernance(happy.ctx, ciDriftIo);
+  assert.equal(driftRes.status, 'blocked');
+  assert.equal(driftRes.stage, 'toctou-drift');
+  assert.equal(driftRes.violations.some((v) => v.code === 'toctou-required-check-drift'), true);
+
+  // 8b. TOCTOU 业务检查规则集快照漂移：移除、停用、新增或增删改 context/integration_id 阻断；仅顺序变化放行。
+  const twoChecksA = [
+    ...compliantRulesets('yantai-core'),
+    repoChecksRuleset('yantai-core', [
+      { context: 'CI / lint', integration_id: CI_APP_ID },
+      { context: 'CI / test', integration_id: CI_APP_ID },
+    ]),
+  ];
+  const twoChecksB = [
+    ...compliantRulesets('yantai-core'),
+    repoChecksRuleset('yantai-core', [
+      { context: 'CI / test', integration_id: CI_APP_ID },
+      { context: 'CI / lint', integration_id: CI_APP_ID },
+    ]),
+  ];
+  const twoChecksChangedApp = [
+    ...compliantRulesets('yantai-core'),
+    repoChecksRuleset('yantai-core', [
+      { context: 'CI / lint', integration_id: CI_APP_ID + 1 },
+      { context: 'CI / test', integration_id: CI_APP_ID },
+    ]),
+  ];
+  const twoChecksAdded = [
+    ...compliantRulesets('yantai-core'),
+    repoChecksRuleset('yantai-core', [
+      { context: 'CI / lint', integration_id: CI_APP_ID },
+      { context: 'CI / test', integration_id: CI_APP_ID },
+      { context: 'CI / build', integration_id: CI_APP_ID },
+    ]),
+  ];
+  const multiFixture = makeFixture({
+    rulesets: twoChecksA,
+    checkRuns: [
+      autoRun,
+      { name: 'CI / lint', status: 'completed', conclusion: 'success', headSha: HEAD_SHA, appId: CI_APP_ID, completedAt: '2026-12-25T10:01:00Z' },
+      { name: 'CI / test', status: 'completed', conclusion: 'success', headSha: HEAD_SHA, appId: CI_APP_ID, completedAt: '2026-12-25T10:01:00Z' },
+    ],
+  });
+  multiFixture.setComments([
+    {
+      id: 10,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${multiFixture.expectedDigest(false)}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+
+  const makeRulesetSwapIo = (secondRulesets: unknown[]): GovernanceIO => {
+    let rsReads = 0;
+    return {
+      ...multiFixture.io,
+      getRulesets: async () => (++rsReads === 1 ? twoChecksA : secondRulesets),
+    };
+  };
+
+  // 仅顺序变化 -> 放行。
+  assert.equal((await evaluateGovernance(multiFixture.ctx, makeRulesetSwapIo(twoChecksB))).status, 'approved');
+
+  // 移除规则集 -> toctou-drift。
+  const removedRes = await evaluateGovernance(multiFixture.ctx, makeRulesetSwapIo(compliantRulesets('yantai-core')));
+  assert.equal(removedRes.status, 'blocked');
+  assert.equal(removedRes.stage, 'toctou-drift');
+  assert.equal(removedRes.violations.some((v) => v.code === 'toctou-required-checks-ruleset-drift'), true);
+
+  // 修改 integration_id -> toctou-drift。
+  const changedAppRes = await evaluateGovernance(multiFixture.ctx, makeRulesetSwapIo(twoChecksChangedApp));
+  assert.equal(changedAppRes.status, 'blocked');
+  assert.equal(changedAppRes.stage, 'toctou-drift');
+  assert.equal(changedAppRes.violations.some((v) => v.code === 'toctou-required-checks-ruleset-drift'), true);
+
+  // 新增检查项 -> toctou-drift。
+  const addedRes = await evaluateGovernance(multiFixture.ctx, makeRulesetSwapIo(twoChecksAdded));
+  assert.equal(addedRes.status, 'blocked');
+  assert.equal(addedRes.stage, 'toctou-drift');
+  assert.equal(addedRes.violations.some((v) => v.code === 'toctou-required-checks-ruleset-drift'), true);
+
+  // 未激活 -> 突然新增规则集 -> toctou-drift。
+  const bootSwapFixture = makeFixture({ rulesets: compliantRulesets('yantai-core'), checkRuns: [autoRun] });
+  bootSwapFixture.setComments([
+    {
+      id: 11,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${bootSwapFixture.expectedDigest(false)}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+  let bootReads = 0;
+  const bootAddedRes = await evaluateGovernance(bootSwapFixture.ctx, {
+    ...bootSwapFixture.io,
+    getRulesets: async () => (++bootReads === 1 ? compliantRulesets('yantai-core') : activeRulesets),
+  });
+  assert.equal(bootAddedRes.status, 'blocked');
+  assert.equal(bootAddedRes.stage, 'toctou-drift');
+  assert.equal(bootAddedRes.violations.some((v) => v.code === 'toctou-required-checks-ruleset-drift'), true);
+
+  // 9. 未声明 integration_id 时不校来源；治理自身检查名被排除。
+  assert.deepEqual(
+    validateRequiredRepoChecks(
+      [
+        { context: 'CI / lint', integrationId: null },
+        { context: BRAND.checkGovernance, integrationId: ADMIN_APP_ID },
+      ],
+      [{ name: 'CI / lint', status: 'completed', conclusion: 'success', headSha: HEAD_SHA, appId: 777 }],
+      HEAD_SHA
+    ),
+    []
+  );
+});
+
+test('pickLatestCheckRun 优先保留未完成记录且不以缺失/不可解析时间戳覆盖已有记录', () => {
+  assert.equal(pickLatestCheckRun([]), null);
+
+  // 未完成优先（无论顺序）。
+  assert.equal(
+    pickLatestCheckRun([
+      { name: 'CI / test', status: 'completed', conclusion: 'success', completedAt: '2026-12-25T10:05:00Z' },
+      { name: 'CI / test', status: 'in_progress', conclusion: null, completedAt: null },
+    ])?.status,
+    'in_progress'
+  );
+  assert.equal(
+    pickLatestCheckRun([
+      { name: 'CI / test', status: 'queued', conclusion: null, completedAt: null },
+      { name: 'CI / test', status: 'completed', conclusion: 'success', completedAt: '2026-12-25T10:05:00Z' },
+    ])?.status,
+    'queued'
+  );
+
+  // 乱序按 completedAt 升序选最新。
+  assert.equal(
+    pickLatestCheckRun([
+      { name: 'CI / test', status: 'completed', conclusion: 'failure', completedAt: '2026-12-25T10:05:00Z' },
+      { name: 'CI / test', status: 'completed', conclusion: 'success', completedAt: '2026-12-25T10:00:00Z' },
+    ])?.conclusion,
+    'failure'
+  );
+
+  // 时间戳缺失或不可解析时不得盲目覆盖已有记录。
+  assert.equal(
+    pickLatestCheckRun([
+      { name: 'CI / test', status: 'completed', conclusion: 'failure', completedAt: '2026-12-25T10:05:00Z' },
+      { name: 'CI / test', status: 'completed', conclusion: 'success', completedAt: null },
+    ])?.conclusion,
+    'failure'
+  );
+  assert.equal(
+    pickLatestCheckRun([
+      { name: 'CI / test', status: 'completed', conclusion: 'failure', completedAt: '2026-12-25T10:05:00Z' },
+      { name: 'CI / test', status: 'completed', conclusion: 'success', completedAt: 'not-a-timestamp' },
+    ])?.conclusion,
+    'failure'
+  );
+  assert.equal(
+    pickLatestCheckRun([
+      { name: 'CI / test', status: 'completed', conclusion: 'failure', completedAt: null },
+      { name: 'CI / test', status: 'completed', conclusion: 'success', completedAt: null },
+    ])?.conclusion,
+    'failure'
+  );
+  // 若前者无有效时间戳而后者有有效时间戳，则采用有有效时间戳的记录。
+  assert.equal(
+    pickLatestCheckRun([
+      { name: 'CI / test', status: 'completed', conclusion: 'failure', completedAt: 'invalid' },
+      { name: 'CI / test', status: 'completed', conclusion: 'success', completedAt: '2026-12-25T10:05:00Z' },
+    ])?.conclusion,
+    'success'
+  );
 });

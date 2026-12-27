@@ -1071,6 +1071,7 @@ export function createGitHubGateway(
           name: String(r.name ?? ''),
           status: String(r.status ?? ''),
           conclusion: typeof r.conclusion === 'string' ? r.conclusion : null,
+          ...(typeof r.head_sha === 'string' ? { headSha: r.head_sha } : {}),
           appId: typeof app?.id === 'number' ? app.id : null,
           completedAt: typeof r.completed_at === 'string' ? r.completed_at : null,
           outputSummary: typeof output?.summary === 'string' ? output.summary : null,

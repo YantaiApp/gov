@@ -11,6 +11,11 @@ export type GovAppIds = {
   reviewerAppId?: number;
 };
 
+export type RequiredStatusCheck = Readonly<{
+  context: string;
+  integrationId: number | null;
+}>;
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -204,6 +209,40 @@ function repoChecksMatches(value: unknown, repo: string): boolean {
     seen.add(item.context);
   }
   return true;
+}
+
+export function extractRequiredRepoChecks(rulesets: unknown[]): readonly RequiredStatusCheck[] {
+  if (!Array.isArray(rulesets)) return [];
+  const mainRules = rulesets.filter(appliesToMain) as Record<string, unknown>[];
+  const repoChecks = mainRules.filter(
+    (r) => r.name === BRAND.rulesetRepoChecks && r.enforcement === 'active'
+  );
+  if (repoChecks.length !== 1) return [];
+  const rules = repoChecks[0].rules;
+  if (!Array.isArray(rules)) return [];
+  const checkRule = rules.find((rule) => isRecord(rule) && rule.type === 'required_status_checks');
+  if (!isRecord(checkRule) || !isRecord(checkRule.parameters)) return [];
+  const items = checkRule.parameters.required_status_checks;
+  if (!Array.isArray(items)) return [];
+
+  const result: RequiredStatusCheck[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (!isRecord(item) || typeof item.context !== 'string') continue;
+    const context = item.context.trim();
+    if (context.length === 0 || context !== item.context) continue;
+    // 治理自有检查由独立门禁核验，不计入业务 CI 必需检查集合。
+    if (context === BRAND.checkGovernance || context === BRAND.checkAutoReview) continue;
+    if (seen.has(context)) continue;
+    seen.add(context);
+    result.push(
+      Object.freeze({
+        context,
+        integrationId: isPositiveInt(item.integration_id) ? item.integration_id : null,
+      })
+    );
+  }
+  return Object.freeze(result);
 }
 
 export function evaluateRulesets(rulesets: unknown[], repo: string, appIds: GovAppIds = {}): RulesetEvaluation {

@@ -112,6 +112,15 @@ GitHub 建仓页可能默认选择私有仓（`Private`）和 `SHA-1` 对象格�
   - **GitHub REST 未返回 `object_format` 的空仓（“不准入零写入”的唯一受控例外）**：由于实测 `GET /repos/{owner}/{repo}` 不返回 `object_format`，Worker 会在确认 `GET /git/matching-refs/` 返回空列表（无任何分支/标签/引用）后写入单个最小 `README.md` 试探根提交以通过提交 SHA 长度判定对象格式。若回读发现为 40 位 `SHA-1`，Worker 会立即停止（`onboarding:manual-required:admission=not-admitted:...`），保持 `repository_onboarding.completed = 0` 与 `root_sha = NULL`，且**不会**创建任何规则集、标签、里程碑、接入单或 PR，也不会修改任何仓库设置；后续重投会在 `getRepo` 阶段直接识别为 `sha1` 并以零写入返回 `onboarding:skipped:admission=not-admitted:对象格式为 sha1，治理要求 sha256`。Worker 不会擅自删仓或强推删除 `main`，由组织管理员核实后自行删除该空仓并用 `SHA-256` 重建。
   - **`/yantai sync` 对空仓的边界**：`runConsumerPatchSync` 不再放行 `objectFormat` 为 `empty` 或 `unknown` 的仓库，避免在未确认 `SHA-256` 前同步设置、标签或规则集。
 
+### 4.2 消费仓启用业务 CI 与登记 `Yantai repository required checks`
+
+治理底座以仓库是否激活 `Yantai repository required checks` Ruleset 作为必需业务 CI 的唯一权威来源；`M0` 不会生成业务 CI 工作流，未激活该 Ruleset 时不阻断任何 PR，因此不会产生引导死锁。消费仓需要启用强制业务 CI 时，请按以下无死锁顺序操作：
+
+1. **先合入引导 PR**：在尚未激活 `Yantai repository required checks` 的前提下，通过常规 PR 向消费仓提交首个业务 CI 工作流（如 `.github/workflows/ci.yml`），完成 `yantai/governance`、`yantai/auto-review` 与人工批准后合入 `main`；此时可观察 GitHub Actions 产生实际 Check Run 名称并确认其 App ID（GitHub Actions 固定为 `15368`，其他可信 CI 集成以实际 App ID 为准）。
+2. **登记并激活 Ruleset**：在消费仓新建名为 `Yantai repository required checks` 的分支 Ruleset（`target: branch`、`enforcement: active`、`bypass_actors: []`、`conditions.ref_name.include: ["refs/heads/main"]`、`exclude: []`），仅包含一条 `required_status_checks` 规则并开启 `strict_required_status_checks_policy: true`，在 `required_status_checks` 中逐项填写业务检查 `context` 与正整数 `integration_id`；不得包含 `yantai/governance` 或 `yantai/auto-review`，也不要修改前两套治理 Rulesets。
+3. **核验门禁生效**：激活后，`yantai/governance` 确定性检查（含 TOCTOU 二次回读）与合并前检查聚合都会逐项强制核验：目标必需检查必须存在、快照含 `headSha` 时须与当前 PR 提交一致、来源 `appId` 须严格等于 Ruleset 声明的 `integration_id`、且状态必须为 `completed`、结论必须为 `success`（`neutral`、`skipped`、`in_progress`、`queued`、`failure`、`cancelled`、`timed_out`、`action_required` 一律阻断并给出中文原因）。TOCTOU 二次回读同时对比规范化后的 Ruleset 启用状态与必需检查集合（仅检查顺序变化放行；规则集被移除、停用、新增或增删改 `context + integration_id` 时立即以 `toctou-drift` 阻断并要求重评）。同名检查聚合优先保留未完成记录，其次严格按 `completedAt` 升序选取最新，绝不以缺失或不可解析时间戳覆盖已有记录。已登记的非阻塞辅助审查 App（`chatgpt-codex-connector`，App ID `1144995`）在未纳入该 Ruleset 时无论处于 `in_progress`/`queued`/`failure`/`neutral`/`skipped` 何种状态均永不阻断合并；其他未登记进该 Ruleset 的普通检查在合并前仍按原有 `otherBlocking` 保护机制聚合核验（仅允许 `completed` 且结论为 `success`/`neutral`/`skipped`）。
+4. **升级与变更策略**：新增或重命名业务 CI 检查时，同样遵循“先合入新版工作流并验证新检查产出 `success` -> 再更新 Ruleset 检查列表”的顺序，避免在过渡窗口误阻断。特殊仓（如 `YantaiApp/.github`）与历史未启用业务 CI 的仓库保持不激活该 Ruleset 即可按原流程运行。
+
 ## 5. 日常 PR 审批与撤销命令
 
 当 PR 完成 `yantai/governance`、仓库自有 CI（若有）与 `yantai/auto-review` 后，检查摘要会打印绑定当前提交与审查报告摘要的精确命令：

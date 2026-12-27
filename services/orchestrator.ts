@@ -12,6 +12,7 @@ import {
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
   evaluateRulesets,
+  extractRequiredRepoChecks,
   EXT_ISSUE_TYPES_PATH,
   EXT_LABELS_PATH,
   isGovernanceSpecialRepo,
@@ -33,6 +34,8 @@ import {
   formatCheckRunActionId,
   parseApprovalComment,
   parsePrIssueReferences,
+  pickLatestCheckRun,
+  validateRequiredRepoChecks,
   type ButtonApprovalInput,
   type GovernanceEvaluation,
   type ReviewSubmissionPayload,
@@ -139,6 +142,8 @@ export type SubmitReviewResult =
     }>;
 
 const AWAITING_APPROVAL_LABEL = BRAND.labelAwaitingApproval;
+// 已登记为非阻塞辅助审查的第三方 App（chatgpt-codex-connector），未纳入必需检查 Ruleset 时永不阻断合并。
+const NON_BLOCKING_AUXILIARY_APP_IDS: ReadonlySet<number> = new Set<number>([1144995]);
 const SYNC_CMD_RE = /^\/yantai\s+sync$/;
 const M0_PATCH_RE = /^M0\.(\d+)\b/;
 const LEASE_BUSY_REASON = '仓库当前正由其他任务持有租约';
@@ -938,6 +943,7 @@ async function processPullRequestLocked(
     return { action: 'skipped', reason: `PR #${prNumber} 非开放非草稿状态` };
   }
 
+  let capturedRulesets: unknown[] = [];
   const evaluation = await evaluateGovernance(
     {
       repo,
@@ -948,7 +954,11 @@ async function processPullRequestLocked(
       buttonApproval,
     },
     {
-      getRulesets: (r) => ctx.gh.getRulesets(r),
+      getRulesets: async (r) => {
+        const rs = await ctx.gh.getRulesets(r);
+        capturedRulesets = rs;
+        return rs;
+      },
       getPullRequest: (r, n) => ctx.gh.getPullRequest(r, n),
       listPullFiles: (r, n, p, pp) => ctx.gh.listPullFiles(r, n, p, pp),
       listPullCommits: (r, n, p, pp) => ctx.gh.listPullCommits(r, n, p, pp),
@@ -1033,28 +1043,41 @@ async function processPullRequestLocked(
     return { action: 'merge-disabled', evaluation, reason: 'D1 熔断开关 auto_merge_enabled 未开启' };
   }
 
-  // 确认当前 headSha 上各检查的最新一条均已完成且通过（跳过 yantai/governance 自身，避免旧的失败重跑记录误阻塞合并）。
+  // 确认当前 headSha 上必需业务 CI 与其他检查的最新一条均已完成且符合要求。
   const latestRuns = await ctx.gh.listCheckRuns(repoName, pr.headSha);
-  const latestByName = new Map<string, (typeof latestRuns)[number]>();
-  for (const run of latestRuns) {
-    if (run.name === BRAND.checkGovernance) continue;
-    const prev = latestByName.get(run.name);
-    if (!prev) {
-      latestByName.set(run.name, run);
-      continue;
-    }
-    const prevMs = prev.completedAt ? Date.parse(prev.completedAt) : Number.NaN;
-    const curMs = run.completedAt ? Date.parse(run.completedAt) : Number.NaN;
-    if (Number.isFinite(curMs) && Number.isFinite(prevMs)) {
-      if (curMs >= prevMs) latestByName.set(run.name, run);
-    } else {
-      latestByName.set(run.name, run);
+  const requiredRepoChecks = extractRequiredRepoChecks(capturedRulesets);
+  if (requiredRepoChecks.length > 0) {
+    const ciViolations = validateRequiredRepoChecks(requiredRepoChecks, latestRuns, pr.headSha);
+    if (ciViolations.length > 0) {
+      return {
+        action: 'blocked',
+        evaluation,
+        reason: ciViolations.map((v) => v.message).join('；'),
+      };
     }
   }
-  const otherBlocking = [...latestByName.values()].some(
-    (r) =>
-      r.status !== 'completed' || (r.conclusion !== 'success' && r.conclusion !== 'neutral' && r.conclusion !== 'skipped')
-  );
+  const requiredContextSet = new Set(requiredRepoChecks.map((c) => c.context));
+  const groupedRuns = new Map<string, (typeof latestRuns)[number][]>();
+  for (const run of latestRuns) {
+    if (run.name === BRAND.checkGovernance) continue;
+    // 必需业务检查已按 integration_id 与 headSha 严格核验，排除以免同名冒充记录覆盖可信结果。
+    if (requiredContextSet.has(run.name)) continue;
+    // 已登记非阻塞辅助审查 App（chatgpt-codex-connector）未纳入必需检查 Ruleset 时永不阻断合并。
+    if (typeof run.appId === 'number' && NON_BLOCKING_AUXILIARY_APP_IDS.has(run.appId)) continue;
+    if (run.name === BRAND.checkAutoReview && run.appId !== ctx.reviewerAppId) continue;
+    if (run.headSha !== undefined && run.headSha !== pr.headSha) continue;
+    const list = groupedRuns.get(run.name);
+    if (list) list.push(run);
+    else groupedRuns.set(run.name, [run]);
+  }
+  const otherBlocking = [...groupedRuns.values()].some((runs) => {
+    const latest = pickLatestCheckRun(runs);
+    if (!latest) return false;
+    return (
+      latest.status !== 'completed' ||
+      (latest.conclusion !== 'success' && latest.conclusion !== 'neutral' && latest.conclusion !== 'skipped')
+    );
+  });
   if (otherBlocking) {
     return { action: 'blocked', evaluation, reason: '当前提交存在未完成或失败的其他检查' };
   }

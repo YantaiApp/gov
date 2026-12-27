@@ -7448,6 +7448,337 @@ test('跨 PR 组合回归（#59×#68×#69）：依赖重评中途失约识别、
   await releaseRepoLease(db, m0RepoName, 'blocker-lease');
 });
 
+test('消费仓业务 CI 门禁（#57）：listCheckRuns 透传 head_sha、Ruleset 强制核验与合并前同名检查聚合排序修复', async () => {
+  const CI_APP_ID = 15368;
+  const repoName = 'yantai-ci-gate';
+  const headSha = 'a'.repeat(64);
+  const oldSha = 'f'.repeat(64);
+
+  // 1. 验证 createGitHubGateway.listCheckRuns 透传 head_sha。
+  const pem = await generateEphemeralPkcs8Pem();
+  const gwCreds: FourAppCredentials = {
+    admin: { appId: ADMIN_APP_ID, installationId: 1, privateKeyPem: pem },
+    writer: { appId: 103, installationId: 2, privateKeyPem: pem },
+    reviewer: { appId: REVIEWER_APP_ID, installationId: 3, privateKeyPem: pem },
+    merger: { appId: 104, installationId: 4, privateKeyPem: pem },
+  };
+  const gw = createGitHubGateway(gwCreds, {
+    fetchImpl: async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/access_tokens')) {
+        return new Response(JSON.stringify({ token: 'tok-test' }), { status: 201 });
+      }
+      if (url.includes(`/commits/${headSha}/check-runs`)) {
+        return new Response(
+          JSON.stringify({
+            check_runs: [
+              {
+                name: 'CI / test',
+                status: 'completed',
+                conclusion: 'success',
+                head_sha: headSha,
+                app: { id: CI_APP_ID },
+                completed_at: '2026-12-25T10:01:00Z',
+                output: { summary: 'ok', text: null },
+              },
+              {
+                name: 'CI / stale',
+                status: 'completed',
+                conclusion: 'success',
+                head_sha: oldSha,
+                app: { id: CI_APP_ID },
+                completed_at: '2026-12-25T09:00:00Z',
+                output: { summary: 'old', text: null },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+  const mappedRuns = await gw.listCheckRuns(repoName, headSha);
+  assert.equal(mappedRuns.length, 2);
+  assert.equal(mappedRuns[0].headSha, headSha);
+  assert.equal(mappedRuns[1].headSha, oldSha);
+
+  // 2. 端到端 processPullRequest：配置 Yantai repository required checks 后完整拦截与放行路径。
+  const { db } = createSqliteD1();
+  await setAutomationControl(db, {
+    controlKey: 'auto_merge_enabled',
+    enabled: true,
+    changedAt: '2026-12-25T10:00:00Z',
+    changedBy: 'janssenkm',
+    reason: '测试业务 CI 门禁',
+  });
+  const fake = makeFakeGitHub();
+  const repo = fake.ensureRepo(repoName);
+  const repoChecksRule = {
+    name: BRAND.rulesetRepoChecks,
+    target: 'branch',
+    enforcement: 'active',
+    source_type: 'Repository',
+    source: `${BRAND.orgName}/${repoName}`,
+    bypass_actors: [],
+    conditions: { ref_name: { include: ['refs/heads/main'], exclude: [] } },
+    rules: [
+      {
+        type: 'required_status_checks',
+        parameters: {
+          strict_required_status_checks_policy: true,
+          required_status_checks: [{ context: 'CI / test', integration_id: CI_APP_ID }],
+        },
+      },
+    ],
+  };
+  fake.rulesets.set(repoName, [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+    repoChecksRule,
+  ]);
+  const milestone = await fake.gh.createMilestone(repoName, 'M1 业务 CI 门禁验证', '验证消费仓业务 CI 门禁');
+  const issue = await fake.gh.createIssue(repoName, {
+    title: '落实消费仓业务 CI 门禁',
+    body: '核验业务 CI。\n\n- [ ] AC-1 必需业务 CI 通过全部检查后方可放行。\n',
+    milestoneNumber: milestone.number,
+    type: 'Feature',
+    labels: ['governance'],
+  });
+  const issueSnap = fake.issueDetails.get(`${repoName}#${issue.number}`)!;
+  const autoDigest = sha256Hex('ci-gate-auto-review-v1');
+  const autoRun: CheckRunSnapshot = {
+    name: BRAND.checkAutoReview,
+    status: 'completed',
+    conclusion: 'success',
+    headSha,
+    appId: REVIEWER_APP_ID,
+    completedAt: '2026-12-25T10:00:00Z',
+    outputSummary: `本地审查通过。\n${formatAutoReviewDigestMarker(autoDigest)}`,
+    outputText: null,
+  };
+  const digest = computeAcceptanceDigest({
+    repositoryId: repo.id,
+    issueRepositoryId: issueSnap.repositoryId,
+    issueNumber: issue.number,
+    prNumber: 71,
+    baseSha: BASE_SHA,
+    headSha,
+    issueDigest: computeIssueDigest({
+      title: issueSnap.title,
+      body: issueSnap.body,
+      state: 'open',
+      type: issueSnap.type,
+      labels: issueSnap.labels,
+    }),
+    autoReviewDigest: autoDigest,
+    closesIssue: false,
+  });
+  fake.prs.set(repoName, [
+    {
+      number: 71,
+      state: 'open',
+      draft: false,
+      title: 'feat(ci): 接入业务 CI 门禁',
+      body: `说明。\n\nRefs #${issue.number}\n`,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'feat/57-ci',
+      headSha,
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+  fake.prFiles.set(`${repoName}#71`, [{ filename: 'src/app.ts', status: 'modified' }]);
+  fake.prCommits.set(`${repoName}#71`, [
+    { sha: '9'.repeat(40), message: 'feat(ci): 接入业务 CI 门禁', verified: true, authorLogin: 'alice' },
+  ]);
+  fake.prComments.set(`${repoName}#71`, [
+    {
+      id: 1,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${digest}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+  const ctx = {
+    db,
+    gh: fake.gh,
+    adminAppId: ADMIN_APP_ID,
+    reviewerAppId: REVIEWER_APP_ID,
+    now: () => '2026-12-25T10:10:00Z',
+  };
+
+  // 2a. 必需检查 neutral、skipped、缺失、冒充 appId、旧 headSha 一律阻断。
+  for (const [label, ciRuns] of [
+    ['missing', []],
+    ['neutral', [{ name: 'CI / test', status: 'completed', conclusion: 'neutral', headSha, appId: CI_APP_ID, completedAt: '2026-12-25T10:01:00Z' }]],
+    ['skipped', [{ name: 'CI / test', status: 'completed', conclusion: 'skipped', headSha, appId: CI_APP_ID, completedAt: '2026-12-25T10:01:00Z' }]],
+    ['spoofed', [{ name: 'CI / test', status: 'completed', conclusion: 'success', headSha, appId: 88888, completedAt: '2026-12-25T10:01:00Z' }]],
+    ['stale', [{ name: 'CI / test', status: 'completed', conclusion: 'success', headSha: oldSha, appId: CI_APP_ID, completedAt: '2026-12-25T10:01:00Z' }]],
+  ] as const) {
+    fake.checkRuns.set(`${repoName}@${headSha}`, [autoRun, ...ciRuns]);
+    const res = await processPullRequest(ctx, repoName, 71);
+    assert.equal(res.action, 'blocked', `${label} 必须阻断`);
+  }
+
+  // 2b. 合并前同名检查排序漏洞回归：
+  // 场景 i：未完成记录位于已完成 success 之前或之后均须阻断。
+  const baseSuccessCi: CheckRunSnapshot = {
+    name: 'CI / test',
+    status: 'completed',
+    conclusion: 'success',
+    headSha,
+    appId: CI_APP_ID,
+    completedAt: '2026-12-25T10:01:00Z',
+  };
+  for (const auxRuns of [
+    [
+      { name: 'aux-check', status: 'in_progress', conclusion: null, headSha, appId: 123, completedAt: null },
+      { name: 'aux-check', status: 'completed', conclusion: 'success', headSha, appId: 123, completedAt: '2026-12-25T10:02:00Z' },
+    ],
+    [
+      { name: 'aux-check', status: 'completed', conclusion: 'failure', headSha, appId: 123, completedAt: '2026-12-25T10:05:00Z' },
+      { name: 'aux-check', status: 'completed', conclusion: 'success', headSha, appId: 123, completedAt: null },
+    ],
+    [
+      { name: 'aux-check', status: 'completed', conclusion: 'failure', headSha, appId: 123, completedAt: '2026-12-25T10:05:00Z' },
+      { name: 'aux-check', status: 'completed', conclusion: 'success', headSha, appId: 123, completedAt: 'bad-ts' },
+    ],
+    [
+      { name: 'aux-check', status: 'completed', conclusion: 'failure', headSha, appId: 123, completedAt: null },
+      { name: 'aux-check', status: 'completed', conclusion: 'success', headSha, appId: 123, completedAt: null },
+    ],
+  ]) {
+    fake.checkRuns.set(`${repoName}@${headSha}`, [autoRun, baseSuccessCi, ...auxRuns]);
+    const res = await processPullRequest(ctx, repoName, 71);
+    assert.equal(res.action, 'blocked');
+    assert.equal(res.reason, '当前提交存在未完成或失败的其他检查');
+  }
+
+  // 2c. 合并前 TOCTOU：必需检查在 evaluateGovernance 后、squashMerge 前变为 neutral -> 阻断合并。
+  let listCount = 0;
+  const toctouCtx = {
+    ...ctx,
+    gh: {
+      ...fake.gh,
+      listCheckRuns: async (_name: string, _sha: string) => {
+        listCount++;
+        if (listCount <= 2) {
+          return [autoRun, baseSuccessCi];
+        }
+        return [
+          autoRun,
+          { ...baseSuccessCi, conclusion: 'neutral', completedAt: '2026-12-25T10:09:00Z' },
+        ];
+      },
+    },
+  };
+  const toctouRes = await processPullRequest(toctouCtx, repoName, 71);
+  assert.equal(toctouRes.action, 'blocked');
+  assert.ok(toctouRes.reason?.includes('neutral'));
+  assert.equal(listCount, 3);
+
+  // 2d. 全部必需检查通过（含同名冒充 failure 不干扰可信 success、aux-check 新时间戳覆盖旧失败、chatgpt-codex-connector 任意非阻塞状态不阻断）-> 成功合并。
+  for (const [auxStatus, auxConclusion] of [
+    ['in_progress', null],
+    ['queued', null],
+    ['completed', 'failure'],
+    ['completed', 'neutral'],
+  ] as const) {
+    fake.prs.set(repoName, [
+      {
+        number: 71,
+        state: 'open',
+        draft: false,
+        title: 'feat(ci): 接入业务 CI 门禁',
+        body: `说明。\n\nRefs #${issue.number}\n`,
+        baseRef: 'main',
+        baseSha: BASE_SHA,
+        headRef: 'feat/57-ci',
+        headSha,
+        authorLogin: 'alice',
+        labels: [],
+      },
+    ]);
+    fake.checkRuns.set(`${repoName}@${headSha}`, [
+      autoRun,
+      baseSuccessCi,
+      { name: 'CI / test', status: 'completed', conclusion: 'failure', headSha, appId: 99999, completedAt: '2026-12-25T10:09:00Z' },
+      { name: 'chatgpt-codex-connector', status: auxStatus, conclusion: auxConclusion, headSha, appId: 1144995, completedAt: auxStatus === 'completed' ? '2026-12-25T10:02:00Z' : null },
+      { name: 'aux-check', status: 'completed', conclusion: 'failure', headSha, appId: 123, completedAt: '2026-12-25T10:00:00Z' },
+      { name: 'aux-check', status: 'completed', conclusion: 'success', headSha, appId: 123, completedAt: '2026-12-25T10:03:00Z' },
+    ]);
+    const merged = await processPullRequest(ctx, repoName, 71);
+    assert.equal(merged.action, 'merged', `辅助检查 1144995 (${auxStatus}/${auxConclusion}) 不得阻断合并`);
+  }
+
+  // 2e. 冒充名称 chatgpt-codex-connector 但非 App ID 1144995 的失败检查不获辅助豁免。
+  fake.prs.set(repoName, [
+    {
+      number: 71,
+      state: 'open',
+      draft: false,
+      title: 'feat(ci): 接入业务 CI 门禁',
+      body: `说明。\n\nRefs #${issue.number}\n`,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'feat/57-ci',
+      headSha,
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
+  fake.checkRuns.set(`${repoName}@${headSha}`, [
+    autoRun,
+    baseSuccessCi,
+    { name: 'chatgpt-codex-connector', status: 'completed', conclusion: 'failure', headSha, appId: 77777, completedAt: '2026-12-25T10:02:00Z' },
+  ]);
+  const spoofedAuxRes = await processPullRequest(ctx, repoName, 71);
+  assert.equal(spoofedAuxRes.action, 'blocked');
+  assert.equal(spoofedAuxRes.reason, '当前提交存在未完成或失败的其他检查');
+
+  // 2f. TOCTOU 规则集快照校验（移除、检查集合变更阻断；仅顺序变化放行合并）。
+  const basePlusGov = [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+  ];
+  const makePairRule = (checks: Array<{ context: string; integration_id: number }>) => [
+    ...basePlusGov,
+    { ...repoChecksRule, rules: [{ type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true, required_status_checks: checks } }] },
+  ];
+  const lintSuccessCi: CheckRunSnapshot = {
+    name: 'CI / lint',
+    status: 'completed',
+    conclusion: 'success',
+    headSha,
+    appId: CI_APP_ID,
+    completedAt: '2026-12-25T10:01:00Z',
+  };
+  fake.checkRuns.set(`${repoName}@${headSha}`, [autoRun, baseSuccessCi, lintSuccessCi]);
+
+  for (const [label, secondRules, expectAction] of [
+    ['removed', basePlusGov, 'blocked'],
+    ['changed', makePairRule([{ context: 'CI / test', integration_id: CI_APP_ID + 1 }, { context: 'CI / lint', integration_id: CI_APP_ID }]), 'blocked'],
+    ['reordered', makePairRule([{ context: 'CI / lint', integration_id: CI_APP_ID }, { context: 'CI / test', integration_id: CI_APP_ID }]), 'merged'],
+  ] as const) {
+    let rsReads = 0;
+    const swapCtx = {
+      ...ctx,
+      gh: {
+        ...fake.gh,
+        getRulesets: async () =>
+          ++rsReads === 1
+            ? makePairRule([{ context: 'CI / test', integration_id: CI_APP_ID }, { context: 'CI / lint', integration_id: CI_APP_ID }])
+            : secondRules,
+      },
+    };
+    const swapRes = await processPullRequest(swapCtx, repoName, 71);
+    assert.equal(swapRes.action, expectAction, `TOCTOU 规则集 ${label} 预期 ${expectAction}`);
+  }
+});
+
 test('Issue #58：特殊治理仓 /yantai sync 零覆盖治理文件、普通消费仓保护不受影响及扩展标签管理员手动恢复', async () => {
   const { db } = createSqliteD1();
   const fake = makeFakeGitHub();
