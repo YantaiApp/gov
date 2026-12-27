@@ -19,7 +19,7 @@
 - **Cloudflare 运行底座**（账号 `YS`）：
   - Worker：`yantai-governance`（`workers_dev = false`，`compatibility_flags = ["fetch_redirect_error"]`），Dashboard 托管路由 `https://cfworker-yantaiapp.ipzz.net/gov/governance/*`（Webhook 入口 `/github`，审查提交入口 `/review-submit`）。
   - Cron 触发器：`*/15 * * * *`（投递补偿升级与开放 PR 补扫）、`0 */6 * * *`（配置漂移巡检与 30 天终态 `deliveries`/`delivery_outbox` 滚动清理）。
-  - D1 数据库：`yantai-governance`（`database_id`: `2a66855d-34cd-4c3b-b731-837516672f6e`，APAC），`services/schema.sql` 已应用，`onboarding_enabled=1`、`auto_merge_enabled=1`、`cron_enabled=1` 均已启用。
+  - D1 数据库：`yantai-governance`（`database_id`: `2a66855d-34cd-4c3b-b731-837516672f6e`，APAC），`services/schema.sql` 中投递补偿版本（PR `#66`）及之前的表结构已应用，其后新增的表须在部署对应 Worker 版本前按第 6 节补建并回读核对，`onboarding_enabled=1`、`auto_merge_enabled=1`、`cron_enabled=1` 均已启用。
   - Queues：主队列 `yantai-governance-events`（`max_batch_size=1`、`max_concurrency=1`、`max_retries=5`）与死信队列 `yantai-governance-dlq`。
   - Workers Secrets（仅列名称，共 6 项，严禁读取或回显）：`ADMIN_KEY`、`WRITER_KEY`、`REVIEWER_KEY`、`MERGER_KEY`、`WEBHOOK_SECRET`、`QUEUE_SECRET`（旧远程模型密钥 `AI_API_KEY` 与 `AI_FALLBACK_API_KEY` 已永久删除）。
   - 非密环境变量 `REVIEW_VERIFIER_PUBLIC_KEY`（Ed25519 SPKI 公钥）：`MCowBQYDK2VwAyEA7QOoHgfeLutZ3esFrcRm967N2Jj6WptMnDUHqZriJg4=`。
@@ -39,7 +39,7 @@
 
 ### 2.1 M3 补丁同步与配置漂移演练终态（已完成）
 
-- **代码收敛与生产复位**：`PR #38`（`Issue #36`，合并提交 `53250a2d9400cc52807d801d32cee9f27caacb40af4f6cb462db39196811ac93`，`npm run typecheck` 与 `npm test` `75/75` 全通过）补齐 `/yantai sync` 对仓库设置、标签与治理 Rulesets 的恢复能力、`50` 次 subrequest 预算守卫与可选 `DRIFT_AUDIT_CRON`。演练收官后已从干净的 `services/wrangler.toml` 重新部署生产 Worker（M3 演练收官时的部署 Version ID `4606da70-7d15-4e03-bc96-4db86b1f8d66`，Cron 恢复为 `*/15 * * * *` 与 `0 */6 * * *`，`GET /gov/governance/health` 返回 HTTP `200` / `{"ok":true,"org":"YantaiApp"}`），并已删除临时 `staging/` 目录。该 Version ID 仅为 M3 演练收官时的历史验收快照，不代表现网当前部署版本；现网当前部署版本以 `npx wrangler deployments list -c services/wrangler.toml` 的实际输出与 `GET /gov/governance/health` 探活结果为准。
+- **代码收敛与生产复位**：`PR #38`（`Issue #36`，合并提交 `53250a2d9400cc52807d801d32cee9f27caacb40af4f6cb462db39196811ac93`，`npm run typecheck` 与 `npm test` `75/75` 全通过）补齐 `/yantai sync` 对仓库设置、标签与治理 Rulesets 的恢复能力、`50` 次 subrequest 预算守卫与可选 `DRIFT_AUDIT_CRON`。演练收官后已从干净的 `services/wrangler.toml` 重新部署生产 Worker（M3 演练收官时的部署 Version ID `4606da70-7d15-4e03-bc96-4db86b1f8d66`，Cron 恢复为 `*/15 * * * *` 与 `0 */6 * * *`，`GET /gov/governance/health` 返回 HTTP `200` / `{"ok":true,"org":"YantaiApp"}`），并已删除临时 `staging/` 目录。该 Version ID 仅为 M3 演练收官时的历史验收快照，不代表现网当前部署版本；现网当前部署版本以 `npx wrangler deployments list -c services/wrangler.toml` 的实际输出为准，`GET /gov/governance/health` 返回 HTTP `200` 只说明 Worker 可响应请求，不能证明线上代码版本。
 - **`M0.1` 补丁同步实测**：先在旧版生产 Worker（`db916c4f-444e-46b9-ad5e-4b0ed7d80656`）下重建公开 SHA-256 临时仓 `YantaiApp/yantai-test`（ID `1511690891`，以与 M2 演练仓区分）并完成全自动 `M0` 接入；部署新版 Worker（`2d82463b-1dbb-4b62-b81e-5cc9b5307dd0`）后，管理员在 `yantai-test#3` 评论 `/yantai sync`（ID `8073563508`）生成 `M0.1` Milestone `#2`、补丁 Issue `#4` 与 PR `#5`（`chore/gov-sync-m0-1`）且未跳过人工确认自动合并；经 Ed25519 本地独立审查（`review-submit:a7280f51715febfc0c88d51085ffa3f4`，`yantai/auto-review` 检查 `160237310603` `success`）及管理员授权 `/yantai approve-close ce67a251233c`（ID `8073771128`，delivery `514b197c-0093-11f2-842d-cd068c45ebd7`）完成 Squash 合并（`bf031195b6947e80ac62aa569bd318e61bfbe7f2c90a6b474d6c5fa7e377b4b6`，`yantai/governance` 检查 `160240632603` `success`），`yantai-admin[bot]` 自动关闭 Issue `#4` 与 Milestone `#2`；二次 `/yantai sync`（ID `8073783018`，delivery `6796f502-0093-11f2-813f-2411275e4f52`）返回 `sync:up-to-date`，幂等无新增 PR。
 - **配置漂移巡检告警与恢复实测**：人为删除 `yantai-test` 上的 `Yantai governance required checks`（保留 `Yantai main baseline` ID `30512259`），并以非提交临时配置 `DRIFT_AUDIT_CRON = "*/5 * * * *"` 部署演练版 Worker（`f0ff4718-aa10-44f4-a21d-ea12c62e8827`）；首轮巡检在 `YantaiApp/gov` 创建单一告警单 `#39`（`status: missing` / `gov-checks-ruleset-missing`），连续运行超 10 小时严守幂等无重复建单；随后在 `yantai-test#3` 评论 `/yantai sync`（ID `8085561210`，delivery `48b3daec-00ed-11f2-9457-9e1a9ce262c5`）恢复 `Yantai governance required checks`（ID `30542315`，`enforcement: active`、`bypass_actors: []`、绑定 `6390628`/`6390669`）并复检合规，人工关闭告警单 `#39`。
 - **清理与正式仓接入边界**：演练完成后已执行 `DELETE /repos/YantaiApp/yantai-test` 并双重核验返回 HTTP `404`，完整脱敏时间线见 [Issue #37 归档评论](https://github.com/YantaiApp/gov/issues/37#issuecomment-8085585585)。经所有者确认，正式业务消费仓随实际业务项目启动按 `M0` 全自动流程接入，不阻塞 `M3` 里程碑收官。
@@ -148,6 +148,7 @@ gh pr comment <pr号> -R YantaiApp/<repo> --body "/yantai revoke"
 - **现网订阅与入口白名单一致**：`yantai-admin`（App ID `6390628`）现网已订阅 `check_run`、`issues`、`issue_comment`、`issue_dependencies`、`pull_request`、`repository`，无需调整 GitHub App 设置。Worker 入口 `ALLOWED_WEBHOOK_ACTIONS` 精确放行：
   - `issue_dependencies`：`blocked_by_added`、`blocked_by_removed`（因 `yantai-admin` 全仓安装于 `YantaiApp`，每条本仓/跨仓依赖边都会在被阻塞单所属仓投递 `blocked_by_*`，故忽略镜像事件 `blocking_added` / `blocking_removed` 以消除重复投递与租约争用）；
   - `issues`：`closed`、`reopened`（阻塞单关闭或重开不会触发 `issue_dependencies`；过滤 PR 载荷及 `edited`、`labeled` 等其余动作以控制噪音）。
+- **生效前提**：上述入口放行与依赖重评能力自包含 PR `#70`（`#59`）的 Worker 版本起生效；线上版本早于该提交时，`issues` 与 `issue_dependencies` 事件虽已被 App 订阅，仍在 Worker 入口被硬过滤（零入队、零 D1 写入）。部署该版本前须先创建 `sweep_cursors` 表，命令、回读与首轮续跑验证见第 6 节。
 - **重评范围与门禁保持**：收到上述事件后，仅对关联的开放**非草稿** PR 调用 `processPullRequest` 重评，完整保留草稿忽略、`headSha` 提交绑定、`yantai/auto-review` 与其他客观门禁、单调撤销校验及 D1 熔断开关。`issues:closed` / `issues:reopened` 会经 `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocking` 有界反查本仓及跨仓被阻塞 Issue；跨第三仓直接以 `Refs YantaiApp/<other>#<N>` 引用该 Issue 的 PR 由 `*/15 * * * *` 巡检兜底。
 - **有界预算与巡检续跑兜底**：为严守 Cloudflare Workers Free Tier 单次调用 50 次 subrequest 上限，入口层对依赖变化事件与 `*/15 * * * *` 定时巡检实施 `46` 次 `fetch` 硬熔断（`SubrequestBudgetExceededError`，留 4 次余量），且 `*/15 * * * *` 周期内投递补偿与 PR 补扫共享同一预算。单次依赖变化事件限制 `blocking` 单页 100 条、目标仓库最多 5 个、每仓开放 PR 单页 100 条、单次事件最多重评 2 个 PR 及开跑前预留 30 次预算；发起不可逆 Squash 合并前额外执行末段预算准入预留（`MERGE_FINALIZE_RESERVE = 8`），不足则绝不发起合并并保留开放态等待下轮完成，若合并后收尾仍意外触及硬熔断则输出高可见脱敏告警 `merge_finalize_budget_interrupted` 供人工核验关单与里程碑。命中上限、硬熔断或目标仓租约忙时返回 `dependency:partial` / `dependency:deferred`（绝不误报完成），输出脱敏日志（`dependency_reeval_incomplete ... fallback=cron:*/15`）并交由 `*/15 * * * *` `runPrSweepCron` 巡检兜底。`runPrSweepCron` 通过 D1 增量表 `sweep_cursors`（`cursor_key = 'pr_sweep'`）记录仓库页、仓库名、PR 页（按 `sort=created&direction=asc` 稳定翻页）与最后完成 PR 号，实现跨页/页内确定性续跑；若已记录仓库被删除或页偏移则安全复位继续推进；若单轮已处理 `>= 1` 个 PR 后触及预算则停在未完成 PR 之前等待下轮重跑；仅在真正拥有干净独立预算（前置投递补偿未消耗子请求且本轮前置探测未超 6 次）时，单轮 `processed === 0` 仍于单个超大 PR 触及硬上限才会记录高可见告警（`pr_sweep_single_pr_skipped_budget ... action=manual-followup-required`）并跳过该 PR 防止永久阻塞后续队列，若前置补偿占用了部分预算则绝不跳过该 PR，而是将游标停在其前留待下轮干净预算重试。上线部署前须先对目标 D1 执行幂等迁移 `services/schema.sql` 以创建 `sweep_cursors` 表（纯增量，不改动既有表或约束，兼容旧版 Worker）。
 - **与 `/yantai sync` 的分工**：`issue_dependencies` 与 `issues` 事件走既有完整 `processPullRequest` 评估路径；除更新 `yantai/governance` 检查状态与 `awaiting-approval` 标签外，若该 PR 所有门禁满足、已存在绑定当前提交与摘要的有效未撤销人工授权且 `auto_merge_enabled=1`，也会按既有受控流程执行 Squash 合并与显式关单。此类事件严禁修改仓库设置、受管文件、规则集或扩展标签；受控扩展标签（`.github/gov-ext/labels.json`、`.github/gov-ext/issue-types.json`）、安全/Actions 策略、规则集修复及 `M0.x` 补丁同步继续仅由活跃组织管理员触发 `/yantai sync` 处理。
@@ -175,15 +176,38 @@ gh pr comment <pr号> -R YantaiApp/<repo> --body "/yantai revoke"
     LIMIT 50;
     ```
 
-  - **D1 迁移验证与回滚检查**：
-    1. **部署前迁移（零停机幂等）**：先向目标 D1 执行 `services/schema.sql`（`npx wrangler d1 execute yantai-governance -c services/wrangler.toml --remote --file services/schema.sql --yes`），仅新增 `delivery_outbox` 表（含 `fence_token`、`alerted_at`）及三个复合索引，不修改 `deliveries` 既有结构与约束。
+  - **D1 迁移验证与回滚检查**：下列第 1 至 4 步记录投递补偿版本（PR `#66`，`#53`）的迁移、核验与回滚口径，其中第 3 步的版本与探活记录方式适用于每次部署；该版本的远程迁移与生产部署结果见 [Issue #53 进展回填](https://github.com/YantaiApp/gov/issues/53#issuecomment-8099165734)。部署包含 PR `#70` 及之后提交的 Worker 版本时，还须先完成下方「当前版本的部署前置与验收」。
+    1. **部署前迁移（零停机幂等）**：该版本上线前先向目标 D1 执行 `services/schema.sql`（`npx wrangler d1 execute yantai-governance -c services/wrangler.toml --remote --file services/schema.sql --yes`），仅新增 `delivery_outbox` 表（含 `fence_token`、`alerted_at`）及三个复合索引，不修改 `deliveries` 既有结构与约束。
     2. **迁移核验**：查询 `sqlite_master` 确认 `delivery_outbox`、`idx_delivery_outbox_state_retry`、`idx_delivery_outbox_state_updated`、`idx_delivery_outbox_manual_alert` 存在，并核对既有 `deliveries` 行数未减少。
-    3. **部署与探活**：部署新版 Worker 后核验 `GET /gov/governance/health` 返回 HTTP `200`，观察首个 `*/15 * * * *` 周期日志包含「投递补偿完成」。
+    3. **部署与探活**：部署 Worker 后分别记录 `npx wrangler deployments list -c services/wrangler.toml` 输出的最新 Version ID 与 `GET /gov/governance/health` 的返回结果，后者返回 HTTP `200` 只说明 Worker 可响应请求，不能证明线上代码版本；再观察首个 `*/15 * * * *` 周期日志包含「投递补偿完成」。
     4. **受控回滚检查（DDL 兼容不等于热回滚语义兼容）**：旧版 Worker 不读取 `delivery_outbox` 中的 `done`/`manual_required` 去重态，也不会同步更新 `delivery_outbox`；因此**严禁**在队列仍有在途消息时直接热回滚旧版 Worker。受控回滚步骤：
        - 先关闭 D1 自动化熔断开关（`auto_merge_enabled=0`、`onboarding_enabled=0`、`cron_enabled=0`）并暂停或排空入口与消费者写入；
        - 核验主队列 `yantai-governance-events` 在途消息归零，结合上方只读 SQL 核对死信队列 `yantai-governance-dlq`、`deliveries` 与 `delivery_outbox` 状态一致，确认不存在重复在途或已标为 `manual_required` 的消息仍滞留队列；
        - 仅在队列排空且双账本核对完成（或改为发布保留 `done`/`manual_required` 去重语义的兼容回退版）后再执行回滚；**严禁**执行 `DROP TABLE delivery_outbox`；
        - 再次向前恢复至新版时，入口、消费端与定时巡检均以 `deliveries.status = 'done'` 优先判重，并自动将滞留的 `delivery_outbox` 收敛为 `done`、清空 `payload_json` 并对齐终态时间，按 30 天保留策略正常回收；回滚期间由旧版完成的投递绝不会重跑，未执行的 `queued` 记录仍可经同 ID 验签重投补齐。
+  - **当前版本的部署前置与验收**（部署的 Worker 源码包含 PR `#70` 的合并提交 `c4fdf1a` 时适用）：
+    1. **先迁移再部署**：相对投递补偿版本，`services/schema.sql` 只新增 `sweep_cursors` 表（6 列：`cursor_key`、`repo_page`、`repo_name`、`pr_page`、`last_pr_number`、`updated_at`），未改动既有表、索引或约束；投递补偿版本不读写该表，迁移可提前于部署执行。部署前先运行：
+
+       ```sh
+       npx wrangler d1 execute yantai-governance -c services/wrangler.toml --remote --file services/schema.sql --yes
+       ```
+
+       未建表就部署时，`*/15 * * * *` 巡检在 PR 补扫读取游标表时即失败：投递补偿仍会先完成并输出「投递补偿完成」，随后是「定时巡检失败」而非「PR 定时巡检完成」，开放 PR 补扫（含依赖重评的巡检兜底）每轮都不执行。
+    2. **表与列回读（只读）**：
+
+       ```sh
+       npx wrangler d1 execute yantai-governance -c services/wrangler.toml --remote --command "SELECT name, type FROM sqlite_master WHERE name IN ('sweep_cursors', 'repository_onboarding', 'delivery_outbox', 'idx_delivery_outbox_state_retry', 'idx_delivery_outbox_state_updated', 'idx_delivery_outbox_manual_alert') ORDER BY type, name" --yes
+       npx wrangler d1 execute yantai-governance -c services/wrangler.toml --remote --command "PRAGMA table_info(sweep_cursors)" --yes
+       ```
+
+       应查到 3 张表与 3 个索引，`PRAGMA table_info(sweep_cursors)` 返回上述 6 列。重跑 `services/schema.sql` 只会补建缺失的表和索引，`CREATE TABLE IF NOT EXISTS` 不会给已存在的表补列，所以列也要回读，不能只看表名。
+    3. **部署与首轮续跑验证**：部署后按上方「D1 迁移验证与回滚检查」第 3 步分别记录 Version ID 与探活结果，再等待一个 `*/15 * * * *` 周期，确认日志出现「PR 定时巡检完成」，并回读游标：
+
+       ```sh
+       npx wrangler d1 execute yantai-governance -c services/wrangler.toml --remote --command "SELECT cursor_key, repo_page, repo_name, pr_page, last_pr_number, updated_at FROM sweep_cursors" --yes
+       ```
+
+       `cursor_key = 'pr_sweep'` 的行应已写入或更新，且 `updated_at` 晚于部署时间；本步只证明巡检能够读写游标表，不代表 `#59` 的线上验收已完成。
 - **首次 M0 接入中断**：部署支持续跑的 Worker 前先向目标 D1 应用 `services/schema.sql`，确认新增 `repository_onboarding` 表可用。按仓库数字 ID 核对接入记录和对应投递。第一轮合并后若账本显示 `onboarding:finalizing`，队列会继续下一轮回读文件树、仓库设置、规则集、接入单和里程碑。最后以 `onboarding:onboarded` 与已关闭的 M0 接入记录作验收。
 - **仓库租约冲突可重试（M0、`/yantai sync`、PR、评论指令与 `check_run` 按钮）**：任一队列编排分支返回租约忙结果（`onboarding:lease-busy`、`sync:lease-busy`、`pr:lease-busy`、`comment:{approve,approve-close,revoke}:lease-busy`、`check-run:lease-busy`）时，消费者均不会将其记为 `done`/`failed` 或提前 `ack`，而是输出脱敏结构化 `info` 日志（`delivery_lease_busy`），调用 `requeueDeliveryProcessing` 将 `deliveries.status` 置回 `queued`、`delivery_outbox.state` 置回 `enqueued`（保留 `payload_json`、`next_retry_at = now + 300s + 900s`），并调用 `message.retry({ delaySeconds: 300 })` 等待仓库租约释放或到期接管。各编排路径在关键外部写入阶段前均会调用 `verifyRepoLease` 实时核验当前任务是否仍持有未过期租约；若旧任务暂停期间租约已到期或被新任务接管，旧任务会立即停止后续写入并返回 `lease-busy`（触发重试，且 `finally` 条件删除不会误释放新持有者的租约）。撤销评论（`/yantai revoke`）在竞争期间仍优先以 fail-closed 单调写入 `revocations` 永久账本；普通 `skipped`、成功及 `onboarding:manual-required` 保持直接 `done`/`ack`，未预期异常仍走 `failed` 重试与 30 分钟 `consumer_failed_exhausted` 升级；定时 `runPrSweepCron` 遇租约忙仍静默跳过。各编排路径在内部持有者标识后追加单次 UUID，确保同 `deliveryId` 并发重入不互抢或误释放租约；`requeueDeliveryProcessing` 若检测到认领令牌已失步，则记录 `delivery_requeue_fenced_out` 并交由胜出者推进。若队列消费多次耗尽进入死信队列，`*/15 * * * *` 补偿在延迟窗口到期后自动补发（最多 5 次尝试）；若仍因持续租约冲突耗尽，则升级为 `manual_required`（原因 `enqueue_retries_exhausted`，详情 `lease_busy_exhausted`），清空 `payload_json`、输出 `delivery_manual_required` 日志并幂等维护 `[投递异常] YantaiApp/<repo>` 告警单。排除卡住的租约后，可在 GitHub App 投递页按同 ID 触发验签重投恢复至 `done`。对于 M0 合并后回读阶段，若发现安全设置或 Actions 策略漂移，请记录具体配置项并核对组织继承策略，确认恢复方案后再继续验收。
 - **存量 M0 中断或身份不匹配**：`onboarding:manual-required` 表示需要人工核验。先对照原始 `repository.created` 投递中的仓库 ID、当前仓库 ID、`main` 的实际提交、Writer 生成的初始化 PR、M0 接入单、里程碑及两套规则集。把脱敏证据记录到治理 Issue，交独立复核后确定恢复步骤。没有可信接入记录的历史半成品由管理员按复核结论逐仓处理。仓名、README 和里程碑标题不足以证明初始接入归属。恢复时会核对治理 App 归属、明确的接入蓝图及已记录的编号。缺少可信证据时，禁止补造账本、重置分支或强制合并。
