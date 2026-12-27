@@ -15,6 +15,7 @@
 | `Yantai Merger`（`yantai-merger`） | `6390679` | `197310196` | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
 
 - **非阻塞辅助审查 App**：`chatgpt-codex-connector`（App ID `1144995`，已全仓安装，仅作非阻塞参考，不纳入必需检查门禁）。
+- **已确认保留的第三方 App**：`meta-muse-ai`（App ID `5063603`，Installation ID `197651221`，已全仓安装；权限：`contents:write`、`issues:write`、`metadata:read`、`pull_requests:write`，Webhook 订阅：`events: []`；**已由组织所有者明确确认保留**，不纳入必需检查门禁）。
 - **Cloudflare 运行底座**（账号 `YS`）：
   - Worker：`yantai-governance`（`workers_dev = false`，`compatibility_flags = ["fetch_redirect_error"]`），Dashboard 托管路由 `https://cfworker-yantaiapp.ipzz.net/gov/governance/*`（Webhook 入口 `/github`，审查提交入口 `/review-submit`）。
   - Cron 触发器：`*/15 * * * *`（投递补偿升级与开放 PR 补扫）、`0 */6 * * *`（配置漂移巡检与 30 天终态 `deliveries`/`delivery_outbox` 滚动清理）。
@@ -136,6 +137,9 @@ gh pr comment <pr号> -R YantaiApp/<repo> --body "/yantai revoke"
 - **重评范围与门禁保持**：收到上述事件后，仅对关联的开放**非草稿** PR 调用 `processPullRequest` 重评，完整保留草稿忽略、`headSha` 提交绑定、`yantai/auto-review` 与其他客观门禁、单调撤销校验及 D1 熔断开关。`issues:closed` / `issues:reopened` 会经 `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocking` 有界反查本仓及跨仓被阻塞 Issue；跨第三仓直接以 `Refs YantaiApp/<other>#<N>` 引用该 Issue 的 PR 由 `*/15 * * * *` 巡检兜底。
 - **有界预算与巡检续跑兜底**：为严守 Cloudflare Workers Free Tier 单次调用 50 次 subrequest 上限，入口层对依赖变化事件与 `*/15 * * * *` 定时巡检实施 `46` 次 `fetch` 硬熔断（`SubrequestBudgetExceededError`，留 4 次余量），且 `*/15 * * * *` 周期内投递补偿与 PR 补扫共享同一预算。单次依赖变化事件限制 `blocking` 单页 100 条、目标仓库最多 5 个、每仓开放 PR 单页 100 条、单次事件最多重评 2 个 PR 及开跑前预留 30 次预算；发起不可逆 Squash 合并前额外执行末段预算准入预留（`MERGE_FINALIZE_RESERVE = 8`），不足则绝不发起合并并保留开放态等待下轮完成，若合并后收尾仍意外触及硬熔断则输出高可见脱敏告警 `merge_finalize_budget_interrupted` 供人工核验关单与里程碑。命中上限、硬熔断或目标仓租约忙时返回 `dependency:partial` / `dependency:deferred`（绝不误报完成），输出脱敏日志（`dependency_reeval_incomplete ... fallback=cron:*/15`）并交由 `*/15 * * * *` `runPrSweepCron` 巡检兜底。`runPrSweepCron` 通过 D1 增量表 `sweep_cursors`（`cursor_key = 'pr_sweep'`）记录仓库页、仓库名、PR 页（按 `sort=created&direction=asc` 稳定翻页）与最后完成 PR 号，实现跨页/页内确定性续跑；若已记录仓库被删除或页偏移则安全复位继续推进；若单轮已处理 `>= 1` 个 PR 后触及预算则停在未完成 PR 之前等待下轮重跑；仅在真正拥有干净独立预算（前置投递补偿未消耗子请求且本轮前置探测未超 6 次）时，单轮 `processed === 0` 仍于单个超大 PR 触及硬上限才会记录高可见告警（`pr_sweep_single_pr_skipped_budget ... action=manual-followup-required`）并跳过该 PR 防止永久阻塞后续队列，若前置补偿占用了部分预算则绝不跳过该 PR，而是将游标停在其前留待下轮干净预算重试。上线部署前须先对目标 D1 执行幂等迁移 `services/schema.sql` 以创建 `sweep_cursors` 表（纯增量，不改动既有表或约束，兼容旧版 Worker）。
 - **与 `/yantai sync` 的分工**：`issue_dependencies` 与 `issues` 事件走既有完整 `processPullRequest` 评估路径；除更新 `yantai/governance` 检查状态与 `awaiting-approval` 标签外，若该 PR 所有门禁满足、已存在绑定当前提交与摘要的有效未撤销人工授权且 `auto_merge_enabled=1`，也会按既有受控流程执行 Squash 合并与显式关单。此类事件严禁修改仓库设置、受管文件、规则集或扩展标签；受控扩展标签（`.github/gov-ext/labels.json`、`.github/gov-ext/issue-types.json`）、安全/Actions 策略、规则集修复及 `M0.x` 补丁同步继续仅由活跃组织管理员触发 `/yantai sync` 处理。
+- **特殊治理仓（`gov` 与 `.github`）`/yantai sync` 边界与标准标签运维口径**：
+  - `gov` 与 `.github` 两个特殊治理仓均不由 `yantai-writer[bot]` 自动覆盖同步受管治理文件；两仓执行 `/yantai sync` 仅恢复仓库设置、13 个组织标准标签与治理 Rulesets，不读取或覆盖治理文件、不建补丁 PR，也不读取消费仓扩展标签文件。`AGENTS.md` 第 2 节（特别是 `YantaiApp/.github`）中的「受控同步更新」在治理特殊仓下指通过各自仓的正式 PR、独立审查与管理员审批合入（而非自动覆盖同步），普通消费仓仍维持受管文件保护与 `M0.x` 补丁同步不变。
+  - 标签同步 `reconcileLabels` 不包含删除操作，严守**零自动删除业务与第三方标签**原则（严格保留 `YantaiApp/gov` 仓的 `javascript`）；遇缺少 `[Yantai] ` / `[Ext] ` 前缀的同名手工标签冲突时返回 `manual-required` 交人工核实。`YantaiApp/gov#58` Part A 已完成双仓标准标签对齐（详见 [gov#58 对齐评论](https://github.com/YantaiApp/gov/issues/58#issuecomment-8113290298)）：`YantaiApp/.github` 删除 6 个零引用旧/非标标签并补齐至 `13/13`，`YantaiApp/gov` 更新 4 个协作默认标签中文描述并保留 `javascript`。GitHub 组织默认标签的网页端设置无只读 REST 端点，需由管理员在组织网页设置页或通过创建隔离新仓核实默认继承行为。
 
 ## 6. 故障排查与漂移恢复
 
