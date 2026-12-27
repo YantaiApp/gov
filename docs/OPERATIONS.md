@@ -1,6 +1,6 @@
 # 接入、部署、热切换与故障恢复手册
 
-> 当前状态：本文为 **M3 演练收官与生产运维操作手册**。四个私有 GitHub App、Cloudflare Worker/D1/Queues、Ed25519 本地审查门禁、双治理仓 `Yantai governance required checks` 规则集，以及临时仓 `YantaiApp/yantai-test` 的端到端接入、`M0.1` 补丁同步和配置漂移恢复演练（含删仓 HTTP `404` 核验）均已完成部署与实测验证。
+> 当前状态：本文为 **M3 演练收官与生产运维操作手册**。四个私有 GitHub App、Cloudflare Worker/D1/Queues、Ed25519 本地审查门禁、双治理仓 `Yantai governance required checks` 规则集，以及临时仓 `YantaiApp/yantai-test` 的端到端接入、`M0.1` 补丁同步和配置漂移恢复演练（含删仓 HTTP `404` 核验）均已完成部署与实测验证。其后 `M3.1 治理入口升级、消费仓规范与安全硬约束补齐` 里程碑已关闭，3 个 Issue `#42`、`#43`、`#45` 全部完成。
 
 ## 1. 整体架构概览
 
@@ -39,7 +39,7 @@
 
 ### 2.1 M3 补丁同步与配置漂移演练终态（已完成）
 
-- **代码收敛与生产复位**：`PR #38`（`Issue #36`，合并提交 `53250a2d9400cc52807d801d32cee9f27caacb40af4f6cb462db39196811ac93`，`npm run typecheck` 与 `npm test` `75/75` 全通过）补齐 `/yantai sync` 对仓库设置、标签与治理 Rulesets 的恢复能力、`50` 次 subrequest 预算守卫与可选 `DRIFT_AUDIT_CRON`。演练收官后已从干净的 `services/wrangler.toml` 重新部署生产 Worker（当前 Version ID `4606da70-7d15-4e03-bc96-4db86b1f8d66`，Cron 恢复为 `*/15 * * * *` 与 `0 */6 * * *`，`GET /gov/governance/health` 返回 HTTP `200` / `{"ok":true,"org":"YantaiApp"}`），并已删除临时 `staging/` 目录。
+- **代码收敛与生产复位**：`PR #38`（`Issue #36`，合并提交 `53250a2d9400cc52807d801d32cee9f27caacb40af4f6cb462db39196811ac93`，`npm run typecheck` 与 `npm test` `75/75` 全通过）补齐 `/yantai sync` 对仓库设置、标签与治理 Rulesets 的恢复能力、`50` 次 subrequest 预算守卫与可选 `DRIFT_AUDIT_CRON`。演练收官后已从干净的 `services/wrangler.toml` 重新部署生产 Worker（M3 演练收官时的部署 Version ID `4606da70-7d15-4e03-bc96-4db86b1f8d66`，Cron 恢复为 `*/15 * * * *` 与 `0 */6 * * *`，`GET /gov/governance/health` 返回 HTTP `200` / `{"ok":true,"org":"YantaiApp"}`），并已删除临时 `staging/` 目录。该 Version ID 仅为 M3 演练收官时的历史验收快照，不代表现网当前部署版本；现网当前部署版本以 `npx wrangler deployments list -c services/wrangler.toml` 的实际输出与 `GET /gov/governance/health` 探活结果为准。
 - **`M0.1` 补丁同步实测**：先在旧版生产 Worker（`db916c4f-444e-46b9-ad5e-4b0ed7d80656`）下重建公开 SHA-256 临时仓 `YantaiApp/yantai-test`（ID `1511690891`，以与 M2 演练仓区分）并完成全自动 `M0` 接入；部署新版 Worker（`2d82463b-1dbb-4b62-b81e-5cc9b5307dd0`）后，管理员在 `yantai-test#3` 评论 `/yantai sync`（ID `8073563508`）生成 `M0.1` Milestone `#2`、补丁 Issue `#4` 与 PR `#5`（`chore/gov-sync-m0-1`）且未跳过人工确认自动合并；经 Ed25519 本地独立审查（`review-submit:a7280f51715febfc0c88d51085ffa3f4`，`yantai/auto-review` 检查 `160237310603` `success`）及管理员授权 `/yantai approve-close ce67a251233c`（ID `8073771128`，delivery `514b197c-0093-11f2-842d-cd068c45ebd7`）完成 Squash 合并（`bf031195b6947e80ac62aa569bd318e61bfbe7f2c90a6b474d6c5fa7e377b4b6`，`yantai/governance` 检查 `160240632603` `success`），`yantai-admin[bot]` 自动关闭 Issue `#4` 与 Milestone `#2`；二次 `/yantai sync`（ID `8073783018`，delivery `6796f502-0093-11f2-813f-2411275e4f52`）返回 `sync:up-to-date`，幂等无新增 PR。
 - **配置漂移巡检告警与恢复实测**：人为删除 `yantai-test` 上的 `Yantai governance required checks`（保留 `Yantai main baseline` ID `30512259`），并以非提交临时配置 `DRIFT_AUDIT_CRON = "*/5 * * * *"` 部署演练版 Worker（`f0ff4718-aa10-44f4-a21d-ea12c62e8827`）；首轮巡检在 `YantaiApp/gov` 创建单一告警单 `#39`（`status: missing` / `gov-checks-ruleset-missing`），连续运行超 10 小时严守幂等无重复建单；随后在 `yantai-test#3` 评论 `/yantai sync`（ID `8085561210`，delivery `48b3daec-00ed-11f2-9457-9e1a9ce262c5`）恢复 `Yantai governance required checks`（ID `30542315`，`enforcement: active`、`bypass_actors: []`、绑定 `6390628`/`6390669`）并复检合规，人工关闭告警单 `#39`。
 - **清理与正式仓接入边界**：演练完成后已执行 `DELETE /repos/YantaiApp/yantai-test` 并双重核验返回 HTTP `404`，完整脱敏时间线见 [Issue #37 归档评论](https://github.com/YantaiApp/gov/issues/37#issuecomment-8085585585)。经所有者确认，正式业务消费仓随实际业务项目启动按 `M0` 全自动流程接入，不阻塞 `M3` 里程碑收官。
@@ -69,11 +69,16 @@ npm run review:submit -- --repo <仓库名> --pr <PR编号> --review <审查JSON
    git config --global user.signingkey ~/.ssh/<本设备签名公钥>.pub
    ```
 
-3. 克隆仓库后，一次性启用本地受管钩子（消费仓路径为 `.github/gov/hooks`，治理仓 `gov.git` 本地路径为 `packages/hooks/scripts`；尚未完成同步的旧仓请先执行同步）：
+3. 克隆仓库后，一次性启用本地受管钩子（消费仓路径为 `.github/gov/hooks`，治理仓 `gov.git` 本地路径为 `packages/hooks/scripts`；尚未完成同步的旧仓请先执行同步）。推荐使用 `doctor.ts --init`，它幂等且仅写入当前仓库本地配置，不修改全局 Git 配置，写入后还会回读实际生效路径并在校验不通过时拒绝静默覆盖：
 
    ```sh
-   git config core.hooksPath .github/gov/hooks
+   # 治理仓 gov.git
+   node packages/hooks/scripts/doctor.ts --init
+   # 消费仓
+   node .github/gov/hooks/doctor.ts --init
    ```
+
+   等价的裸命令 `git config core.hooksPath .github/gov/hooks`（治理仓为 `git config core.hooksPath packages/hooks/scripts`）可作为备选，但不具备上述回读与安全校验。
 
 4. 每次动手前先执行 `git fetch --prune origin`，干净的 `main` 执行 `git pull --ff-only origin main` 后再切短期分支。
 
@@ -171,7 +176,7 @@ gh pr comment <pr号> -R YantaiApp/<repo> --body "/yantai revoke"
     ```
 
   - **D1 迁移验证与回滚检查**：
-    1. **部署前迁移（零停机幂等）**：先向目标 D1 执行 `services/schema.sql`（`npx wrangler d1 execute yantai-governance --remote --file services/schema.sql --yes`），仅新增 `delivery_outbox` 表（含 `fence_token`、`alerted_at`）及三个复合索引，不修改 `deliveries` 既有结构与约束。
+    1. **部署前迁移（零停机幂等）**：先向目标 D1 执行 `services/schema.sql`（`npx wrangler d1 execute yantai-governance -c services/wrangler.toml --remote --file services/schema.sql --yes`），仅新增 `delivery_outbox` 表（含 `fence_token`、`alerted_at`）及三个复合索引，不修改 `deliveries` 既有结构与约束。
     2. **迁移核验**：查询 `sqlite_master` 确认 `delivery_outbox`、`idx_delivery_outbox_state_retry`、`idx_delivery_outbox_state_updated`、`idx_delivery_outbox_manual_alert` 存在，并核对既有 `deliveries` 行数未减少。
     3. **部署与探活**：部署新版 Worker 后核验 `GET /gov/governance/health` 返回 HTTP `200`，观察首个 `*/15 * * * *` 周期日志包含「投递补偿完成」。
     4. **受控回滚检查（DDL 兼容不等于热回滚语义兼容）**：旧版 Worker 不读取 `delivery_outbox` 中的 `done`/`manual_required` 去重态，也不会同步更新 `delivery_outbox`；因此**严禁**在队列仍有在途消息时直接热回滚旧版 Worker。受控回滚步骤：

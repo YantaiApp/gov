@@ -1,6 +1,6 @@
 # YantaiApp 组织与仓库治理需求规格说明书（v1.0）
 
-> 状态说明：本文为 `YantaiApp` 治理需求规格说明书。M0 规范底座、M1 核心代码与离线反向测试、M2 云端四 App 部署与 `yantai-test` 端到端实测、M3 补丁同步与配置漂移恢复演练均已落地验证；线上真实资源 ID 与实测终态以 [OPERATIONS.md](OPERATIONS.md) 为准。
+> 状态说明：本文为 `YantaiApp` 治理需求规格说明书。M0 规范底座、M1 核心代码与离线反向测试、M2 云端四 App 部署与 `yantai-test` 端到端实测、M3 补丁同步与配置漂移恢复演练、M3.1 治理入口升级（`M3.1 治理入口升级、消费仓规范与安全硬约束补齐` 里程碑已关闭，`#42`、`#43`、`#45` 3/3 全部完成）均已落地验证；线上真实资源 ID 与实测终态以 [OPERATIONS.md](OPERATIONS.md) 为准。
 
 ## 1. 建设目标与命名约定
 
@@ -47,7 +47,7 @@
 
 | App 标识 | 职责范围 | 最小权限 | Webhook 订阅 |
 | --- | --- | --- | --- |
-| `Yantai Admin`（`yantai-admin`） | 对齐仓库设置与安全开关，管理 Rulesets、Issue、里程碑和标签，接收事件并产出必需检查 `yantai/governance` | 写：`administration`、`checks`、`issues`、`pull_requests`（仅标签与状态维护）；读：`contents`、`members`、`metadata` | 开启：`repository`、`pull_request`、`issue_comment`、`check_run`（入口按事件与动作白名单硬过滤，仅放行必需事件/动作，其余零入队零写入；不订阅 `issues`、`issue_dependencies`、`check_suite`） |
+| `Yantai Admin`（`yantai-admin`） | 对齐仓库设置与安全开关，管理 Rulesets、Issue、里程碑和标签，接收事件并产出必需检查 `yantai/governance` | 写：`administration`、`checks`、`issues`、`pull_requests`（仅标签与状态维护）；读：`contents`、`members`、`metadata` | 开启：`repository`、`pull_request`、`issue_comment`、`check_run`、`issues`、`issue_dependencies`（`issues` 与 `issue_dependencies` 已随 `#59` / PR `#70` 正式启用；入口按事件与动作白名单硬过滤，仅放行必需事件/动作，其余零入队零写入；不订阅 `check_suite`） |
 | `Yantai Writer`（`yantai-writer`） | 为空仓创建签名根提交，推送受管同步分支，创建或更新受管接入与补丁 PR | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
 | `Yantai Reviewer`（`yantai-reviewer`） | 校验本地独立审查的 Ed25519 签名提交，发表结构化中文 Review，产出必需检查 `yantai/auto-review` | 写：`checks`、`pull_requests`（仅评论与 Review）；读：`contents`、`issues`、`metadata` | 关闭 |
 | `Yantai Merger`（`yantai-merger`） | 仅在全部前置检查与人工确认通过且熔断开关允许后，执行绑定 head SHA 的 Squash 合并并删除源分支 | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
@@ -57,7 +57,7 @@
 ### 2.3 Cloudflare 云端基础设施配置
 
 - **Worker 路由与安全响应头**：本组织路由为 `https://cfworker-yantaiapp.ipzz.net/gov/governance/*`（遵循 `https://cfworker-{org}.ipzz.net/gov/governance/*` 规范，`ROUTE_PREFIX = "/gov/governance"`，Webhook 入口 `/github`，关闭 `workers_dev`，启用 `fetch_redirect_error` 兼容标志）；全部响应固定携带 `X-Content-Type-Options: nosniff`、`Cache-Control: no-store`、`X-Frame-Options: DENY` 与 `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`，拒绝裸 `/github`、非法前缀和路径穿越。
-- **D1 数据库核心表**：包含 `deliveries`（投递 ID 去重与 30 天终态滚动清理）、`repository_leases`（按仓库名串行协调租约，默认 5 分钟 / 300 秒过期）、`revocations`（按 `(repository_id, pr)` 永久记录最新撤销 ISO-8601 时间戳）、`automation_controls` 与 `automation_control_audit`（受控自动合并熔断开关与同批事务审计记录）。
+- **D1 数据库核心表**：包含 `deliveries`（投递 ID 去重与 30 天终态滚动清理）、`delivery_outbox`（入队补偿与消费防重状态机、租约与退避元数据）、`repository_leases`（按仓库名串行协调租约，默认 5 分钟 / 300 秒过期）、`repository_onboarding`（`M0` 接入续跑进度与完成标记）、`sweep_cursors`（`*/15 * * * *` 开放 PR 巡检的跨页续跑游标）、`revocations`（按 `(repository_id, pr)` 永久记录最新撤销 ISO-8601 时间戳）、`automation_controls` 与 `automation_control_audit`（受控自动合并熔断开关与同批事务审计记录）。
 - **Queues 队列**：主队列（批大小 1、并发 1、最多重试 5 次）配合死信队列；队列消息使用独立 `QUEUE_SECRET` 签名，仅携带最小路由与指令解析字段，严禁写入任何凭据或私钥。
 - **Cron 定时巡检**：每 15 分钟分页补扫全组织公开仓的开放 PR；每 6 小时核对全组织公开仓配置，发现非受管漂移时幂等维护漂移告警 Issue。
 - **本地独立审查与 Ed25519 验签端点**：Worker 已彻底移除远程 LLM API 调用与相关密钥，仅配置 `REVIEW_VERIFIER_PUBLIC_KEY`（Ed25519 SPKI 公钥）。本地独立只读审查完成（可参考 `chatgpt-codex-connector` 的非阻塞评论）后，通过 `scripts/submit-review.ts` 使用本机 `0600` 私钥签发明确二值结论（`approve` 且零 `blocker` 为通过，`request_changes` 为不通过）并 POST 至 `/gov/governance/review-submit`；Worker 完成流式体积校验、验签、短 TTL 与 nonce 防重放、最新 `headSha` 与撤销时序校验后，由服务端重算摘要并发布 `yantai/auto-review`（`success` 或 `failure`）与中文 PR Review。
