@@ -1,6 +1,6 @@
 # YantaiApp 治理规范
 
-本文规定 `YantaiApp` 组织的权威治理规则，文件分类与同步策略见 [FILE-SKELETON.md](FILE-SKELETON.md)，AI 协作制度见 [AI.md](AI.md)，设计取舍见 [DECISIONS.md](DECISIONS.md)，部署与运维操作见 [OPERATIONS.md](OPERATIONS.md)。当前已完成 M1 实现、M2 云端实测、M3 补丁同步及配置漂移恢复演练与 M3.1 治理入口升级（`M3.1 治理入口升级、消费仓规范与安全硬约束补齐` 里程碑已关闭，`#42`、`#43`、`#45` 3/3 全部完成），文中自动化服务与双治理仓必需检查均已正式生效。
+本文规定 `YantaiApp` 组织的权威治理规则，文件分类与同步策略见 [FILE-SKELETON.md](FILE-SKELETON.md)，AI 协作制度见 [AI.md](AI.md)，设计取舍见 [DECISIONS.md](DECISIONS.md)，部署与运维操作见 [OPERATIONS.md](OPERATIONS.md)。当前已完成 M1 实现、M2 云端实测、M3 补丁同步及配置漂移恢复演练与 M3.1 治理入口升级（`M3.1 治理入口升级、消费仓规范与安全硬约束补齐` 里程碑已关闭，`#42`、`#43`、`#45` 3/3 全部完成），治理自动化服务与双治理仓 `Yantai governance required checks` 规则集均已上线运行。文中依赖云端治理服务的规则与门禁以现网实际部署版本为准，已合入 `main` 但尚未部署的改动自部署后才生效；现网部署版本的查验方式见 [OPERATIONS.md](OPERATIONS.md) 第 2.1 节，部署前的迁移与部署后的验收见第 6 节。
 
 ## 仓库边界与命名
 

@@ -9,7 +9,7 @@
 
 | App 名称（Slug） | App ID | Installation ID | 最小权限 | Webhook 订阅 |
 | --- | --- | --- | --- | --- |
-| `Yantai Admin`（`yantai-admin`） | `6390628` | `197308740` | 写：`administration`、`checks`、`issues`、`pull_requests`；读：`contents`、`members`、`metadata` | `check_run`、`issues`、`issue_comment`、`issue_dependencies`、`pull_request`、`repository`（现网已全部订阅，与 Worker 入口精确动作白名单一致） |
+| `Yantai Admin`（`yantai-admin`） | `6390628` | `197308740` | 写：`administration`、`checks`、`issues`、`pull_requests`；读：`contents`、`members`、`metadata` | `check_run`、`issues`、`issue_comment`、`issue_dependencies`、`pull_request`、`repository`（现网已全部订阅；`issues` 与 `issue_dependencies` 的入口处理随包含 PR `#70` 的 Worker 版本部署后生效，见第 5.1 节） |
 | `Yantai Writer`（`yantai-writer`） | `6390664` | `197309576` | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
 | `Yantai Reviewer`（`yantai-reviewer`） | `6390669` | `197309869` | 写：`checks`、`pull_requests`；读：`contents`、`issues`、`metadata` | 关闭 |
 | `Yantai Merger`（`yantai-merger`） | `6390679` | `197310196` | 写：`contents`、`pull_requests`；读：`metadata` | 关闭 |
