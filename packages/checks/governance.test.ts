@@ -8,6 +8,8 @@ import {
   MANAGED_GITIGNORE_BLOCK,
   MANAGED_SETTINGS_PATH,
   MANIFEST_PATH,
+  buildM0OnboardingBlueprint,
+  buildM0PatchBlueprint,
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
   sha256Hex,
@@ -104,9 +106,11 @@ function makeFixture(overrides?: {
     number: 7,
     state: 'open',
     title: '实现核心模块',
-    body: '实现并验证核心模块输入边界。',
+    body: '实现并验证核心模块输入边界。\n\n- [ ] AC-1 核心模块边界校验通过单元与反向测试。\n',
     type: 'Feature',
     labels: ['governance'],
+    milestone: { number: 1, title: 'M1 核心能力交付', state: 'open' },
+    authorLogin: 'alice',
   };
   const issue = overrides && 'issue' in overrides ? (overrides.issue === null ? null : { ...defaultIssue, ...overrides.issue }) : defaultIssue;
   const files: PrFileEntry[] = overrides?.files ?? [{ filename: 'src/index.ts', status: 'modified' }];
@@ -792,4 +796,222 @@ test('TOCTOU 二次回读拦截并发变更', async () => {
   assert.equal(rsRes.status, 'blocked');
   assert.equal(rsRes.stage, 'toctou-drift');
   assert.equal(rsRes.violations.some((v) => v.code === 'toctou-ruleset-drift'), true);
+
+  // TOCTOU 回读发现主 Issue 里程碑被移除或关闭（未改正文/标签时仍须拦截）。
+  let issueReads = 0;
+  const milestoneRemovedIo: GovernanceIO = {
+    ...f.io,
+    getIssue: async (o, r, n) => {
+      issueReads++;
+      const current = await f.io.getIssue(o, r, n);
+      if (!current) return null;
+      return issueReads === 2 ? { ...current, milestone: null } : current;
+    },
+  };
+  const msRes = await evaluateGovernance(f.ctx, milestoneRemovedIo);
+  assert.equal(msRes.status, 'blocked');
+  assert.equal(msRes.stage, 'toctou-drift');
+  assert.equal(msRes.violations.some((v) => v.code === 'toctou-issue-missing-milestone'), true);
+
+  let closedMsReads = 0;
+  const milestoneClosedIo: GovernanceIO = {
+    ...f.io,
+    getIssue: async (o, r, n) => {
+      closedMsReads++;
+      const current = await f.io.getIssue(o, r, n);
+      if (!current) return null;
+      return closedMsReads === 2
+        ? { ...current, milestone: { number: 1, title: 'M1 核心能力交付', state: 'closed' } }
+        : current;
+    },
+  };
+  const closedMsRes = await evaluateGovernance(f.ctx, milestoneClosedIo);
+  assert.equal(closedMsRes.status, 'blocked');
+  assert.equal(closedMsRes.stage, 'toctou-drift');
+  assert.equal(closedMsRes.violations.some((v) => v.code === 'toctou-issue-closed-milestone'), true);
+});
+
+test('规划门禁（#56）：AC-<N> 不补零、开放里程碑、跨仓判定、最小豁免与蓝图单天然通过', async () => {
+  // 1. 缺 AC 阻断
+  const missingAc = makeFixture({
+    issue: { body: '仅文字说明验收标准，未提供结构化 AC 条目。' },
+  });
+  const missingAcRes = await evaluateGovernance(missingAc.ctx, missingAc.io);
+  assert.equal(missingAcRes.status, 'blocked');
+  assert.equal(missingAcRes.violations.some((v) => v.code === 'issue-missing-ac'), true);
+
+  // 2. 补零 AC-01、零编号 AC-0、畸形 AC-1a、缩进/嵌套任务列表、代码块（围栏/缩进/Tab）及 HTML 注释内伪 AC 均阻断
+  for (const body of [
+    '- [ ] AC-01 补零编号不得通过',
+    '- [ ] AC-0 零编号不得通过',
+    '- [ ] AC-1a 非法后缀不得通过',
+    '- [ ] AC-1-2 非法连字符后缀不得通过',
+    'AC-1 缺少任务列表勾选框',
+    '* [ ] AC-1 非横线列表项',
+    '  - [ ] AC-3 缩进 2 空格的任务列表不作顶层 AC',
+    '- 交付清单\n  - [ ] AC-4 嵌套子列表不作机器验收条目',
+    '- 交付清单\n  - 子分组\n    - [x] AC-5 深层嵌套不作机器验收条目',
+    '```md\n- [ ] AC-1 代码围栏中的示例不作数\n```',
+    '~~~\n- [x] AC-2 波浪围栏中的示例不作数\n~~~',
+    '    - [ ] AC-1 四空格缩进代码块不作数',
+    '\t- [ ] AC-1 Tab 缩进代码块不作数',
+    '说明段落\n\n    - [ ] AC-1 段落后缩进代码块不作数',
+    '<!-- - [ ] AC-1 单行注释内不作数 -->',
+    '<!--\n- [ ] AC-1 多行注释内不作数\n-->',
+    '<!-- 备注 -->- [ ] AC-1 注释同行拼接不得冒充行首列表',
+  ]) {
+    const badAc = makeFixture({ issue: { body } });
+    const badAcRes = await evaluateGovernance(badAc.ctx, badAc.io);
+    assert.equal(badAcRes.status, 'blocked', `应拦截非法 AC 正文：${body}`);
+    assert.equal(badAcRes.violations.some((v) => v.code === 'issue-missing-ac'), true, `应返回 issue-missing-ac：${body}`);
+  }
+
+  // 3. 无前导缩进的顶层合法 - [ ] AC-1、- [x] AC-10、中文标点结尾及注释/缩进代码块后的真实 AC 均通过
+  for (const body of [
+    '- [ ] AC-1 交付目标已完成',
+    '- [x] AC-10 已核验两位数正整数编号',
+    '- [X] AC-2：支持大写勾选框与中文冒号',
+    '<!-- 多行注释\n- [ ] AC-99 忽略\n-->\n- [ ] AC-6 注释外真实条目',
+    '    <!-- 未闭合注释在缩进代码块中\n\n- [ ] AC-7 代码块外真实条目',
+  ]) {
+    const okAc = makeFixture({ issue: { body } });
+    const okAcRes = await evaluateGovernance(okAc.ctx, okAc.io);
+    assert.equal(okAcRes.status, 'awaiting-human', `合法 AC 应放行至等待人工确认：${body}`);
+  }
+
+  // 4. 缺失里程碑阻断；关联已关闭里程碑阻断
+  const noMilestone = makeFixture({ issue: { milestone: null } });
+  const noMsRes = await evaluateGovernance(noMilestone.ctx, noMilestone.io);
+  assert.equal(noMsRes.status, 'blocked');
+  assert.equal(noMsRes.violations.some((v) => v.code === 'issue-missing-milestone'), true);
+
+  const undefinedMilestone = makeFixture({ issue: { milestone: undefined } });
+  const undefMsRes = await evaluateGovernance(undefinedMilestone.ctx, undefinedMilestone.io);
+  assert.equal(undefMsRes.status, 'blocked');
+  assert.equal(undefMsRes.violations.some((v) => v.code === 'issue-missing-milestone'), true);
+
+  const closedMilestone = makeFixture({
+    issue: { milestone: { number: 2, title: 'M2 已收官', state: 'closed' } },
+  });
+  const closedMsRes = await evaluateGovernance(closedMilestone.ctx, closedMilestone.io);
+  assert.equal(closedMsRes.status, 'blocked');
+  assert.equal(closedMsRes.violations.some((v) => v.code === 'issue-closed-milestone'), true);
+
+  // 5. 跨仓主 Issue 按主 Issue 所在仓的开放里程碑与 AC 判定
+  const crossOk = makeFixture({
+    pr: { body: '跨仓协作。\n\nRefs YantaiApp/gov#56\n' },
+    issue: {
+      repositoryId: 9001,
+      number: 56,
+      body: '跨仓规划任务。\n\n- [ ] AC-1 跨仓主 Issue 自身里程碑开放。\n',
+      milestone: { number: 6, title: 'M4 治理可靠性修正与消费仓验收', state: 'open' },
+    },
+  });
+  assert.equal((await evaluateGovernance(crossOk.ctx, crossOk.io)).status, 'awaiting-human');
+
+  const crossClosedMs = makeFixture({
+    pr: { body: '跨仓协作。\n\nRefs YantaiApp/gov#56\n' },
+    issue: {
+      repositoryId: 9001,
+      number: 56,
+      body: '跨仓规划任务。\n\n- [ ] AC-1 跨仓主 Issue 自身里程碑已关闭。\n',
+      milestone: { number: 5, title: 'M3 已完成', state: 'closed' },
+    },
+  });
+  const crossClosedRes = await evaluateGovernance(crossClosedMs.ctx, crossClosedMs.io);
+  assert.equal(crossClosedRes.status, 'blocked');
+  assert.equal(crossClosedRes.violations.some((v) => v.code === 'issue-closed-milestone'), true);
+
+  // 6. 豁免 1：带 dependencies 标签的依赖升级维护单
+  const depsExempt = makeFixture({
+    issue: {
+      title: '升级依赖版本',
+      body: '例行 Dependabot 依赖维护单。',
+      labels: ['dependencies'],
+      milestone: null,
+      authorLogin: 'dependabot[bot]',
+    },
+  });
+  assert.equal((await evaluateGovernance(depsExempt.ctx, depsExempt.io)).status, 'awaiting-human');
+
+  // 7. 豁免 2：yantai-admin[bot] 创建的 [投递异常] / [配置漂移] 自动运维告警单豁免；
+  // 普通用户伪造标题或缺失 authorLogin 严禁绕过；admin bot 非告警标题仍须满足 AC 与开放里程碑。
+  for (const title of ['[投递异常] YantaiApp/yantai-core', '[配置漂移] YantaiApp/yantai-core']) {
+    const validAlert = makeFixture({
+      issue: {
+        title,
+        body: '自动化巡检产生的脱敏告警单。',
+        labels: ['governance'],
+        milestone: null,
+        authorLogin: `${BRAND.appSlugs.admin}[bot]`,
+      },
+    });
+    assert.equal((await evaluateGovernance(validAlert.ctx, validAlert.io)).status, 'awaiting-human', `合法告警单应豁免：${title}`);
+
+    const forgedAlert = makeFixture({
+      issue: {
+        title,
+        body: '企图伪造标题绕过规划门禁。',
+        labels: ['governance'],
+        milestone: null,
+        authorLogin: 'alice',
+      },
+    });
+    const forgedRes = await evaluateGovernance(forgedAlert.ctx, forgedAlert.io);
+    assert.equal(forgedRes.status, 'blocked', `普通用户伪造标题必须阻断：${title}`);
+    assert.equal(forgedRes.violations.some((v) => v.code === 'issue-missing-ac'), true);
+    assert.equal(forgedRes.violations.some((v) => v.code === 'issue-missing-milestone'), true);
+
+    const noAuthorAlert = makeFixture({
+      issue: {
+        title,
+        body: '缺少作者身份不得豁免。',
+        labels: ['governance'],
+        milestone: null,
+        authorLogin: null,
+      },
+    });
+    assert.equal((await evaluateGovernance(noAuthorAlert.ctx, noAuthorAlert.io)).status, 'blocked');
+  }
+
+  const adminNonAlert = makeFixture({
+    issue: {
+      title: '普通管理任务',
+      body: '没有 AC 与里程碑。',
+      labels: ['governance'],
+      milestone: null,
+      authorLogin: `${BRAND.appSlugs.admin}[bot]`,
+    },
+  });
+  const adminNonAlertRes = await evaluateGovernance(adminNonAlert.ctx, adminNonAlert.io);
+  assert.equal(adminNonAlertRes.status, 'blocked');
+  assert.equal(adminNonAlertRes.violations.some((v) => v.code === 'issue-missing-ac'), true);
+  assert.equal(adminNonAlertRes.violations.some((v) => v.code === 'issue-missing-milestone'), true);
+
+  // 8. 消费仓 M0 / M0.x 蓝图引导单自带开放里程碑与合法 AC-1，天然通过规划门禁（无需额外豁免）。
+  const m0Bp = buildM0OnboardingBlueprint('yantai-core');
+  const m0Check = makeFixture({
+    issue: {
+      title: m0Bp.issue.title,
+      body: m0Bp.issue.body,
+      type: m0Bp.issue.type,
+      labels: [...m0Bp.issue.labels],
+      milestone: { number: 1, title: m0Bp.milestone.title, state: 'open' },
+      authorLogin: `${BRAND.appSlugs.admin}[bot]`,
+    },
+  });
+  assert.equal((await evaluateGovernance(m0Check.ctx, m0Check.io)).status, 'awaiting-human');
+
+  const patchBp = buildM0PatchBlueprint('yantai-core', 1, '更新治理规则', 3);
+  const patchCheck = makeFixture({
+    issue: {
+      title: patchBp.issue.title,
+      body: patchBp.issue.body,
+      type: patchBp.issue.type,
+      labels: [...patchBp.issue.labels],
+      milestone: { number: 2, title: patchBp.milestone.title, state: 'open' },
+      authorLogin: `${BRAND.appSlugs.admin}[bot]`,
+    },
+  });
+  assert.equal((await evaluateGovernance(patchCheck.ctx, patchCheck.io)).status, 'awaiting-human');
 });

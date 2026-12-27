@@ -127,6 +127,20 @@ function seedPassedLocalReview(mock, repoName, headSha, label) {
   return digest;
 }
 
+function addOpenMilestone(mock, repoName, title = 'M1 集成测试') {
+  const list = mock.milestones.get(repoName) ?? [];
+  const ms = {
+    number: list.length + 1,
+    title,
+    description: '合规集成测试开放里程碑',
+    state: 'open',
+    creator: { login: 'janssenkm' },
+  };
+  list.push(ms);
+  mock.milestones.set(repoName, list);
+  return ms;
+}
+
 async function runQueued(worker, env, payload) {
   const envelope = await signQueueEnvelope(QUEUE_SECRET, payload);
   return deliverQueueEnvelope(worker, env, envelope);
@@ -347,7 +361,14 @@ test('R-06 AI 署名与语言：变形 AI 署名与非白名单英文拦截、de
   const d1 = createOfflineD1();
   const mock = createStatefulGitHubMock();
   const repo = setupCompliantRepo(mock, 'yantai-lang');
-  mock.addIssue('yantai-lang', { number: 1, title: '依赖与署名检查', body: '验证语言与署名边界。', type: 'Task' });
+  const langMs = addOpenMilestone(mock, 'yantai-lang');
+  mock.addIssue('yantai-lang', {
+    number: 1,
+    title: '依赖与署名检查',
+    body: '验证语言与署名边界。\n\n- [ ] AC-1 语言与署名规则正确执行。\n',
+    type: 'Task',
+    milestone: langMs.number,
+  });
 
   // 反向 PR：变形 AI 署名 + 普通用户英文提交。
   mock.addPull('yantai-lang', { number: 2, title: '非法变更', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
@@ -462,7 +483,9 @@ test('R-08 审批与撤销：编辑评论、同秒撤销、删除撤销评论仍
   });
   const mock = createStatefulGitHubMock();
   const repo = setupCompliantRepo(mock, 'yantai-approve');
-  mock.addIssue('yantai-approve', { number: 1, title: '审批任务', body: '说明', type: 'Feature' });
+  const approveMs = addOpenMilestone(mock, 'yantai-approve');
+  const approveBody = '说明\n\n- [ ] AC-1 完成审批与 TOCTOU 验证。\n';
+  mock.addIssue('yantai-approve', { number: 1, title: '审批任务', body: approveBody, type: 'Feature', milestone: approveMs.number });
   const pr = mock.addPull('yantai-approve', { number: 2, title: '审批 PR', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
   mock.pullFiles.set('yantai-approve#2', [{ filename: 'src/a.ts', status: 'modified' }]);
   mock.pullCommits.set('yantai-approve#2', [
@@ -491,7 +514,7 @@ test('R-08 审批与撤销：编辑评论、同秒撤销、删除撤销评论仍
     prNumber: 2,
     baseSha: BASE_SHA,
     headSha: HEAD_SHA,
-    issueDigest: computeIssueDigest({ title: '审批任务', body: '说明', state: 'open', type: 'Feature', labels: [] }),
+    issueDigest: computeIssueDigest({ title: '审批任务', body: approveBody, state: 'open', type: 'Feature', labels: [] }),
     autoReviewDigest: autoDigest,
     closesIssue: false,
   });
@@ -563,7 +586,14 @@ test('R-09 有界分页：300/301 文件、100/101 提交、100/101 阻塞依赖
   const d1 = createOfflineD1();
   const mock = createStatefulGitHubMock();
   const repo = setupCompliantRepo(mock, 'yantai-page');
-  mock.addIssue('yantai-page', { number: 1, title: '分页测试', body: '验证边界。', type: 'Task' });
+  const pageMs = addOpenMilestone(mock, 'yantai-page');
+  mock.addIssue('yantai-page', {
+    number: 1,
+    title: '分页测试',
+    body: '验证边界。\n\n- [ ] AC-1 分页边界精确拦截。\n',
+    type: 'Task',
+    milestone: pageMs.number,
+  });
   mock.addPull('yantai-page', { number: 2, title: '大 PR', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
 
   const makeFiles = (n) => Array.from({ length: n }, (_, i) => ({ filename: `src/f${i}.ts`, status: 'modified' }));
@@ -623,7 +653,14 @@ test('R-10 本地审查 Ed25519 门禁：未提交/伪造/不通过硬阻断，�
   const d1 = createOfflineD1();
   const mock = createStatefulGitHubMock();
   const repo = setupCompliantRepo(mock, 'yantai-ai');
-  mock.addIssue('yantai-ai', { number: 1, title: '本地审查门禁', body: '验证二值通过/不通过。', type: 'Feature' });
+  const aiMs = addOpenMilestone(mock, 'yantai-ai');
+  mock.addIssue('yantai-ai', {
+    number: 1,
+    title: '本地审查门禁',
+    body: '验证二值通过/不通过。\n\n- [ ] AC-1 审查结论硬阻断与放行正确。\n',
+    type: 'Feature',
+    milestone: aiMs.number,
+  });
   mock.addPull('yantai-ai', { number: 2, title: '本地审查 PR', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
   mock.pullFiles.set('yantai-ai#2', [{ filename: 'src/a.ts', status: 'modified' }]);
   mock.pullCommits.set('yantai-ai#2', [
@@ -755,7 +792,14 @@ test('R-11 自动合并与 M0.x：熔断关闭或库异常零合并、M0.x 拒�
   assert.equal((mock.milestones.get('yantai-merge') ?? []).length, 1);
 
   // 3. 人工审批后但熔断关闭或 D1 故障时零合并。
-  const issue = mock.addIssue('yantai-merge', { number: 50, title: '合并验收', body: '验证熔断。', type: 'Feature' });
+  const existingPatchMs = (mock.milestones.get('yantai-merge') ?? [])[0];
+  const issue = mock.addIssue('yantai-merge', {
+    number: 50,
+    title: '合并验收',
+    body: '验证熔断。\n\n- [ ] AC-1 熔断开关与受控合并正确。\n',
+    type: 'Feature',
+    milestone: existingPatchMs.number,
+  });
   const mPr = mock.addPull('yantai-merge', { number: 51, title: '受控合并', body: `Refs #${issue.number}\n`, baseSha: BASE_SHA, headSha: HEAD_SHA });
   mock.pullFiles.set('yantai-merge#51', [{ filename: 'src/m.ts', status: 'modified' }]);
   mock.pullCommits.set('yantai-merge#51', [
@@ -1139,6 +1183,57 @@ test('RT-1 M0 接入在写入失败、回包丢失及主分支变更后恢复或
     assert.equal(mock.pulls.get(repo.name).length, 0);
   });
 
+  await t.test('旧版无 AC-1 的在途 M0 接入单升级后可平滑恢复至完成，且修改一字仍拒绝', async () => {
+    for (const mutate of [false, true]) {
+      const { db } = createOfflineD1();
+      const mock = createStatefulGitHubMock();
+      const repo = mock.addRepo('yantai-resume');
+      const blueprint = buildM0OnboardingBlueprint(repo.name);
+      const legacyBody = blueprint.issue.body.replace('\n### 可验证的验收条件\n\n- [ ] AC-1 ', '\n### 可验证的验收条件\n\n');
+      assert.notEqual(legacyBody, blueprint.issue.body);
+      await setAutomationControl(db, {
+        controlKey: 'onboarding_enabled', enabled: true, changedAt: '2026-12-25T10:00:00Z',
+        changedBy: 'test', reason: '验证旧版 M0 蓝图正文兼容性',
+      });
+      let interrupted = false;
+      const fetchImpl = (url, init) => {
+        if (!interrupted && init.method === 'POST' && new URL(url).pathname.endsWith('/issues')) {
+          interrupted = true;
+          throw new Error('模拟旧版写入前中断');
+        }
+        return mock.fetchImpl(url, init);
+      };
+      const run = () => runEmptyRepoOnboarding({
+        db, gh: createGitHubGateway(makeCredentials(), { fetchImpl }),
+        adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID,
+      }, repo.name, 'legacy-resume', repo.id);
+
+      await assert.rejects(run, /模拟旧版写入前中断/);
+      const milestone = mock.milestones.get(repo.name)[0];
+      const legacyIssue = mock.addIssue(repo.name, {
+        title: blueprint.issue.title,
+        body: mutate ? legacyBody.replace('M0 初始化 PR', 'M0 初始化 PR!') : legacyBody,
+        milestone: milestone.number,
+        type: blueprint.issue.type,
+        labels: [...blueprint.issue.labels],
+        authorLogin: `${BRAND.appSlugs.admin}[bot]`,
+      });
+      if (mutate) {
+        const res = await run();
+        assert.equal(res.action, 'manual-required');
+        assert.equal(legacyIssue.state, 'open');
+        assert.equal(mock.pulls.get(repo.name).length, 0);
+      } else {
+        const first = await run();
+        assert.equal(first.action, 'finalizing');
+        const second = await run();
+        assert.equal(second.action, 'onboarded');
+        assert.equal(legacyIssue.state, 'closed');
+        assert.equal(milestone.state, 'closed');
+      }
+    }
+  });
+
   for (const ref of ['refs/heads/business', 'refs/tags/v1']) {
     await t.test(`main 缺失但存在 ${ref} 时零写入`, async () => {
       const { db } = createOfflineD1();
@@ -1262,7 +1357,14 @@ test('RT-2 Webhook 入队失败补偿、账本失步去重、并发补偿、旧�
   const mock = createStatefulGitHubMock();
   mock.addRepo(BRAND.govRepo);
   const repo = setupCompliantRepo(mock, 'yantai-rt2');
-  mock.addIssue('yantai-rt2', { number: 1, title: '主任务', body: '验证入队可靠性。', type: 'Task' });
+  const rt2Ms = addOpenMilestone(mock, 'yantai-rt2');
+  mock.addIssue('yantai-rt2', {
+    number: 1,
+    title: '主任务',
+    body: '验证入队可靠性。\n\n- [ ] AC-1 入队失败可补偿恢复。\n',
+    type: 'Task',
+    milestone: rt2Ms.number,
+  });
   mock.addPull('yantai-rt2', { number: 2, title: '新增能力', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
   mock.pullFiles.set('yantai-rt2#2', [{ filename: 'src/index.ts', status: 'modified' }]);
   mock.pullCommits.set('yantai-rt2#2', [
@@ -1388,7 +1490,14 @@ test('RT-4 仓库租约冲突可重试：M0、/yantai sync 与 PR 并发遇忙�
   const d1 = createOfflineD1();
   const mock = createStatefulGitHubMock();
   const repo = setupCompliantRepo(mock, 'yantai-rt4');
-  mock.addIssue(repo.name, { number: 1, title: '主任务', body: '验证租约重试。', type: 'Task' });
+  const rt4Ms = addOpenMilestone(mock, 'yantai-rt4');
+  mock.addIssue(repo.name, {
+    number: 1,
+    title: '主任务',
+    body: '验证租约重试。\n\n- [ ] AC-1 租约竞争可延迟重试并收敛。\n',
+    type: 'Task',
+    milestone: rt4Ms.number,
+  });
   mock.addPull(repo.name, { number: 3, title: '租约测试', body: 'Refs #1\n', baseSha: BASE_SHA, headSha: HEAD_SHA });
   mock.pullFiles.set(`${repo.name}#3`, [{ filename: 'src/index.ts', status: 'modified' }]);
   mock.pullCommits.set(`${repo.name}#3`, [
@@ -1657,4 +1766,140 @@ test('RT-5 消费仓建仓准入校验、预置内容保护与未知对象格式
   assert.equal(syncRes.action, 'skipped');
   assert.ok(syncRes.reason?.includes('sha256'));
   assert.equal(mock.writeRequests.length, 0);
+});
+
+test('RT-7 Issue 规划门禁：缺 AC、补零、缺/闭里程碑、伪造告警标题阻断，合法豁免与蓝图引导单通过', async () => {
+  const d1 = createOfflineD1();
+  const mock = createStatefulGitHubMock();
+  const repo = setupCompliantRepo(mock, 'yantai-rt7');
+  const openMs = addOpenMilestone(mock, 'yantai-rt7', 'M1 规划门禁验收');
+  const closedMs = {
+    number: 9,
+    title: 'M0.9 已关闭',
+    description: '已关闭里程碑',
+    state: 'closed',
+    creator: { login: 'janssenkm' },
+  };
+  mock.milestones.get('yantai-rt7').push(closedMs);
+
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-27T06:00:00Z' });
+  const env = makeWorkerEnv(d1.db, []);
+
+  async function checkCase(tag, prNum, issueConfig) {
+    const headSha = sha256Hex(`rt7-${tag}`);
+    const issue = mock.addIssue('yantai-rt7', { number: prNum + 100, ...issueConfig });
+    mock.addPull('yantai-rt7', { number: prNum, title: `规划检查 ${tag}`, body: `Refs #${issue.number}\n`, baseSha: BASE_SHA, headSha });
+    mock.pullFiles.set(`yantai-rt7#${prNum}`, [{ filename: 'src/a.ts', status: 'modified' }]);
+    mock.pullCommits.set(`yantai-rt7#${prNum}`, [
+      { sha: sha256Hex(`commit-${tag}`).slice(0, 40), commit: { message: 'feat(core): 验证规划门禁', verification: { verified: true } }, author: { login: 'alice' } },
+    ]);
+    seedPassedLocalReview(mock, 'yantai-rt7', headSha, `rt7-review-${tag}`);
+    await runQueued(worker, env, {
+      deliveryId: `rt7-${tag}`,
+      event: 'pull_request',
+      action: 'opened',
+      repository: 'yantai-rt7',
+      repositoryId: repo.id,
+      prNumber: prNum,
+      receivedAt: '2026-12-27T06:00:00Z',
+    });
+    return (mock.checkRuns.get(`yantai-rt7@${headSha}`) ?? []).find((r) => r.name === BRAND.checkGovernance);
+  }
+
+  const noAc = await checkCase('no-ac', 10, { title: '缺 AC 单', body: '仅文字说明。', type: 'Task', milestone: openMs.number });
+  assert.equal(noAc?.conclusion, 'failure');
+  assert.ok(noAc?.output?.summary?.includes('issue-missing-ac'));
+
+  const paddedAc = await checkCase('padded-ac', 11, { title: '补零 AC 单', body: '- [ ] AC-01 非法补零。', type: 'Task', milestone: openMs.number });
+  assert.equal(paddedAc?.conclusion, 'failure');
+  assert.ok(paddedAc?.output?.summary?.includes('issue-missing-ac'));
+
+  const indentedCodeAc = await checkCase('indented-code-ac', 19, {
+    title: '缩进代码块伪 AC 单',
+    body: '说明段落\n\n    - [ ] AC-1 四空格缩进代码块。',
+    type: 'Task',
+    milestone: openMs.number,
+  });
+  assert.equal(indentedCodeAc?.conclusion, 'failure');
+  assert.ok(indentedCodeAc?.output?.summary?.includes('issue-missing-ac'));
+
+  const tabCodeAc = await checkCase('tab-code-ac', 20, {
+    title: 'Tab 缩进代码块伪 AC 单',
+    body: '\t- [ ] AC-1 Tab 缩进代码块。',
+    type: 'Task',
+    milestone: openMs.number,
+  });
+  assert.equal(tabCodeAc?.conclusion, 'failure');
+  assert.ok(tabCodeAc?.output?.summary?.includes('issue-missing-ac'));
+
+  const commentAc = await checkCase('comment-ac', 21, {
+    title: 'HTML 注释伪 AC 单',
+    body: '<!--\n- [ ] AC-1 注释内伪条目。\n-->',
+    type: 'Task',
+    milestone: openMs.number,
+  });
+  assert.equal(commentAc?.conclusion, 'failure');
+  assert.ok(commentAc?.output?.summary?.includes('issue-missing-ac'));
+
+  const nestedAcBlocked = await checkCase('nested-ac-blocked', 22, {
+    title: '嵌套子列表伪 AC 单',
+    body: '- 验收清单\n  - [ ] AC-1 缩进或嵌套子列表须顶层书写。\n',
+    type: 'Task',
+    milestone: openMs.number,
+  });
+  assert.equal(nestedAcBlocked?.conclusion, 'failure');
+  assert.ok(nestedAcBlocked?.output?.summary?.includes('issue-missing-ac'));
+
+  const noMs = await checkCase('no-ms', 12, { title: '缺里程碑单', body: '- [ ] AC-1 有 AC 无里程碑。', type: 'Feature', milestone: null });
+  assert.equal(noMs?.conclusion, 'failure');
+  assert.ok(noMs?.output?.summary?.includes('issue-missing-milestone'));
+
+  const closedMsCase = await checkCase('closed-ms', 13, { title: '已闭里程碑单', body: '- [ ] AC-1 关联已关闭里程碑。', type: 'Bug', milestone: closedMs.number });
+  assert.equal(closedMsCase?.conclusion, 'failure');
+  assert.ok(closedMsCase?.output?.summary?.includes('issue-closed-milestone'));
+
+  const forgedAlert = await checkCase('forged-alert', 14, {
+    title: '[投递异常] YantaiApp/yantai-rt7',
+    body: '普通用户伪造告警标题。',
+    type: 'Task',
+    milestone: null,
+    authorLogin: 'alice',
+  });
+  assert.equal(forgedAlert?.conclusion, 'failure');
+  assert.ok(forgedAlert?.output?.summary?.includes('issue-missing-ac'));
+  assert.ok(forgedAlert?.output?.summary?.includes('issue-missing-milestone'));
+
+  const compliant = await checkCase('compliant', 15, { title: '合规主单', body: '- [ ] AC-1 完成交付验证。', type: 'Feature', milestone: openMs.number });
+  assert.equal(compliant?.conclusion, 'action_required');
+
+  const depsExempt = await checkCase('deps', 16, {
+    title: '升级依赖包',
+    body: '依赖例行维护单。',
+    type: 'Task',
+    labels: ['dependencies'],
+    milestone: null,
+    authorLogin: 'dependabot[bot]',
+  });
+  assert.equal(depsExempt?.conclusion, 'action_required');
+
+  const adminAlert = await checkCase('admin-alert', 17, {
+    title: '[配置漂移] YantaiApp/yantai-rt7',
+    body: '自动巡检脱敏告警单。',
+    type: 'Task',
+    milestone: null,
+    authorLogin: `${BRAND.appSlugs.admin}[bot]`,
+  });
+  assert.equal(adminAlert?.conclusion, 'action_required');
+
+  const patchBp = buildM0PatchBlueprint('yantai-rt7', 2, '同步规则', 2);
+  const patchMs = addOpenMilestone(mock, 'yantai-rt7', patchBp.milestone.title);
+  const blueprintOk = await checkCase('blueprint-patch', 18, {
+    title: patchBp.issue.title,
+    body: patchBp.issue.body,
+    type: patchBp.issue.type,
+    labels: [...patchBp.issue.labels],
+    milestone: patchMs.number,
+    authorLogin: `${BRAND.appSlugs.admin}[bot]`,
+  });
+  assert.equal(blueprintOk?.conclusion, 'action_required');
 });

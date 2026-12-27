@@ -22,6 +22,7 @@ test('M0 接入蓝图严格对齐 task.yml 四段结构并将人工待办与自�
     assert.ok(idx > cursor, `缺少或顺序错误的段落：${heading}`);
     cursor = idx;
   }
+  assert.ok(bp.issue.body.includes('- [ ] AC-1 '));
   assert.ok(bp.issue.body.includes('不阻塞本单与 `M0` 自动关闭'));
   assert.ok(bp.issue.body.includes('PROJECT.md'));
   assert.ok(bp.issue.body.includes('core.hooksPath'));
@@ -41,6 +42,7 @@ test('M0.x 补丁蓝图校验参数边界并强制声明人工确认合入', () 
     assert.ok(idx > cursor, `缺少或顺序错误的段落：${heading}`);
     cursor = idx;
   }
+  assert.ok(bp.issue.body.includes('- [ ] AC-1 '));
   assert.ok(bp.issue.body.includes('涉及 5 个受管或局部受管文件'));
   assert.ok(bp.issue.body.includes('严禁跳过人工确认自动合入补丁 PR'));
 

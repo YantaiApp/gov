@@ -67,7 +67,7 @@ export function buildM0OnboardingBlueprint(
     '',
     TASK_TEMPLATE_SECTIONS[3],
     '',
-    `M0 初始化 PR 已合并至 \`main\`、\`${BRAND.rulesetBaseline}\` 与 \`${BRAND.rulesetGovChecks}\` 均已激活、\`${BRAND.managedDir}/MANIFEST.json\` 与受管文件校验和一致且不包含敏感数据。`,
+    `- [ ] AC-1 M0 初始化 PR 已合并至 \`main\`、\`${BRAND.rulesetBaseline}\` 与 \`${BRAND.rulesetGovChecks}\` 均已激活、\`${BRAND.managedDir}/MANIFEST.json\` 与受管文件校验和一致且不包含敏感数据。`,
   ].join('\n');
 
   const issue: ConsumerIssueBlueprint = Object.freeze({
@@ -123,7 +123,7 @@ export function buildM0PatchBlueprint(
     '',
     TASK_TEMPLATE_SECTIONS[3],
     '',
-    `补丁 PR 涉及 ${changedFileCount} 个受管或局部受管文件、通过 \`${BRAND.checkGovernance}\` 与 \`${BRAND.checkAutoReview}\`、经活跃组织管理员确认评论后由 \`${BRAND.appSlugs.merger}\` Squash 合并至 \`main\`。`,
+    `- [ ] AC-1 补丁 PR 涉及 ${changedFileCount} 个受管或局部受管文件、通过 \`${BRAND.checkGovernance}\` 与 \`${BRAND.checkAutoReview}\`、经活跃组织管理员确认评论后由 \`${BRAND.appSlugs.merger}\` Squash 合并至 \`main\`。`,
   ].join('\n');
 
   const issue: ConsumerIssueBlueprint = Object.freeze({
