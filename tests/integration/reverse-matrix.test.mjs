@@ -1183,6 +1183,57 @@ test('RT-1 M0 接入在写入失败、回包丢失及主分支变更后恢复或
     assert.equal(mock.pulls.get(repo.name).length, 0);
   });
 
+  await t.test('旧版无 AC-1 的在途 M0 接入单升级后可平滑恢复至完成，且修改一字仍拒绝', async () => {
+    for (const mutate of [false, true]) {
+      const { db } = createOfflineD1();
+      const mock = createStatefulGitHubMock();
+      const repo = mock.addRepo('yantai-resume');
+      const blueprint = buildM0OnboardingBlueprint(repo.name);
+      const legacyBody = blueprint.issue.body.replace('\n### 可验证的验收条件\n\n- [ ] AC-1 ', '\n### 可验证的验收条件\n\n');
+      assert.notEqual(legacyBody, blueprint.issue.body);
+      await setAutomationControl(db, {
+        controlKey: 'onboarding_enabled', enabled: true, changedAt: '2026-12-25T10:00:00Z',
+        changedBy: 'test', reason: '验证旧版 M0 蓝图正文兼容性',
+      });
+      let interrupted = false;
+      const fetchImpl = (url, init) => {
+        if (!interrupted && init.method === 'POST' && new URL(url).pathname.endsWith('/issues')) {
+          interrupted = true;
+          throw new Error('模拟旧版写入前中断');
+        }
+        return mock.fetchImpl(url, init);
+      };
+      const run = () => runEmptyRepoOnboarding({
+        db, gh: createGitHubGateway(makeCredentials(), { fetchImpl }),
+        adminAppId: ADMIN_APP_ID, reviewerAppId: REVIEWER_APP_ID,
+      }, repo.name, 'legacy-resume', repo.id);
+
+      await assert.rejects(run, /模拟旧版写入前中断/);
+      const milestone = mock.milestones.get(repo.name)[0];
+      const legacyIssue = mock.addIssue(repo.name, {
+        title: blueprint.issue.title,
+        body: mutate ? legacyBody.replace('M0 初始化 PR', 'M0 初始化 PR!') : legacyBody,
+        milestone: milestone.number,
+        type: blueprint.issue.type,
+        labels: [...blueprint.issue.labels],
+        authorLogin: `${BRAND.appSlugs.admin}[bot]`,
+      });
+      if (mutate) {
+        const res = await run();
+        assert.equal(res.action, 'manual-required');
+        assert.equal(legacyIssue.state, 'open');
+        assert.equal(mock.pulls.get(repo.name).length, 0);
+      } else {
+        const first = await run();
+        assert.equal(first.action, 'finalizing');
+        const second = await run();
+        assert.equal(second.action, 'onboarded');
+        assert.equal(legacyIssue.state, 'closed');
+        assert.equal(milestone.state, 'closed');
+      }
+    }
+  });
+
   for (const ref of ['refs/heads/business', 'refs/tags/v1']) {
     await t.test(`main 缺失但存在 ${ref} 时零写入`, async () => {
       const { db } = createOfflineD1();
@@ -1762,6 +1813,41 @@ test('RT-7 Issue 规划门禁：缺 AC、补零、缺/闭里程碑、伪造告�
   const paddedAc = await checkCase('padded-ac', 11, { title: '补零 AC 单', body: '- [ ] AC-01 非法补零。', type: 'Task', milestone: openMs.number });
   assert.equal(paddedAc?.conclusion, 'failure');
   assert.ok(paddedAc?.output?.summary?.includes('issue-missing-ac'));
+
+  const indentedCodeAc = await checkCase('indented-code-ac', 19, {
+    title: '缩进代码块伪 AC 单',
+    body: '说明段落\n\n    - [ ] AC-1 四空格缩进代码块。',
+    type: 'Task',
+    milestone: openMs.number,
+  });
+  assert.equal(indentedCodeAc?.conclusion, 'failure');
+  assert.ok(indentedCodeAc?.output?.summary?.includes('issue-missing-ac'));
+
+  const tabCodeAc = await checkCase('tab-code-ac', 20, {
+    title: 'Tab 缩进代码块伪 AC 单',
+    body: '\t- [ ] AC-1 Tab 缩进代码块。',
+    type: 'Task',
+    milestone: openMs.number,
+  });
+  assert.equal(tabCodeAc?.conclusion, 'failure');
+  assert.ok(tabCodeAc?.output?.summary?.includes('issue-missing-ac'));
+
+  const commentAc = await checkCase('comment-ac', 21, {
+    title: 'HTML 注释伪 AC 单',
+    body: '<!--\n- [ ] AC-1 注释内伪条目。\n-->',
+    type: 'Task',
+    milestone: openMs.number,
+  });
+  assert.equal(commentAc?.conclusion, 'failure');
+  assert.ok(commentAc?.output?.summary?.includes('issue-missing-ac'));
+
+  const nestedAcOk = await checkCase('nested-ac-ok', 22, {
+    title: '合法嵌套子列表 AC 单',
+    body: '- 验收清单\n  - [ ] AC-1 合法 2 空格子列表。\n',
+    type: 'Task',
+    milestone: openMs.number,
+  });
+  assert.equal(nestedAcOk?.conclusion, 'action_required');
 
   const noMs = await checkCase('no-ms', 12, { title: '缺里程碑单', body: '- [ ] AC-1 有 AC 无里程碑。', type: 'Feature', milestone: null });
   assert.equal(noMs?.conclusion, 'failure');

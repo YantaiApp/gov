@@ -840,7 +840,7 @@ test('规划门禁（#56）：AC-<N> 不补零、开放里程碑、跨仓判定�
   assert.equal(missingAcRes.status, 'blocked');
   assert.equal(missingAcRes.violations.some((v) => v.code === 'issue-missing-ac'), true);
 
-  // 2. 补零 AC-01、零编号 AC-0、畸形 AC-1a 与代码块内 AC-1 均阻断
+  // 2. 补零 AC-01、零编号 AC-0、畸形 AC-1a、代码块（围栏/缩进/Tab）及 HTML 注释内伪 AC 均阻断
   for (const body of [
     '- [ ] AC-01 补零编号不得通过',
     '- [ ] AC-0 零编号不得通过',
@@ -850,6 +850,12 @@ test('规划门禁（#56）：AC-<N> 不补零、开放里程碑、跨仓判定�
     '* [ ] AC-1 非横线列表项',
     '```md\n- [ ] AC-1 代码围栏中的示例不作数\n```',
     '~~~\n- [x] AC-2 波浪围栏中的示例不作数\n~~~',
+    '    - [ ] AC-1 四空格缩进代码块不作数',
+    '\t- [ ] AC-1 Tab 缩进代码块不作数',
+    '说明段落\n\n    - [ ] AC-1 段落后缩进代码块不作数',
+    '<!-- - [ ] AC-1 单行注释内不作数 -->',
+    '<!--\n- [ ] AC-1 多行注释内不作数\n-->',
+    '<!-- 备注 -->- [ ] AC-1 注释同行拼接不得冒充行首列表',
   ]) {
     const badAc = makeFixture({ issue: { body } });
     const badAcRes = await evaluateGovernance(badAc.ctx, badAc.io);
@@ -857,12 +863,16 @@ test('规划门禁（#56）：AC-<N> 不补零、开放里程碑、跨仓判定�
     assert.equal(badAcRes.violations.some((v) => v.code === 'issue-missing-ac'), true, `应返回 issue-missing-ac：${body}`);
   }
 
-  // 3. 合法 - [ ] AC-1、- [x] AC-10 与中文标点结尾均通过
+  // 3. 合法 - [ ] AC-1、- [x] AC-10、中文标点结尾、2 空格子列表缩进与缩进代码块含未闭合注释后的真实 AC 均通过
   for (const body of [
     '- [ ] AC-1 交付目标已完成',
     '- [x] AC-10 已核验两位数正整数编号',
     '- [X] AC-2：支持大写勾选框与中文冒号',
     '  - [ ] AC-3',
+    '- 交付清单\n  - [ ] AC-4 合法 2 空格子列表缩进',
+    '- 交付清单\n  - 子分组\n    - [x] AC-5 合法嵌套子列表缩进',
+    '<!-- 多行注释\n- [ ] AC-99 忽略\n-->\n- [ ] AC-6 注释外真实条目',
+    '    <!-- 未闭合注释在缩进代码块中\n\n- [ ] AC-7 代码块外真实条目',
   ]) {
     const okAc = makeFixture({ issue: { body } });
     const okAcRes = await evaluateGovernance(okAc.ctx, okAc.io);

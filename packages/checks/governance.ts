@@ -242,27 +242,129 @@ export type GovernanceEvaluation = Readonly<{
 
 const KNOWN_MANIFEST_VERSIONS = new Set<string>([BRAND.managedBaselineVersion]);
 const NATIVE_TYPE_SET = new Set<string>(BRAND.nativeIssueTypes);
-const FENCE_LINE_RE = /^\s*(`{3,}|~{3,})/;
-// 合法 AC 行：严格匹配 `- [ ] AC-<N>` 或 `- [x] AC-<N>`（N 为不补前导零的正整数）。
+const FENCE_LINE_RE = /^[ ]{0,3}(`{3,}|~{3,})/;
+// 合法 AC 行：严格匹配顶层或嵌套普通列表项 `- [ ] AC-<N>` / `- [x] AC-<N>`（N 为不补前导零的正整数）。
 const VALID_AC_LINE_RE = /^[ \t]*-\s+\[[ xX]\]\s+AC-([1-9]\d*)(?=$|[\s:：,，.。;；)）\]】])/;
+const LIST_MARKER_RE = /^[ \t]*((?:[-*+]|\d+[.)])[ \t]+)/;
 const ALERT_ISSUE_TITLE_PREFIXES = Object.freeze(['[投递异常]', '[配置漂移]'] as const);
 const ADMIN_BOT_LOGIN = `${BRAND.appSlugs.admin}[bot]`.toLowerCase();
+
+function leadingColumns(line: string): number {
+  let col = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === ' ') col += 1;
+    else if (ch === '\t') col += 4 - (col % 4);
+    else break;
+  }
+  return col;
+}
+
+function stripHtmlCommentsForLine(
+  line: string,
+  state: { inComment: boolean }
+): string {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    if (state.inComment) {
+      const endIdx = line.indexOf('-->', i);
+      if (endIdx === -1) {
+        return out;
+      }
+      // 使用占位字符避免 `<!-- x -->- [ ] AC-1` 被误判为行首任务列表项。
+      out += '\u0000';
+      i = endIdx + 3;
+      state.inComment = false;
+      continue;
+    }
+    const startIdx = line.indexOf('<!--', i);
+    if (startIdx === -1) {
+      out += line.slice(i);
+      break;
+    }
+    out += line.slice(i, startIdx);
+    state.inComment = true;
+    i = startIdx + 4;
+  }
+  return out;
+}
 
 function hasValidAcceptanceCriterion(body: string): boolean {
   let fenceChar: string | null = null;
   let fenceLen = 0;
+  const commentState = { inComment: false };
+  // 维护当前有效外层列表项的内容起始列宽，用于区分嵌套子列表与孤立的 4 空格/Tab 缩进代码块。
+  const listContentIndents: number[] = [];
+
   for (const rawLine of normalizeEol(body).split('\n')) {
-    const fence = FENCE_LINE_RE.exec(rawLine);
-    if (fenceChar === null) {
-      if (fence) {
-        fenceChar = fence[1][0];
-        fenceLen = fence[1].length;
+    if (fenceChar !== null) {
+      const fence = FENCE_LINE_RE.exec(rawLine);
+      if (
+        fence &&
+        fence[1][0] === fenceChar &&
+        fence[1].length >= fenceLen &&
+        rawLine.trim().length === fence[1].length
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    // 若当前不在 HTML 注释内且该行构成缩进代码块，直接跳过以免代码块中的 `<!--` 污染注释状态。
+    if (!commentState.inComment) {
+      const rawIndent = leadingColumns(rawLine);
+      const rawParentIndent =
+        listContentIndents.length > 0 ? listContentIndents[listContentIndents.length - 1] : null;
+      if (rawLine.trim().length > 0 && rawIndent >= 4 && (rawParentIndent === null || rawIndent < rawParentIndent)) {
         continue;
       }
-      if (VALID_AC_LINE_RE.test(rawLine)) return true;
-    } else if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLen && rawLine.trim().length === fence[1].length) {
-      fenceChar = null;
-      fenceLen = 0;
+    }
+
+    const line = stripHtmlCommentsForLine(rawLine, commentState);
+    if (line.replace(/\u0000/g, '').trim().length === 0) {
+      continue;
+    }
+
+    // 仅在非缩进代码块位置识别围栏代码块开启符。
+    const indent = leadingColumns(line);
+    const parentIndent =
+      listContentIndents.length > 0 ? listContentIndents[listContentIndents.length - 1] : null;
+    const isIndentedCode = indent >= 4 && (parentIndent === null || indent < parentIndent);
+    if (isIndentedCode) {
+      continue;
+    }
+
+    const fenceOpen = FENCE_LINE_RE.exec(line);
+    if (fenceOpen) {
+      fenceChar = fenceOpen[1][0];
+      fenceLen = fenceOpen[1].length;
+      continue;
+    }
+
+    // 回退已结束的外层列表层级（仅在当前行缩进小于父级内容起始列且不是更深子项时弹出）。
+    while (
+      listContentIndents.length > 0 &&
+      indent < listContentIndents[listContentIndents.length - 1]
+    ) {
+      listContentIndents.pop();
+    }
+
+    const inListContext = listContentIndents.length > 0 && indent >= listContentIndents[listContentIndents.length - 1];
+    if (indent >= 4 && !inListContext) {
+      continue;
+    }
+
+    if (VALID_AC_LINE_RE.test(line)) {
+      return true;
+    }
+
+    const markerMatch = LIST_MARKER_RE.exec(line);
+    if (markerMatch && (indent < 4 || inListContext)) {
+      listContentIndents.push(indent + markerMatch[1].length);
+    } else if (indent < 4) {
+      listContentIndents.length = 0;
     }
   }
   return false;
