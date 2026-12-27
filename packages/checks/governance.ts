@@ -11,6 +11,7 @@ import {
   MANAGED_GITIGNORE_PATH,
   MANAGED_SETTINGS_PATH,
   MANIFEST_PATH,
+  appliesToMain,
   evaluateRulesets,
   extractRequiredRepoChecks,
   isForbiddenConsumerTemplatePath,
@@ -393,6 +394,33 @@ export function validateRequiredRepoChecks(
     }
   }
   return violations;
+}
+
+function normalizeRequiredRepoChecksSnapshot(
+  rulesets: unknown[],
+  extracted: readonly RequiredStatusCheck[]
+): string {
+  const hasActiveRepoChecksRuleset =
+    Array.isArray(rulesets) &&
+    rulesets.some(
+      (r) =>
+        appliesToMain(r) &&
+        typeof r === 'object' &&
+        r !== null &&
+        (r as Record<string, unknown>).name === BRAND.rulesetRepoChecks &&
+        (r as Record<string, unknown>).enforcement === 'active'
+    );
+  const normalized = [...extracted]
+    .map((item) => ({ context: item.context, integrationId: item.integrationId }))
+    .sort((a, b) => {
+      if (a.context < b.context) return -1;
+      if (a.context > b.context) return 1;
+      return (a.integrationId ?? -1) - (b.integrationId ?? -1);
+    });
+  return JSON.stringify({
+    active: hasActiveRepoChecksRuleset,
+    checks: normalized,
+  });
 }
 
 function pickLatestAutoReviewRun(
@@ -800,6 +828,7 @@ export async function evaluateGovernance(
   // 7. 必需业务 CI 门禁（以仓库是否激活 Yantai repository required checks Ruleset 为唯一权威来源）与本地独立审查门禁。
   const checkRuns = await io.listCheckRuns(repo.name, pr1.headSha);
   const requiredRepoChecks1 = extractRequiredRepoChecks(rulesets1);
+  const requiredChecksSnapshot1 = normalizeRequiredRepoChecksSnapshot(rulesets1, requiredRepoChecks1);
   if (requiredRepoChecks1.length > 0) {
     const ciViolations = validateRequiredRepoChecks(requiredRepoChecks1, checkRuns, pr1.headSha);
     if (ciViolations.length > 0) {
@@ -1073,7 +1102,13 @@ export async function evaluateGovernance(
   }
 
   const requiredRepoChecks2 = extractRequiredRepoChecks(rulesets2);
-  if (requiredRepoChecks2.length > 0) {
+  const requiredChecksSnapshot2 = normalizeRequiredRepoChecksSnapshot(rulesets2, requiredRepoChecks2);
+  if (requiredChecksSnapshot2 !== requiredChecksSnapshot1) {
+    driftViolations.push({
+      code: 'toctou-required-checks-ruleset-drift',
+      message: `TOCTOU 回读发现 ${BRAND.rulesetRepoChecks} 规则集启用状态或检查集合已发生变化，请重新评估`,
+    });
+  } else if (requiredRepoChecks2.length > 0) {
     const checkRuns2 = await io.listCheckRuns(repo.name, pr2.headSha);
     const ciDrift = validateRequiredRepoChecks(requiredRepoChecks2, checkRuns2, pr2.headSha);
     for (const v of ciDrift) {

@@ -141,6 +141,8 @@ export type SubmitReviewResult =
     }>;
 
 const AWAITING_APPROVAL_LABEL = BRAND.labelAwaitingApproval;
+// 已登记为非阻塞辅助审查的第三方 App（chatgpt-codex-connector），未纳入必需检查 Ruleset 时永不阻断合并。
+const NON_BLOCKING_AUXILIARY_APP_IDS: ReadonlySet<number> = new Set<number>([1144995]);
 const SYNC_CMD_RE = /^\/yantai\s+sync$/;
 const M0_PATCH_RE = /^M0\.(\d+)\b/;
 const LEASE_BUSY_REASON = '仓库当前正由其他任务持有租约';
@@ -1051,6 +1053,8 @@ async function processPullRequestLocked(
     if (run.name === BRAND.checkGovernance) continue;
     // 必需业务检查已按 integration_id 与 headSha 严格核验，排除以免同名冒充记录覆盖可信结果。
     if (requiredContextSet.has(run.name)) continue;
+    // 已登记非阻塞辅助审查 App（chatgpt-codex-connector）未纳入必需检查 Ruleset 时永不阻断合并。
+    if (typeof run.appId === 'number' && NON_BLOCKING_AUXILIARY_APP_IDS.has(run.appId)) continue;
     if (run.name === BRAND.checkAutoReview && run.appId !== ctx.reviewerAppId) continue;
     if (run.headSha !== undefined && run.headSha !== pr.headSha) continue;
     const list = groupedRuns.get(run.name);

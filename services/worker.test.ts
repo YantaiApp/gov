@@ -7563,15 +7563,101 @@ test('消费仓业务 CI 门禁（#57）：listCheckRuns 透传 head_sha、Rules
   assert.ok(toctouRes.reason?.includes('neutral'));
   assert.equal(listCount, 3);
 
-  // 2d. 全部必需检查通过（含同名冒充 failure 不干扰可信 success、aux-check 新时间戳覆盖旧失败、chatgpt-codex-connector neutral 不阻断）-> 成功合并。
+  // 2d. 全部必需检查通过（含同名冒充 failure 不干扰可信 success、aux-check 新时间戳覆盖旧失败、chatgpt-codex-connector 任意非阻塞状态不阻断）-> 成功合并。
+  for (const [auxStatus, auxConclusion] of [
+    ['in_progress', null],
+    ['queued', null],
+    ['completed', 'failure'],
+    ['completed', 'neutral'],
+  ] as const) {
+    fake.prs.set(repoName, [
+      {
+        number: 71,
+        state: 'open',
+        draft: false,
+        title: 'feat(ci): 接入业务 CI 门禁',
+        body: `说明。\n\nRefs #${issue.number}\n`,
+        baseRef: 'main',
+        baseSha: BASE_SHA,
+        headRef: 'feat/57-ci',
+        headSha,
+        authorLogin: 'alice',
+        labels: [],
+      },
+    ]);
+    fake.checkRuns.set(`${repoName}@${headSha}`, [
+      autoRun,
+      baseSuccessCi,
+      { name: 'CI / test', status: 'completed', conclusion: 'failure', headSha, appId: 99999, completedAt: '2026-12-25T10:09:00Z' },
+      { name: 'chatgpt-codex-connector', status: auxStatus, conclusion: auxConclusion, headSha, appId: 1144995, completedAt: auxStatus === 'completed' ? '2026-12-25T10:02:00Z' : null },
+      { name: 'aux-check', status: 'completed', conclusion: 'failure', headSha, appId: 123, completedAt: '2026-12-25T10:00:00Z' },
+      { name: 'aux-check', status: 'completed', conclusion: 'success', headSha, appId: 123, completedAt: '2026-12-25T10:03:00Z' },
+    ]);
+    const merged = await processPullRequest(ctx, repoName, 71);
+    assert.equal(merged.action, 'merged', `辅助检查 1144995 (${auxStatus}/${auxConclusion}) 不得阻断合并`);
+  }
+
+  // 2e. 冒充名称 chatgpt-codex-connector 但非 App ID 1144995 的失败检查不获辅助豁免。
+  fake.prs.set(repoName, [
+    {
+      number: 71,
+      state: 'open',
+      draft: false,
+      title: 'feat(ci): 接入业务 CI 门禁',
+      body: `说明。\n\nRefs #${issue.number}\n`,
+      baseRef: 'main',
+      baseSha: BASE_SHA,
+      headRef: 'feat/57-ci',
+      headSha,
+      authorLogin: 'alice',
+      labels: [],
+    },
+  ]);
   fake.checkRuns.set(`${repoName}@${headSha}`, [
     autoRun,
     baseSuccessCi,
-    { name: 'CI / test', status: 'completed', conclusion: 'failure', headSha, appId: 99999, completedAt: '2026-12-25T10:09:00Z' },
-    { name: 'chatgpt-codex-connector', status: 'completed', conclusion: 'neutral', headSha, appId: 1144995, completedAt: '2026-12-25T10:02:00Z' },
-    { name: 'aux-check', status: 'completed', conclusion: 'failure', headSha, appId: 123, completedAt: '2026-12-25T10:00:00Z' },
-    { name: 'aux-check', status: 'completed', conclusion: 'success', headSha, appId: 123, completedAt: '2026-12-25T10:03:00Z' },
+    { name: 'chatgpt-codex-connector', status: 'completed', conclusion: 'failure', headSha, appId: 77777, completedAt: '2026-12-25T10:02:00Z' },
   ]);
-  const merged = await processPullRequest(ctx, repoName, 71);
-  assert.equal(merged.action, 'merged');
+  const spoofedAuxRes = await processPullRequest(ctx, repoName, 71);
+  assert.equal(spoofedAuxRes.action, 'blocked');
+  assert.equal(spoofedAuxRes.reason, '当前提交存在未完成或失败的其他检查');
+
+  // 2f. TOCTOU 规则集快照校验（移除、检查集合变更阻断；仅顺序变化放行合并）。
+  const basePlusGov = [
+    { ...desiredBaselineRuleset(), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+    { ...desiredGovChecksRuleset(ADMIN_APP_ID, REVIEWER_APP_ID), source_type: 'Repository', source: `${BRAND.orgName}/${repoName}` },
+  ];
+  const makePairRule = (checks: Array<{ context: string; integration_id: number }>) => [
+    ...basePlusGov,
+    { ...repoChecksRule, rules: [{ type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true, required_status_checks: checks } }] },
+  ];
+  const lintSuccessCi: CheckRunSnapshot = {
+    name: 'CI / lint',
+    status: 'completed',
+    conclusion: 'success',
+    headSha,
+    appId: CI_APP_ID,
+    completedAt: '2026-12-25T10:01:00Z',
+  };
+  fake.checkRuns.set(`${repoName}@${headSha}`, [autoRun, baseSuccessCi, lintSuccessCi]);
+
+  for (const [label, secondRules, expectAction] of [
+    ['removed', basePlusGov, 'blocked'],
+    ['changed', makePairRule([{ context: 'CI / test', integration_id: CI_APP_ID + 1 }, { context: 'CI / lint', integration_id: CI_APP_ID }]), 'blocked'],
+    ['reordered', makePairRule([{ context: 'CI / lint', integration_id: CI_APP_ID }, { context: 'CI / test', integration_id: CI_APP_ID }]), 'merged'],
+  ] as const) {
+    let rsReads = 0;
+    const swapCtx = {
+      ...ctx,
+      gh: {
+        ...fake.gh,
+        getRulesets: async () =>
+          ++rsReads === 1
+            ? makePairRule([{ context: 'CI / test', integration_id: CI_APP_ID }, { context: 'CI / lint', integration_id: CI_APP_ID }])
+            : secondRules,
+      },
+    };
+    const swapRes = await processPullRequest(swapCtx, repoName, 71);
+    assert.equal(swapRes.action, expectAction, `TOCTOU 规则集 ${label} 预期 ${expectAction}`);
+  }
 });

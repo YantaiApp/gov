@@ -1001,6 +1001,103 @@ test('业务 CI 门禁（#57）：未激活规则集放行，激活后逐项严�
   assert.equal(driftRes.stage, 'toctou-drift');
   assert.equal(driftRes.violations.some((v) => v.code === 'toctou-required-check-drift'), true);
 
+  // 8b. TOCTOU 业务检查规则集快照漂移：移除、停用、新增或增删改 context/integration_id 阻断；仅顺序变化放行。
+  const twoChecksA = [
+    ...compliantRulesets('yantai-core'),
+    repoChecksRuleset('yantai-core', [
+      { context: 'CI / lint', integration_id: CI_APP_ID },
+      { context: 'CI / test', integration_id: CI_APP_ID },
+    ]),
+  ];
+  const twoChecksB = [
+    ...compliantRulesets('yantai-core'),
+    repoChecksRuleset('yantai-core', [
+      { context: 'CI / test', integration_id: CI_APP_ID },
+      { context: 'CI / lint', integration_id: CI_APP_ID },
+    ]),
+  ];
+  const twoChecksChangedApp = [
+    ...compliantRulesets('yantai-core'),
+    repoChecksRuleset('yantai-core', [
+      { context: 'CI / lint', integration_id: CI_APP_ID + 1 },
+      { context: 'CI / test', integration_id: CI_APP_ID },
+    ]),
+  ];
+  const twoChecksAdded = [
+    ...compliantRulesets('yantai-core'),
+    repoChecksRuleset('yantai-core', [
+      { context: 'CI / lint', integration_id: CI_APP_ID },
+      { context: 'CI / test', integration_id: CI_APP_ID },
+      { context: 'CI / build', integration_id: CI_APP_ID },
+    ]),
+  ];
+  const multiFixture = makeFixture({
+    rulesets: twoChecksA,
+    checkRuns: [
+      autoRun,
+      { name: 'CI / lint', status: 'completed', conclusion: 'success', headSha: HEAD_SHA, appId: CI_APP_ID, completedAt: '2026-12-25T10:01:00Z' },
+      { name: 'CI / test', status: 'completed', conclusion: 'success', headSha: HEAD_SHA, appId: CI_APP_ID, completedAt: '2026-12-25T10:01:00Z' },
+    ],
+  });
+  multiFixture.setComments([
+    {
+      id: 10,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${multiFixture.expectedDigest(false)}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+
+  const makeRulesetSwapIo = (secondRulesets: unknown[]): GovernanceIO => {
+    let rsReads = 0;
+    return {
+      ...multiFixture.io,
+      getRulesets: async () => (++rsReads === 1 ? twoChecksA : secondRulesets),
+    };
+  };
+
+  // 仅顺序变化 -> 放行。
+  assert.equal((await evaluateGovernance(multiFixture.ctx, makeRulesetSwapIo(twoChecksB))).status, 'approved');
+
+  // 移除规则集 -> toctou-drift。
+  const removedRes = await evaluateGovernance(multiFixture.ctx, makeRulesetSwapIo(compliantRulesets('yantai-core')));
+  assert.equal(removedRes.status, 'blocked');
+  assert.equal(removedRes.stage, 'toctou-drift');
+  assert.equal(removedRes.violations.some((v) => v.code === 'toctou-required-checks-ruleset-drift'), true);
+
+  // 修改 integration_id -> toctou-drift。
+  const changedAppRes = await evaluateGovernance(multiFixture.ctx, makeRulesetSwapIo(twoChecksChangedApp));
+  assert.equal(changedAppRes.status, 'blocked');
+  assert.equal(changedAppRes.stage, 'toctou-drift');
+  assert.equal(changedAppRes.violations.some((v) => v.code === 'toctou-required-checks-ruleset-drift'), true);
+
+  // 新增检查项 -> toctou-drift。
+  const addedRes = await evaluateGovernance(multiFixture.ctx, makeRulesetSwapIo(twoChecksAdded));
+  assert.equal(addedRes.status, 'blocked');
+  assert.equal(addedRes.stage, 'toctou-drift');
+  assert.equal(addedRes.violations.some((v) => v.code === 'toctou-required-checks-ruleset-drift'), true);
+
+  // 未激活 -> 突然新增规则集 -> toctou-drift。
+  const bootSwapFixture = makeFixture({ rulesets: compliantRulesets('yantai-core'), checkRuns: [autoRun] });
+  bootSwapFixture.setComments([
+    {
+      id: 11,
+      authorLogin: 'janssenkm',
+      body: `/yantai approve ${bootSwapFixture.expectedDigest(false)}`,
+      createdAt: '2026-12-25T10:05:00Z',
+      updatedAt: '2026-12-25T10:05:00Z',
+    },
+  ]);
+  let bootReads = 0;
+  const bootAddedRes = await evaluateGovernance(bootSwapFixture.ctx, {
+    ...bootSwapFixture.io,
+    getRulesets: async () => (++bootReads === 1 ? compliantRulesets('yantai-core') : activeRulesets),
+  });
+  assert.equal(bootAddedRes.status, 'blocked');
+  assert.equal(bootAddedRes.stage, 'toctou-drift');
+  assert.equal(bootAddedRes.violations.some((v) => v.code === 'toctou-required-checks-ruleset-drift'), true);
+
   // 9. 未声明 integration_id 时不校来源；治理自身检查名被排除。
   assert.deepEqual(
     validateRequiredRepoChecks(
