@@ -10,7 +10,7 @@
   - `commit-msg`：校验 Conventional Commits 英文类型加中文摘要、拦截全 AI 工具署名（含 Unicode 归一化与同形字绕过）及提交说明中的关闭指令，并串联扩展钩子。
   - `pre-push`（联网）：拦截向 `main` 推送/强推/删除、不合规分支名以及落后于远端的过期提交，并串联扩展钩子。
 - `scripts/doctor.ts`：环境自检与本地钩子初始化脚本，默认无参数时严格只读，支持 `--json` 输出；校验 Node.js >= 24、Git >= 2.40、SHA-256 对象格式、Git 作者身份与 SSH 提交签名（及 Windows 下的 `gpg.ssh.program`）、`core.hooksPath` 实际生效路径与作用域、受管钩子文件完整性与可执行权限（`pre-commit`、`commit-msg`、`pre-push` 与 `hook-runner.ts`，非 Windows 平台校验入口可执行位）以及 `gh` 登录状态，绝不读取私钥内容。显式传入 `--init`（或别名 `--enable-hooks`）时仅更改当前仓库本地 `core.hooksPath` 且幂等，不修改全局 Git 配置；写入后会回读实际生效路径，检测到自定义非受管本地路径、更高优先级覆盖（如 `extensions.worktreeConfig=true` 下的 `worktree` 级或命令行临时覆盖）或受管钩子文件缺失/不可执行时均拒绝静默覆盖或误报启用并给出安全提示（仅本地自定义路径允许显式追加 `--force` 覆盖）。
-- `index.ts`：导出 `loadHookFiles()`，供受管文件生成器将钩子脚本纳入 `.github/gov/MANIFEST.json`。
+- `index.ts`：导出 `loadHookFiles()`，这是 Node.js 侧供测试与一致性校验使用的加载器，依赖 `node:fs` 读取 `scripts/` 下的钩子脚本，并在测试中传入受管文件生成器以生成含钩子摘要的 `.github/gov/MANIFEST.json`。生产 Worker 运行时使用 `services/hook-bundle.ts` 的 `DEFAULT_HOOK_FILES` 内嵌副本（不含任何 `node:*` 依赖），`services/worker.test.ts` 的「生产部署就绪」用例强制二者逐字节一致。
 
 ## 每次新克隆初始化与自检
 

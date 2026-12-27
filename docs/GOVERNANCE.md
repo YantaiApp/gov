@@ -1,17 +1,17 @@
 # YantaiApp 治理规范
 
-本文规定 `YantaiApp` 组织的权威治理规则，文件分类与同步策略见 [FILE-SKELETON.md](FILE-SKELETON.md)，AI 协作制度见 [AI.md](AI.md)，设计取舍见 [DECISIONS.md](DECISIONS.md)，部署与运维操作见 [OPERATIONS.md](OPERATIONS.md)。当前已完成 M1 实现、M2 云端实测与 M3 补丁同步及配置漂移恢复演练，文中自动化服务与双治理仓必需检查均已正式生效。
+本文规定 `YantaiApp` 组织的权威治理规则，文件分类与同步策略见 [FILE-SKELETON.md](FILE-SKELETON.md)，AI 协作制度见 [AI.md](AI.md)，设计取舍见 [DECISIONS.md](DECISIONS.md)，部署与运维操作见 [OPERATIONS.md](OPERATIONS.md)。当前已完成 M1 实现、M2 云端实测、M3 补丁同步及配置漂移恢复演练与 M3.1 治理入口升级（`M3.1 治理入口升级、消费仓规范与安全硬约束补齐` 里程碑已关闭，`#42`、`#43`、`#45` 3/3 全部完成），治理自动化服务与双治理仓 `Yantai governance required checks` 规则集均已上线运行。文中依赖云端治理服务的规则与门禁以现网实际部署版本为准，已合入 `main` 但尚未部署的改动自部署后才生效；现网部署版本的查验方式见 [OPERATIONS.md](OPERATIONS.md) 第 2.1 节，部署前的迁移与部署后的验收见第 6 节。
 
 ## 仓库边界与命名
 
 - **治理仓 `YantaiApp/gov`**（本地 `gov.git`）：全组织唯一治理权威源和全部治理类 Issue 的唯一入口。
 - **组织默认仓 `YantaiApp/.github`**（本地直接使用实体目录 `github.git` 映射远端 `.github`，禁止在本地保留 `.github` 目录名或软链接）：仅承载组织主页、默认社区文档和默认 Issue/PR 模板，关闭自身 Issues，变更通过跨仓引用 `YantaiApp/gov#<编号>` 推进。
-- **特殊治理仓（`gov` 与 `.github`）治理文件策略**：两仓均不由 `yantai-writer[bot]` 自动覆盖同步受管治理文件；在这两个仓库执行 `/yantai sync` 仅恢复仓库设置、13 个组织标准标签与治理 Rulesets，不读取或覆盖治理文件，也不创建补丁 PR。`AGENTS.md` 第 2 节（特别是 `YantaiApp/.github` 与消费仓受管入口）中的「受控同步更新」在治理特殊仓下指通过各自仓的正式 PR、独立审查与活跃组织管理员审批合入，而非消费仓的自动文件覆盖同步；涉及受管基线修订时，统一先在 `YantaiApp/gov` 建单修订权威源，再按各仓正式 PR 流程合入（`YantaiApp/.github` 须跨仓引用 `YantaiApp/gov#<编号>`）。普通消费仓的受管只读文件保护与 `M0.x` 受控补丁同步不受此策略影响。
+- **特殊治理仓（`gov` 与 `.github`）治理文件策略**：两仓均不由 `yantai-writer[bot]` 自动覆盖同步受管治理文件；在这两个仓库执行 `/yantai sync` 仅恢复仓库设置、13 个组织标准标签与治理 Rulesets，不读取或覆盖治理文件，也不创建补丁 PR。`AGENTS.md` 第 2 节（特别是 `YantaiApp/.github` 与消费仓受管入口）中关于基线修订后如何生效的表述，在治理特殊仓下指通过各自仓的正式 PR、独立审查与活跃组织管理员审批合入，而非消费仓的自动文件覆盖同步；涉及受管基线修订时，统一先在 `YantaiApp/gov` 建单修订权威源，再按各仓正式 PR 流程合入（`YantaiApp/.github` 须跨仓引用 `YantaiApp/gov#<编号>`）。普通消费仓的受管只读文件保护与 `M0.x` 受控补丁同步不受此策略影响。
 - **消费仓 `YantaiApp/<Repo>`**（本地 `<Repo>.git`）：所有业务、工具和文档仓库，远端名称仅允许大驼峰或小写连字符风格，连字符 `-` 最多 2 个，禁止首尾连字符、连续 `--` 和混用风格。
 - 全部文档、Issue、PR、审查意见和汇报均使用自然、准确的中文完整句子（代码标识、命令与提交类型前缀除外）；不写电报体，不使用生造词或生搬硬套的黑话，能用一句话说清楚的内容不拆成两句。
 - 多语言文档采用标准 BCP 47 代码预留（简体中文 `zh-CN`，英文 `en`）：根目录入口文件默认中文不加后缀，预留 `*.en.md`（如 `README.en.md`）；`docs/` 下默认直放简体中文，未来按语言代码建子目录（如 `docs/en/`）镜像同名文件；治理受管核心文件（`AGENTS.md`、`.github/gov/`、`staging/README.md`）仅保留单一权威中文版，不做双语并行维护。
 - **消费仓 `docs/` 推荐骨架（按需创建，不建空壳）**：顶层 `REQUIREMENTS.md`、`ARCHITECTURE.md`、`DECISIONS.md`、`TESTS.md`（或 `REVERSE-TESTS.md`）、`OPERATIONS.md`，多篇子目录 `adr/ADR-<N>-<slug>.md`、`poc/POC-<N>-<slug>.md`、`rfc/RFC-<N>-<slug>.md`、`incidents/INC-<N>-<slug>.md` 及 `references/`（本地化外部参考文献快照，优先级低于本仓权威文档，默认不做 `docs/en/` 镜像，严禁凭据或超大二进制，建议注明来源与日期）；业务专题目录可自由扩展并在 `PROJECT.md` 登记，详见 [FILE-SKELETON.md](FILE-SKELETON.md)。
-- **仓外知识文件禁令与文档冲突前置校验**：严禁引用仓库目录之外的本地知识/业务/源码/个人文件（仅豁免 `../.config/`［仅签名脚本按相对路径读取，AI 严禁读取或拷入；默认路径随 `#43` 迁移生效］、`../.worktrees/`、`/tmp/` 或 `%TEMP%` 这 3 类基础设施路径及受控调用治理仓 `scripts/submit-review.ts`），确需参考须建议用户脱敏后拷入 `docs/references/`。治理仓经授权修订 `AGENTS.md` 前须整篇排查矛盾并提方案经确认后写入；消费仓与默认仓修改 `PROJECT.md`、`.github/gov-ext/`、`docs/` 等延伸文档前须核对与 `AGENTS.md` 的一致性，确需改 `AGENTS.md` 须回 `YantaiApp/gov` 建单修订再经 `M0.x` 补丁同步。
+- **仓外知识文件禁令与文档冲突前置校验**：严禁引用仓库目录之外的本地知识/业务/源码/个人文件（仅豁免 `../.config/`［仅签名脚本按相对路径读取，AI 严禁读取或拷入；默认路径已随 `#43` 合入并验证，正式生效］、`../.worktrees/`、`/tmp/` 或 `%TEMP%` 这 3 类基础设施路径及受控调用治理仓 `scripts/submit-review.ts`），确需参考须建议用户脱敏后拷入 `docs/references/`。治理仓经授权修订 `AGENTS.md` 前须整篇排查矛盾并提方案经确认后写入；消费仓与默认仓修改 `PROJECT.md`、`.github/gov-ext/`、`docs/` 等延伸文档前须核对与 `AGENTS.md` 的一致性，确需改 `AGENTS.md` 须回 `YantaiApp/gov` 建单修订：普通消费仓再经 `M0.x` 补丁同步，组织默认仓作为特殊治理仓则经该仓的正式 PR、独立审查与管理员审批合入。
 
 ## Issue 生命周期与模板
 
@@ -41,7 +41,7 @@
 - **精确、最小的豁免矩阵**（仅豁免上述 `AC-<N>` 与开放里程碑两项规划检查；开放状态、标题正文非空、原生 Type、`subtype:*` 一致及 `blocked_by` 阻塞依赖仍强制校验）：
   1. 带有 `dependencies` 标签的依赖升级维护单（如 Dependabot 关联单）：属于**明示标签豁免**，信任边界依赖仓库标签管理与评审权限；
   2. 由 `yantai-admin[bot]` 创建、且标题以 `[投递异常]` 或 `[配置漂移]` 开头的自动运维告警单：必须同时校验标题前缀与 `authorLogin === 'yantai-admin[bot]'`，普通用户伪造标题或缺失作者身份一律阻断，且 `yantai-admin[bot]` 创建的非告警标题普通单仍须满足 `AC-<N>` 与开放里程碑。
-- **存量与模板策略**：规划门禁仅对生效后的新 PR 或重新评估的开放 PR 生效，不追溯已合并、已关闭的历史单（如早期无里程碑合并的 `#48`）。消费仓 `M0` 与 `M0.x` 蓝图引导单已在 `packages/core/blueprints.ts` 中自带 `- [ ] AC-1` 与开放里程碑，天然通过检查；组织默认仓 `YantaiApp/.github` 现有五份 Issue 模板暂未内置 `- [ ] AC-1` 占位提示，后续在默认仓单独 PR 同步。
+- **存量与模板策略**：规划门禁仅对生效后的新 PR 或重新评估的开放 PR 生效，不追溯已合并、已关闭的历史单（如早期无里程碑合并的 `#48`）。消费仓 `M0` 与 `M0.x` 蓝图引导单已在 `packages/core/blueprints.ts` 中自带 `- [ ] AC-1` 与开放里程碑，天然通过检查；组织默认仓 `YantaiApp/.github` 五份 Issue 模板的 `- [ ] AC-1` 格式占位提示由该仓的独立 PR（`Refs YantaiApp/gov#56`）交付：提示仅通过各模板现有验收字段的 `placeholder` 与 `description` 提供填写引导，不预填内容，也不会写入 Issue 正文，不能代替真实验收条件；主 Issue 正文没有合法 `AC-<N>` 行且不属于上述豁免范围时，引用它的 PR 仍会被 `issue-missing-ac` 阻断。
 
 ## 里程碑与标签
 
