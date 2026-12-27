@@ -5,6 +5,7 @@ import {
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
   evaluateRulesets,
+  extractRequiredRepoChecks,
 } from './index.ts';
 
 function readBackBaseline(): Record<string, unknown> {
@@ -125,4 +126,41 @@ test('检测弱化、绕过主体、错误 App ID、重复规则集与冒充检�
   );
   assert.equal(unmanaged.status, 'conflict');
   assert.ok(unmanaged.drift.includes('unmanaged-main-ruleset'));
+});
+
+test('extractRequiredRepoChecks 仅从已激活的仓库必需检查规则集提取业务检查并过滤治理检查', () => {
+  assert.deepEqual(extractRequiredRepoChecks([]), []);
+  assert.deepEqual(extractRequiredRepoChecks([readBackBaseline(), readBackGovChecks('yantai-core')]), []);
+
+  const inactive = { ...readBackRepoChecks('yantai-core', 'CI / test'), enforcement: 'evaluate' };
+  assert.deepEqual(extractRequiredRepoChecks([inactive]), []);
+
+  const mixed = {
+    name: BRAND.rulesetRepoChecks,
+    target: 'branch',
+    enforcement: 'active',
+    source_type: 'Repository',
+    source: `${BRAND.orgName}/yantai-core`,
+    bypass_actors: [],
+    conditions: { ref_name: { include: ['refs/heads/main'], exclude: [] } },
+    rules: [
+      {
+        type: 'required_status_checks',
+        parameters: {
+          strict_required_status_checks_policy: true,
+          required_status_checks: [
+            { context: 'CI / test', integration_id: 15368 },
+            { context: 'CI / lint' },
+            { context: BRAND.checkGovernance, integration_id: 1001 },
+            { context: BRAND.checkAutoReview, integration_id: 1002 },
+            { context: 'CI / test', integration_id: 99999 },
+          ],
+        },
+      },
+    ],
+  };
+  assert.deepEqual(extractRequiredRepoChecks([readBackBaseline(), mixed]), [
+    { context: 'CI / test', integrationId: 15368 },
+    { context: 'CI / lint', integrationId: null },
+  ]);
 });

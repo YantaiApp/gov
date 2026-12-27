@@ -11,7 +11,9 @@ export {
   desiredBaselineRuleset,
   desiredGovChecksRuleset,
   evaluateRulesets,
+  extractRequiredRepoChecks,
   type GovAppIds,
+  type RequiredStatusCheck,
   type RulesetEvaluation,
 } from './policy.ts';
 export {

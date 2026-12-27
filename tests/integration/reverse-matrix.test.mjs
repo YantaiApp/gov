@@ -1658,3 +1658,142 @@ test('RT-5 消费仓建仓准入校验、预置内容保护与未知对象格式
   assert.ok(syncRes.reason?.includes('sha256'));
   assert.equal(mock.writeRequests.length, 0);
 });
+
+test('RT-7 消费仓业务 CI 门禁：未激活规则集不死锁，激活后拦截缺失/等待/失败/neutral/skipped/冒充/旧提交并放行合规路径', async () => {
+  const CI_APP_ID = 15368;
+  const mock = createStatefulGitHubMock();
+  const d1 = createOfflineD1();
+  const queued = [];
+  const env = makeWorkerEnv(d1.db, queued);
+  const worker = createGovernanceWorker({ fetchImpl: mock.fetchImpl, now: () => '2026-12-25T10:05:00Z' });
+
+  // 1. 引导仓：未激活 Yantai repository required checks，首次提交 .github/workflows/ci.yml 正常推进。
+  const bootstrapRepo = 'yantai-rt7-boot';
+  setupCompliantRepo(mock, bootstrapRepo);
+  mock.addIssue(bootstrapRepo, {
+    number: 1,
+    title: '初始化 CI workflow',
+    body: '补充首个业务 CI 工作流。',
+    type: 'Task',
+  });
+  mock.addPull(bootstrapRepo, {
+    number: 2,
+    title: 'chore(ci): 初始化业务 CI 工作流',
+    body: '引导 PR。\n\nRefs #1\n',
+    authorLogin: 'alice',
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  mock.pullFiles.set(`${bootstrapRepo}#2`, [{ filename: '.github/workflows/ci.yml', status: 'added' }]);
+  mock.pullCommits.set(`${bootstrapRepo}#2`, [
+    {
+      sha: '1'.repeat(40),
+      commit: { message: 'chore(ci): 初始化业务 CI 工作流', verification: { verified: true }, author: { name: 'Alice', email: 'alice@example.com' }, committer: { name: 'Alice', email: 'alice@example.com' } },
+      author: { login: 'alice' },
+      committer: { login: 'alice' },
+    },
+  ]);
+  seedPassedLocalReview(mock, bootstrapRepo, HEAD_SHA, 'rt7-boot');
+  await runQueued(worker, env, {
+    deliveryId: 'rt7-boot-1',
+    event: 'pull_request',
+    action: 'opened',
+    repository: bootstrapRepo,
+    repositoryId: mock.repos.get(bootstrapRepo).id,
+    prNumber: 2,
+    receivedAt: '2026-12-25T10:05:00Z',
+  });
+  const bootGov = (mock.checkRuns.get(`${bootstrapRepo}@${HEAD_SHA}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).at(-1);
+  assert.equal(bootGov?.conclusion, 'action_required');
+
+  // 2. 已激活 Yantai repository required checks 的消费仓：严格拦截各类违规业务 CI，合规后正常进入人工确认。
+  const ciRepo = 'yantai-rt7-ci';
+  const ciRepoObj = setupCompliantRepo(mock, ciRepo);
+  mock.rulesets.get(ciRepo).push({
+    id: 3,
+    name: BRAND.rulesetRepoChecks,
+    target: 'branch',
+    enforcement: 'active',
+    source_type: 'Repository',
+    source: `${BRAND.orgName}/${ciRepo}`,
+    bypass_actors: [],
+    conditions: { ref_name: { include: ['refs/heads/main'], exclude: [] } },
+    rules: [
+      {
+        type: 'required_status_checks',
+        parameters: {
+          strict_required_status_checks_policy: true,
+          required_status_checks: [{ context: 'CI / test', integration_id: CI_APP_ID }],
+        },
+      },
+    ],
+  });
+  mock.addIssue(ciRepo, {
+    number: 1,
+    title: '验证业务 CI 门禁',
+    body: '端到端验证。',
+    type: 'Feature',
+  });
+  mock.addPull(ciRepo, {
+    number: 2,
+    title: 'feat(ci): 验证业务 CI 门禁',
+    body: '端到端验证。\n\nRefs #1\n',
+    authorLogin: 'alice',
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  mock.pullFiles.set(`${ciRepo}#2`, [{ filename: 'src/index.ts', status: 'modified' }]);
+  mock.pullCommits.set(`${ciRepo}#2`, [
+    {
+      sha: '2'.repeat(40),
+      commit: { message: 'feat(ci): 验证业务 CI 门禁', verification: { verified: true }, author: { name: 'Alice', email: 'alice@example.com' }, committer: { name: 'Alice', email: 'alice@example.com' } },
+      author: { login: 'alice' },
+      committer: { login: 'alice' },
+    },
+  ]);
+
+  const badCases = [
+    ['missing', []],
+    ['queued', [{ id: 1, name: 'CI / test', status: 'queued', conclusion: null, head_sha: HEAD_SHA, app: { id: CI_APP_ID }, completed_at: null }]],
+    ['failure', [{ id: 2, name: 'CI / test', status: 'completed', conclusion: 'failure', head_sha: HEAD_SHA, app: { id: CI_APP_ID }, completed_at: '2026-12-25T10:01:00Z' }]],
+    ['neutral', [{ id: 3, name: 'CI / test', status: 'completed', conclusion: 'neutral', head_sha: HEAD_SHA, app: { id: CI_APP_ID }, completed_at: '2026-12-25T10:01:00Z' }]],
+    ['skipped', [{ id: 4, name: 'CI / test', status: 'completed', conclusion: 'skipped', head_sha: HEAD_SHA, app: { id: CI_APP_ID }, completed_at: '2026-12-25T10:01:00Z' }]],
+    ['spoofed', [{ id: 5, name: 'CI / test', status: 'completed', conclusion: 'success', head_sha: HEAD_SHA, app: { id: 99999 }, completed_at: '2026-12-25T10:01:00Z' }]],
+    ['stale', [{ id: 6, name: 'CI / test', status: 'completed', conclusion: 'success', head_sha: 'd'.repeat(40), app: { id: CI_APP_ID }, completed_at: '2026-12-25T10:01:00Z' }]],
+  ];
+
+  for (const [label, extraRuns] of badCases) {
+    mock.checkRuns.set(`${ciRepo}@${HEAD_SHA}`, [...extraRuns]);
+    seedPassedLocalReview(mock, ciRepo, HEAD_SHA, `rt7-${label}`);
+    await runQueued(worker, env, {
+      deliveryId: `rt7-bad-${label}`,
+      event: 'pull_request',
+      action: 'synchronize',
+      repository: ciRepo,
+      repositoryId: ciRepoObj.id,
+      prNumber: 2,
+      receivedAt: '2026-12-25T10:05:00Z',
+    });
+    const lastGov = (mock.checkRuns.get(`${ciRepo}@${HEAD_SHA}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).at(-1);
+    assert.equal(lastGov?.conclusion, 'failure', `${label} 必须阻断`);
+  }
+
+  // 合规：必需检查 success + 非必需 chatgpt-codex-connector neutral -> 推进人工确认。
+  mock.checkRuns.set(`${ciRepo}@${HEAD_SHA}`, [
+    { id: 10, name: 'CI / test', status: 'completed', conclusion: 'success', head_sha: HEAD_SHA, app: { id: CI_APP_ID }, completed_at: '2026-12-25T10:01:00Z' },
+    { id: 11, name: 'chatgpt-codex-connector', status: 'completed', conclusion: 'neutral', head_sha: HEAD_SHA, app: { id: 1144995 }, completed_at: '2026-12-25T10:01:00Z' },
+  ]);
+  seedPassedLocalReview(mock, ciRepo, HEAD_SHA, 'rt7-ok');
+  await runQueued(worker, env, {
+    deliveryId: 'rt7-ok',
+    event: 'pull_request',
+    action: 'synchronize',
+    repository: ciRepo,
+    repositoryId: ciRepoObj.id,
+    prNumber: 2,
+    receivedAt: '2026-12-25T10:05:00Z',
+  });
+  const okGov = (mock.checkRuns.get(`${ciRepo}@${HEAD_SHA}`) ?? []).filter((r) => r.name === BRAND.checkGovernance).at(-1);
+  assert.equal(okGov?.conclusion, 'action_required');
+  assert.ok(okGov?.output?.summary?.includes('/yantai approve'));
+});

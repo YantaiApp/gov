@@ -12,6 +12,7 @@ import {
   MANAGED_SETTINGS_PATH,
   MANIFEST_PATH,
   evaluateRulesets,
+  extractRequiredRepoChecks,
   isForbiddenConsumerTemplatePath,
   isGovernanceSpecialRepo,
   isManagedPath,
@@ -20,6 +21,7 @@ import {
   parseExtIssueTypes,
   parseExtLabels,
   validateRepoName,
+  type RequiredStatusCheck,
 } from '../core/index.ts';
 import {
   computeAcceptanceDigest,
@@ -153,6 +155,7 @@ export type CheckRunSnapshot = Readonly<{
   name: string;
   status: string;
   conclusion: string | null;
+  headSha?: string;
   appId?: number | null;
   completedAt?: string | null;
   outputSummary?: string | null;
@@ -310,24 +313,100 @@ function parseTimestampMs(iso: string | null | undefined): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+export function pickLatestCheckRun(runs: readonly CheckRunSnapshot[]): CheckRunSnapshot | null {
+  if (runs.length === 0) return null;
+  let best = runs[0];
+  for (let i = 1; i < runs.length; i++) {
+    const cur = runs[i];
+    const bestIncomplete = best.status !== 'completed';
+    const curIncomplete = cur.status !== 'completed';
+    // 未完成记录优先保留以便阻断过期通过状态。
+    if (bestIncomplete !== curIncomplete) {
+      if (curIncomplete) best = cur;
+      continue;
+    }
+    const bestMs = parseTimestampMs(best.completedAt);
+    const curMs = parseTimestampMs(cur.completedAt);
+    if (bestMs !== null && curMs !== null) {
+      if (curMs >= bestMs) best = cur;
+    } else if (curMs !== null && bestMs === null) {
+      best = cur;
+    }
+    // 任一或双方时间戳缺失/不可解析时，禁止以无有效时间戳的记录盲目覆盖已有记录。
+  }
+  return best;
+}
+
+export function validateRequiredRepoChecks(
+  requiredChecks: readonly RequiredStatusCheck[],
+  runs: readonly CheckRunSnapshot[],
+  headSha: string
+): GovernanceViolation[] {
+  const violations: GovernanceViolation[] = [];
+  for (const req of requiredChecks) {
+    // 治理自有检查由独立门禁核验，不计入业务 CI。
+    if (req.context === BRAND.checkGovernance || req.context === BRAND.checkAutoReview) {
+      continue;
+    }
+    const byName = runs.filter((run) => run.name === req.context);
+    if (byName.length === 0) {
+      violations.push({
+        code: 'required-check-missing',
+        message: `缺少必需业务检查 ${req.context}`,
+      });
+      continue;
+    }
+    const bySource =
+      req.integrationId === null
+        ? byName
+        : byName.filter((run) => run.appId === req.integrationId);
+    if (bySource.length === 0) {
+      const actualApps = [...new Set(byName.map((run) => String(run.appId ?? 'unknown')))].join(', ');
+      violations.push({
+        code: 'required-check-source-mismatch',
+        message: `必需业务检查 ${req.context} 的来源 App ID（${actualApps}）与规则集声明的 ${req.integrationId} 不匹配`,
+      });
+      continue;
+    }
+    const byHead = bySource.filter((run) => run.headSha === undefined || run.headSha === headSha);
+    if (byHead.length === 0) {
+      const actualShas = [...new Set(bySource.map((run) => (run.headSha ?? 'unknown').slice(0, 7)))].join(', ');
+      violations.push({
+        code: 'required-check-head-mismatch',
+        message: `必需业务检查 ${req.context} 的提交（${actualShas}）与当前 headSha（${headSha.slice(0, 7)}）不一致`,
+      });
+      continue;
+    }
+    const latest = pickLatestCheckRun(byHead)!;
+    if (latest.status !== 'completed') {
+      violations.push({
+        code: 'required-check-incomplete',
+        message: `必需业务检查 ${req.context} 尚未完成（当前状态：${latest.status || 'unknown'}）`,
+      });
+      continue;
+    }
+    if (latest.conclusion !== 'success') {
+      violations.push({
+        code: 'required-check-failed',
+        message: `必需业务检查 ${req.context} 结论为 ${latest.conclusion ?? 'none'}，仅允许 success 放行`,
+      });
+    }
+  }
+  return violations;
+}
+
 function pickLatestAutoReviewRun(
   runs: readonly CheckRunSnapshot[],
+  headSha: string,
   reviewerAppId?: number
 ): CheckRunSnapshot | null {
   const matched = runs.filter(
     (run) =>
       run.name === BRAND.checkAutoReview &&
-      (reviewerAppId === undefined || run.appId === reviewerAppId)
+      (reviewerAppId === undefined || run.appId === reviewerAppId) &&
+      (run.headSha === undefined || run.headSha === headSha)
   );
-  if (matched.length === 0) return null;
-  // 按完成时间倒序选取最新记录；未完成记录优先保留以便阻断过期通过状态。
-  const incomplete = matched.filter((run) => run.status !== 'completed');
-  if (incomplete.length > 0) return incomplete[incomplete.length - 1];
-  return [...matched].sort((a, b) => {
-    const ta = parseTimestampMs(a.completedAt) ?? -1;
-    const tb = parseTimestampMs(b.completedAt) ?? -1;
-    return ta - tb;
-  })[matched.length - 1];
+  return pickLatestCheckRun(matched);
 }
 
 function buildResult(partial: {
@@ -718,9 +797,27 @@ export async function evaluateGovernance(
     });
   }
 
-  // 7. 本地独立审查门禁：未提交、结论为不通过或缺少合法报告摘要时严禁推进至人工确认。
+  // 7. 必需业务 CI 门禁（以仓库是否激活 Yantai repository required checks Ruleset 为唯一权威来源）与本地独立审查门禁。
   const checkRuns = await io.listCheckRuns(repo.name, pr1.headSha);
-  const autoReviewRun = pickLatestAutoReviewRun(checkRuns, ctx.reviewerAppId);
+  const requiredRepoChecks1 = extractRequiredRepoChecks(rulesets1);
+  if (requiredRepoChecks1.length > 0) {
+    const ciViolations = validateRequiredRepoChecks(requiredRepoChecks1, checkRuns, pr1.headSha);
+    if (ciViolations.length > 0) {
+      return buildResult({
+        status: 'blocked',
+        stage: 'precheck',
+        readyForHuman: false,
+        approved: false,
+        violations: ciViolations,
+        issueRef,
+        issueDigest: issueDigest1,
+        headSha: pr1.headSha,
+        baseSha: pr1.baseSha,
+      });
+    }
+  }
+
+  const autoReviewRun = pickLatestAutoReviewRun(checkRuns, pr1.headSha, ctx.reviewerAppId);
   if (!autoReviewRun || autoReviewRun.status !== 'completed') {
     return buildResult({
       status: 'blocked',
@@ -973,6 +1070,18 @@ export async function evaluateGovernance(
   const rulesetErr2 = rulesetsCompliant(rulesets2, repo.name, ctx.adminAppId, ctx.reviewerAppId, enforceGovChecks);
   if (rulesetErr2) {
     driftViolations.push({ code: 'toctou-ruleset-drift', message: `TOCTOU 回读失败：${rulesetErr2.message}` });
+  }
+
+  const requiredRepoChecks2 = extractRequiredRepoChecks(rulesets2);
+  if (requiredRepoChecks2.length > 0) {
+    const checkRuns2 = await io.listCheckRuns(repo.name, pr2.headSha);
+    const ciDrift = validateRequiredRepoChecks(requiredRepoChecks2, checkRuns2, pr2.headSha);
+    for (const v of ciDrift) {
+      driftViolations.push({
+        code: 'toctou-required-check-drift',
+        message: `TOCTOU 回读失败：${v.message}`,
+      });
+    }
   }
 
   const revokedMs2 = revokedAt2 === null ? null : parseTimestampMs(revokedAt2);
