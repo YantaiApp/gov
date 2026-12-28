@@ -758,6 +758,10 @@ test('worktree 配置覆盖与命令行覆盖时不得误报启用，受管钩�
       GIT_CONFIG_VALUE_0: '',
     };
     assert.equal(run('git', ['config', '--local', '--unset', 'core.hooksPath'], linkedWt, isoEnv).status, 0);
+    const localBeforeEmptyCommand = run('git', ['config', '--local', '--get', 'core.hooksPath'], linkedWt, isoEnv);
+    const worktreeBeforeEmptyCommand = run('git', ['config', '--worktree', '--get', 'core.hooksPath'], linkedWt, isoEnv);
+    assert.equal(localBeforeEmptyCommand.status, 1);
+    assert.equal(worktreeBeforeEmptyCommand.status, 0);
     const emptyCmdInit = run(process.execPath, [wtDoctor, '--init', '--json'], linkedWt, emptyCmdEnv);
     assert.equal(emptyCmdInit.status, 1);
     const emptyCmdInitJson = JSON.parse(emptyCmdInit.stdout) as {
@@ -770,11 +774,23 @@ test('worktree 配置覆盖与命令行覆盖时不得误报启用，受管钩�
     assert.equal(emptyCmdInitJson.init.effectiveScope, 'command');
     assert.equal(emptyCmdInitJson.checks.find((c) => c.id === 'core-hooks-path')?.ok, false);
     assert.match(emptyCmdInitJson.checks.find((c) => c.id === 'core-hooks-path')?.detail ?? '', /命令行临时/);
-    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], linkedWt, isoEnv).stdout.trim(), '');
-    assert.equal(run('git', ['config', '--worktree', '--get', 'core.hooksPath'], linkedWt, isoEnv).stdout.trim(), BRAND.hooksPath);
+    const localAfterEmptyCommand = run('git', ['config', '--local', '--get', 'core.hooksPath'], linkedWt, isoEnv);
+    const worktreeAfterEmptyCommand = run('git', ['config', '--worktree', '--get', 'core.hooksPath'], linkedWt, isoEnv);
+    assert.deepEqual(
+      { status: localAfterEmptyCommand.status, stdout: localAfterEmptyCommand.stdout },
+      { status: localBeforeEmptyCommand.status, stdout: localBeforeEmptyCommand.stdout }
+    );
+    assert.deepEqual(
+      { status: worktreeAfterEmptyCommand.status, stdout: worktreeAfterEmptyCommand.stdout },
+      { status: worktreeBeforeEmptyCommand.status, stdout: worktreeBeforeEmptyCommand.stdout }
+    );
 
     // 1f. 空 worktree 覆盖同样保留作用域和值分隔符，且不得写入 local 配置。
     assert.equal(run('git', ['config', '--worktree', 'core.hooksPath', ''], linkedWt, isoEnv).status, 0);
+    const localBeforeEmptyWorktree = run('git', ['config', '--local', '--get', 'core.hooksPath'], linkedWt, isoEnv);
+    const worktreeBeforeEmptyWorktree = run('git', ['config', '--worktree', '--get', 'core.hooksPath'], linkedWt, isoEnv);
+    assert.equal(localBeforeEmptyWorktree.status, 1);
+    assert.equal(worktreeBeforeEmptyWorktree.status, 0);
     const emptyWorktreeInit = run(process.execPath, [wtDoctor, '--init', '--json'], linkedWt, isoEnv);
     assert.equal(emptyWorktreeInit.status, 1);
     const emptyWorktreeInitJson = JSON.parse(emptyWorktreeInit.stdout) as {
@@ -787,8 +803,16 @@ test('worktree 配置覆盖与命令行覆盖时不得误报启用，受管钩�
     assert.equal(emptyWorktreeInitJson.init.effectiveScope, 'worktree');
     assert.equal(emptyWorktreeInitJson.checks.find((c) => c.id === 'core-hooks-path')?.ok, false);
     assert.match(emptyWorktreeInitJson.checks.find((c) => c.id === 'core-hooks-path')?.detail ?? '', /worktree/);
-    assert.equal(run('git', ['config', '--local', '--get', 'core.hooksPath'], linkedWt, isoEnv).stdout.trim(), '');
-    assert.equal(run('git', ['config', '--worktree', '--get', 'core.hooksPath'], linkedWt, isoEnv).stdout.trim(), '');
+    const localAfterEmptyWorktree = run('git', ['config', '--local', '--get', 'core.hooksPath'], linkedWt, isoEnv);
+    const worktreeAfterEmptyWorktree = run('git', ['config', '--worktree', '--get', 'core.hooksPath'], linkedWt, isoEnv);
+    assert.deepEqual(
+      { status: localAfterEmptyWorktree.status, stdout: localAfterEmptyWorktree.stdout },
+      { status: localBeforeEmptyWorktree.status, stdout: localBeforeEmptyWorktree.stdout }
+    );
+    assert.deepEqual(
+      { status: worktreeAfterEmptyWorktree.status, stdout: worktreeAfterEmptyWorktree.stdout },
+      { status: worktreeBeforeEmptyWorktree.status, stdout: worktreeBeforeEmptyWorktree.stdout }
+    );
 
     // 2. 受管钩子文件缺失或不可执行时，自检报告缺失且 --init 拒绝写入 core.hooksPath。
     const brokenClone = join(base, 'broken-clone');
