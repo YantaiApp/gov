@@ -54,15 +54,21 @@ type HooksIntegrity = Readonly<{
 const HOOK_ENTRYPOINTS = ['pre-commit', 'commit-msg', 'pre-push'] as const;
 const REQUIRED_HOOK_RUNNER = 'hook-runner.ts';
 
-function execText(cmd: string, args: string[], cwd?: string): { status: number; stdout: string; stderr: string } {
+function execText(
+  cmd: string,
+  args: string[],
+  cwd?: string,
+  preserveStdoutWhitespace = false
+): { status: number; stdout: string; stderr: string } {
   const res = spawnSync(cmd, args, {
     cwd: cwd ?? process.cwd(),
     encoding: 'utf8',
     windowsHide: true,
   });
+  const stdout = (res.stdout ?? '').replace(/\r\n/g, '\n');
   return {
     status: res.status ?? 1,
-    stdout: (res.stdout ?? '').replace(/\r\n/g, '\n').trim(),
+    stdout: preserveStdoutWhitespace ? stdout : stdout.trim(),
     stderr: (res.stderr ?? '').replace(/\r\n/g, '\n').trim(),
   };
 }
@@ -77,20 +83,21 @@ function normalizeHooksPath(value: string): string {
 
 function readHooksConfig(root: string): HooksConfigState {
   const localHooks = normalizeHooksPath(execText('git', ['config', '--local', '--get', 'core.hooksPath'], root).stdout);
-  const scopedRes = execText('git', ['config', '--show-scope', '--get', 'core.hooksPath'], root);
+  const scopedRes = execText('git', ['config', '--show-scope', '--get', 'core.hooksPath'], root, true);
   if (scopedRes.status === 0 && scopedRes.stdout.length > 0) {
-    const tabIdx = scopedRes.stdout.indexOf('\t');
+    const scopedOutput = scopedRes.stdout.replace(/\n+$/, '');
+    const tabIdx = scopedOutput.indexOf('\t');
     if (tabIdx > 0) {
       return {
         localHooks,
-        effectiveScope: scopedRes.stdout.slice(0, tabIdx).trim(),
-        effectiveHooks: normalizeHooksPath(scopedRes.stdout.slice(tabIdx + 1).trim()),
+        effectiveScope: scopedOutput.slice(0, tabIdx).trim(),
+        effectiveHooks: normalizeHooksPath(scopedOutput.slice(tabIdx + 1).trim()),
       };
     }
     return {
       localHooks,
       effectiveScope: null,
-      effectiveHooks: normalizeHooksPath(scopedRes.stdout),
+      effectiveHooks: normalizeHooksPath(scopedOutput),
     };
   }
   const effectiveHooks = normalizeHooksPath(execText('git', ['config', '--get', 'core.hooksPath'], root).stdout);
